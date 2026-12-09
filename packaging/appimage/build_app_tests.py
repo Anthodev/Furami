@@ -302,14 +302,14 @@ class AppBuildContractTests(unittest.TestCase):
         self.assertEqual(roles["windows-only"], "not-selected")
 
     def test_selected_candidate_graph_requires_gpui_and_refuses_qt_build_crates(self):
-        packages = [{"id": name, "name": name} for name in ("furami", "gpui-pre", "cxx-qt-build", "cxx-build")]
-        roles = {"furami": "shipped-code-candidate", "gpui-pre": "shipped-code-candidate",
+        packages = [{"id": name, "name": name} for name in ("furami", "gpui", "cxx-qt-build", "cxx-build")]
+        roles = {"furami": "shipped-code-candidate", "gpui": "shipped-code-candidate",
                  "cxx-qt-build": "not-selected", "cxx-build": "build-only"}
         app_build.verify_candidate_graph(packages, roles)
         with self.assertRaisesRegex(ValueError, "selected Qt crates.*cxx-qt-build"):
             app_build.verify_candidate_graph(packages, {**roles, "cxx-qt-build": "build-only"})
         with self.assertRaisesRegex(ValueError, "GPUI"):
-            app_build.verify_candidate_graph(packages, {**roles, "gpui-pre": "not-selected"})
+            app_build.verify_candidate_graph(packages, {**roles, "gpui": "not-selected"})
 
     def test_retained_crt_objects_are_attributed_to_pinned_binary_packages(self):
         lock = json.loads(app_build.APP_LOCK.read_text())
@@ -400,17 +400,16 @@ LOAD /usr/lib/gcc/x86_64-linux-gnu/13/libgcc.a
                 archive = root / "first/rust/lib/rustlib/x86_64-unknown-linux-gnu/lib" / name
                 archive.parent.mkdir(parents=True, exist_ok=True)
                 archive.write_bytes(name.encode())
-            for name, license_name in (("std", "MIT OR Apache-2.0"),
-                                       ("core", "MIT OR Apache-2.0"),
-                                       ("alloc", "MIT OR Apache-2.0"),
-                                       ("panic_unwind", "MIT OR Apache-2.0"),
-                                       ("compiler-builtins/compiler-builtins", "MIT OR Apache-2.0"),
-                                       ("vendor/memchr-2.7.6", "Unlicense OR MIT"),
-                                       ("vendor/rustc-demangle-0.1.27", "MIT/Apache-2.0")):
+            for name, package_name, license_name in (("std", "std", "MIT OR Apache-2.0"),
+                                                    ("core", "core", "MIT OR Apache-2.0"),
+                                                    ("alloc", "alloc", "MIT OR Apache-2.0"),
+                                                    ("panic_unwind", "panic_unwind", "MIT OR Apache-2.0"),
+                                                    ("compiler-builtins/compiler-builtins", "compiler_builtins",
+                                                     "MIT AND Apache-2.0 WITH LLVM-exception AND (MIT OR Apache-2.0)"),
+                                                    ("vendor/memchr-2.8.3", "memchr", "Unlicense OR MIT"),
+                                                    ("vendor/rustc-demangle-0.1.28", "rustc-demangle", "MIT/Apache-2.0")):
                 manifest = root / "first/rust/lib/rustlib/src/rust/library" / name / "Cargo.toml"
                 manifest.parent.mkdir(parents=True, exist_ok=True)
-                package_name = ("compiler_builtins" if "compiler-builtins" in name else
-                                name.rsplit("/", 1)[-1].split("-2.7")[0].split("-0.1")[0])
                 manifest.write_text(f'[package]\nname = "{package_name}"\nlicense = "{license_name}"\n')
             manifest = root / "first/rust/lib/rustlib/src/rust/library/proc_macro/Cargo.toml"
             manifest.parent.mkdir()

@@ -110,9 +110,10 @@ def verify_crate_notices(app_root, root, actual, owners):
     if offer.get('rust_crates') != records:
         raise ValueError('final crate source offer differs from verified notice inputs')
     prefix = 'usr/share/licenses/rust/'
+    std_prefix = prefix + stage.rust_std_component_name(read_json(stage.app_build.APP_LOCK)) + '/'
     extracted = {path for path, entry in actual.items()
                  if path.startswith(prefix)
-                 and not path.startswith(prefix + 'rust-std-1.97.1/')
+                 and not path.startswith(std_prefix)
                  and entry['type'] != 'directory'}
     if extracted != set(expected_owners):
         raise ValueError('final crate notice inventory differs from verified notice inputs')

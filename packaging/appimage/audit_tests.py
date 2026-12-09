@@ -285,7 +285,7 @@ class UbuntuComponentAuditTests(unittest.TestCase):
 class CargoNoticeAuditTests(unittest.TestCase):
     def test_consistent_stage_receipt_cannot_replace_a_pinned_crate_notice(self):
         path = 'usr/share/licenses/rust/example-1.0.0/LICENSE'
-        std = 'usr/share/licenses/rust/rust-std-1.97.1/LICENSE-MIT'
+        std = 'usr/share/licenses/rust/rust-std-1.100.1/LICENSE-MIT'
         records = [{'name': 'example', 'notices': [path]}]
         digest = hashlib.sha256(b'original notice').hexdigest()
         expected = {'owner': 'app-crate-source', 'source_sha256': digest}

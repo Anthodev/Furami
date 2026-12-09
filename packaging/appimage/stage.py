@@ -641,6 +641,10 @@ def crate_notices(app_root, app_manifest, appdir, owners):
     return records
 
 
+def rust_std_component_name(app_lock):
+    return f"rust-std-{app_lock['rust_version']}"
+
+
 def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
     if app_lock is None:
         app_lock = json.loads(app_build.APP_LOCK.read_text())
@@ -659,7 +663,7 @@ def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
     source = std.get("source", {})
     if (source.get("archive") != toolchain.get("rust-src", {}).get("archive")
             or source.get("sha256") != toolchain.get("rust-src", {}).get("sha256")
-            or source.get("path") != "rust-src-1.97.1/rust-src/lib/rustlib/src/rust/library"):
+            or source.get("path") != app_build.rust_src_library(app_lock)):
         raise ValueError("Rust standard library source provenance differs from pinned rust-src")
     src_archive = app_root / "sources" / source["archive"]
     if not src_archive.is_file() or digest(src_archive) != source["sha256"]:
@@ -668,15 +672,15 @@ def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
     archives = std.get("archives")
     if not isinstance(archives, list) or not archives:
         raise ValueError("linked Rust standard library archives absent")
-    expected_archives = {path for path in linked if path.startswith(
-        "first/rust/lib/rustlib/x86_64-unknown-linux-gnu/lib/") and path.endswith(".rlib")}
+    archive_prefix = f"first/rust/lib/rustlib/{app_lock['target']}/lib/"
+    expected_archives = {path for path in linked if path.startswith(archive_prefix) and path.endswith(".rlib")}
     if {row.get("path") for row in archives} != expected_archives:
         raise ValueError("linked Rust standard library archive inventory incomplete")
     names = set()
     for archive in archives:
         relative = archive.get("path")
         if (not isinstance(relative, str) or relative not in linked
-                or not relative.startswith("first/rust/lib/rustlib/x86_64-unknown-linux-gnu/lib/")
+                or not relative.startswith(archive_prefix)
                 or not Path(relative).name.startswith("lib") or not relative.endswith(".rlib")
                 or archive.get("name") != Path(relative).name[3:-5].rsplit("-", 1)[0]
                 or not isinstance(archive.get("source_path"), str)
@@ -690,6 +694,8 @@ def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
         file = app_root / relative
         if file.is_symlink() or not file.is_file() or digest(file) != archive.get("sha256"):
             raise ValueError(f"Rust std linked archive bytes mismatch: {relative}")
+    component = rust_std_component_name(app_lock)
+    notice_dir = "usr/share/licenses/rust/" + component
     component_notices = {}
     with tarfile.open(src_archive, "r:xz") as sources:
         for archive in archives:
@@ -711,8 +717,7 @@ def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
                             or not notice.name[len(directory):].upper().startswith(("LICENSE", "COPYING", "NOTICE"))):
                         continue
                     content = sources.extractfile(notice).read()
-                    destination = ("usr/share/licenses/rust/rust-std-1.97.1/vendor/"
-                                   + archive["name"] + "/" + notice.name[len(directory):])
+                    destination = f"{notice_dir}/vendor/{archive['name']}/{notice.name[len(directory):]}"
                     target = appdir / destination
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(content)
@@ -729,11 +734,11 @@ def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
     notice_archive = toolchain.get("rust-std", {})
     results = []
     for item, content in verified_notices:
-        destination = "usr/share/licenses/rust/rust-std-1.97.1/" + Path(item["path"]).name
+        destination = f"{notice_dir}/{Path(item['path']).name}"
         target = appdir / destination
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(content)
-        owners[destination] = {"owner": "rust-std-1.97.1", "source": f"{notice_archive['archive']}:{item['path']}",
+        owners[destination] = {"owner": component, "source": f"{notice_archive['archive']}:{item['path']}",
                                "source_archive_sha256": notice_archive["sha256"], "source_sha256": item["sha256"]}
         results.append(destination)
     return {"version": std["version"], "target": std["target"], "license_expression": std["license_expression"],

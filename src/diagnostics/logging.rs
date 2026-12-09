@@ -1363,7 +1363,7 @@ impl DiagnosticsHandle {
             ));
             return None;
         }
-        match self.shared.last_report_revision.fetch_update(
+        match self.shared.last_report_revision.try_update(
             Ordering::AcqRel,
             Ordering::Acquire,
             |revision| revision.checked_add(1),
@@ -1611,7 +1611,7 @@ impl DiagnosticsHandle {
                 if !self.admit_event(epoch) {
                     return;
                 }
-                let Ok(sequence) = self.shared.sequence.fetch_update(
+                let Ok(sequence) = self.shared.sequence.try_update(
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                     |value| value.checked_add(1),
@@ -1964,7 +1964,7 @@ fn build(config: DiagnosticsConfig) -> (DiagnosticsHandle, Receiver<Message>) {
         .unwrap_or(0);
     static INSTANCE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let instance =
-        match INSTANCE_SEQUENCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        match INSTANCE_SEQUENCE.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         }) {
             Ok(instance) => instance,

@@ -163,9 +163,9 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
-      "name": "gpui-pre",
-      "version": "0.3.13",
-      "checksum": "e17ece47c15edeca5889096947ddc73a86fb29318f811a8c7a64a8ddd6364247",
+      "name": "gpui",
+      "version": "0.3.0",
+      "checksum": "92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c",
       "notices": [
         {
           "file": "packaging/appimage/notices/gpui/microsoft-terminal-LICENSE",
@@ -182,9 +182,9 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
-      "name": "gpui-pre-wgpu",
-      "version": "0.3.13",
-      "checksum": "7d1505797c4019f72e65ad5a23c585a3acbe6a574531794e5690d083ee19d3c8",
+      "name": "gpui_renderer_wgpu",
+      "version": "0.3.0",
+      "checksum": "4e18c61ed6fc8c58788a14d847138a601f80e35298c7a51c03e5063624ab1a60",
       "notices": [
         {
           "file": "packaging/appimage/notices/gpui/microsoft-terminal-LICENSE",
@@ -444,8 +444,8 @@
     },
     {
       "name": "taffy",
-      "version": "0.15.1",
-      "checksum": "31f7bd2d97198df05186f93a3a3c306845f40e8b3c22bf9279cdd7e5cf5fea7d",
+      "version": "0.16.1",
+      "checksum": "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b",
       "notices": [
         {
           "file": "packaging/appimage/notices/taffy/LICENSE",
@@ -453,7 +453,7 @@
           "origin": {
             "kind": "upstream",
             "repository": "https://github.com/DioxusLabs/taffy",
-            "revision": "0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a",
+            "revision": "d0ab9cf7344d702d2d24774d31e5237bde989c14",
             "path": "LICENSE"
           }
         }
@@ -461,9 +461,9 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
-      "name": "xim-ctext",
+      "name": "zed-xim-ctext",
       "version": "0.3.0",
-      "checksum": "2ac61a7062c40f3c37b6e82eeeef835d5cc7824b632a72784a89b3963c33284c",
+      "checksum": "b072c7a07c47f1c1867d654ae92de34089343f8f59627c083a8e9313fdebeb93",
       "notices": [
         {
           "file": "packaging/appimage/notices/xim/LICENSE",
@@ -471,7 +471,7 @@
           "origin": {
             "kind": "upstream",
             "repository": "https://github.com/Riey/xim-rs",
-            "revision": "65f77e44524ba487285a63aac4080faf2c05b4ed",
+            "revision": "79288e8e39c58620da46eb2be632b304e81b05bb",
             "path": "LICENSE"
           }
         }
@@ -479,9 +479,9 @@
       "source": "registry+https://github.com/rust-lang/crates.io-index"
     },
     {
-      "name": "xim-parser",
-      "version": "0.2.2",
-      "checksum": "5dcee45f89572d5a65180af3a84e7ddb24f5ea690a6d3aa9de231281544dd7b7",
+      "name": "zed-xim-parser",
+      "version": "0.3.0",
+      "checksum": "7b566e80ae6f9f91310138a094e57664ad37915c165f8bff497dbd30cb22539d",
       "notices": [
         {
           "file": "packaging/appimage/notices/xim/LICENSE",
@@ -489,7 +489,7 @@
           "origin": {
             "kind": "upstream",
             "repository": "https://github.com/Riey/xim-rs",
-            "revision": "7300de35a111de2df1a694bf70454532a8419685",
+            "revision": "79288e8e39c58620da46eb2be632b304e81b05bb",
             "path": "LICENSE"
           }
         }

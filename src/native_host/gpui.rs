@@ -28,10 +28,10 @@ use std::{
 };
 
 use gpui::{
-    App, BackgroundExecutor, Bounds, Context, FocusHandle, GraphicalEnvironment, KeyDownEvent,
-    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Render, ScrollEvent, Subscription,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, size,
+    App, AsyncApp, BackgroundExecutor, Bounds, Context, FocusHandle, GraphicalEnvironment,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Render, ScrollEvent,
+    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -255,6 +255,7 @@ struct HostState {
     scale: f32,
     redraw: bool,
     started: bool,
+    close_on_start: bool,
     closing: bool,
     root_lost: bool,
     control_lost: bool,
@@ -356,6 +357,7 @@ impl HostState {
             scale: 1.,
             redraw: true,
             started: false,
+            close_on_start: false,
             closing: false,
             root_lost: false,
             control_lost: false,
@@ -794,6 +796,10 @@ impl HostState {
     }
 
     fn wm_close(&mut self) {
+        if !self.started {
+            self.close_on_start = true;
+            return;
+        }
         tracing::info!(
             event_code = "gpui_wm_close",
             generation = self.log_generation(),
@@ -1164,7 +1170,8 @@ impl HostState {
     }
 
     fn accepts_input(&self) -> bool {
-        !self.closing
+        self.started
+            && !self.closing
             && !self.view.closing
             && self.failure.is_none()
             && !self.qualification_failure
@@ -1547,6 +1554,9 @@ impl HostView {
                     Some(view.update(cx, |view, cx| {
                         let (redraw, quit, toggle_fullscreen, companion, focus, log_folder) = {
                             let mut state = view.state.borrow_mut();
+                            if !state.started {
+                                return false;
+                            }
                             let (toggle, focus) = state.tick(
                                 &background,
                                 window.scale_factor(),
@@ -2085,26 +2095,36 @@ fn launch(cx: &mut App, state: Rc<RefCell<HostState>>, qualification_stdin: bool
         std::future::ready(())
     })
     .detach();
-    if start_windows(cx, &state) && (!qualification_stdin || start_qualification_input(&state)) {
-        cx.activate(true);
-    } else {
-        state.borrow_mut().drain_without_gui("setup-failed");
-        // The launch callback runs before Calloop; quit on a foreground turn.
-        cx.spawn(async move |cx| {
+    cx.spawn(async move |cx| {
+        if start_windows(cx, &state).await {
             {
                 let mut state = state.borrow_mut();
-                if state.quit_requested {
+                if std::mem::take(&mut state.close_on_start) {
+                    state.wm_close();
                     return;
                 }
-                state.quit_requested = true;
+                let update = state.runtime.ui_ready();
+                state.consume(update);
             }
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
-    }
+            if !qualification_stdin || start_qualification_input(&state) {
+                cx.update(|cx| cx.activate(true));
+                return;
+            }
+        }
+        {
+            let mut state = state.borrow_mut();
+            if state.quit_requested {
+                return;
+            }
+            state.drain_without_gui("setup-failed");
+            state.quit_requested = true;
+        }
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
 }
 
-fn start_windows(cx: &mut App, state: &Rc<RefCell<HostState>>) -> bool {
+async fn start_windows(cx: &mut AsyncApp, state: &Rc<RefCell<HostState>>) -> bool {
     let icon = match image::load_from_memory_with_format(
         include_bytes!("../../assets/logo.png"),
         image::ImageFormat::Png,
@@ -2115,8 +2135,9 @@ fn start_windows(cx: &mut App, state: &Rc<RefCell<HostState>>) -> bool {
             return false;
         }
     };
-    let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
-    let Ok(root) = cx.open_window(
+    let bounds = cx.update(|cx| Bounds::centered(None, size(px(960.), px(600.)), cx));
+    let root_state = Rc::clone(state);
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(480.), px(540.))),
@@ -2129,8 +2150,9 @@ fn start_windows(cx: &mut App, state: &Rc<RefCell<HostState>>) -> bool {
             window_decorations: Some(WindowDecorations::Server),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| HostView::new(window, cx, Rc::clone(state))),
-    ) else {
+        move |window, cx| cx.new(|cx| HostView::new(window, cx, root_state)),
+    );
+    let Ok(root) = opening.await else {
         return false;
     };
     let Ok(Some((root_xid, scale))) = root.update(cx, |_, window, _| {
@@ -2140,6 +2162,9 @@ fn start_windows(cx: &mut App, state: &Rc<RefCell<HostState>>) -> bool {
     };
     let hyprland = {
         let mut state = state.borrow_mut();
+        if state.quit_requested {
+            return false;
+        }
         let x11 = state.x11.as_mut().expect("preflighted X11 connection");
         if x11
             .bind(root_xid)
@@ -2171,7 +2196,8 @@ fn start_windows(cx: &mut App, state: &Rc<RefCell<HostState>>) -> bool {
             size: size(px(staging_size), px(staging_size)),
         }
     };
-    let Ok(companion) = cx.open_window(
+    let companion_state = Rc::clone(state);
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(parking)),
             titlebar: None,
@@ -2182,14 +2208,18 @@ fn start_windows(cx: &mut App, state: &Rc<RefCell<HostState>>) -> bool {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| CompanionView::new(Rc::clone(state), mailbox, window, cx)),
-    ) else {
+        move |window, cx| cx.new(|cx| CompanionView::new(companion_state, mailbox, window, cx)),
+    );
+    let Ok(companion) = opening.await else {
         return false;
     };
     let Ok(Some(companion_xid)) = companion.update(cx, |_, window, _| xcb_id(window)) else {
         return false;
     };
     let mut state = state.borrow_mut();
+    if state.quit_requested {
+        return false;
+    }
     let x11 = state.x11.as_mut().expect("preflighted X11 connection");
     if let Err(error) = x11.bind_companion(companion_xid, hyprland) {
         tracing::error!(event_code = "gpui_companion_setup_failed", %error);
@@ -2203,8 +2233,6 @@ fn start_windows(cx: &mut App, state: &Rc<RefCell<HostState>>) -> bool {
     }
     state.started = true;
     let update = state.runtime.native_environment(environment);
-    state.consume(update);
-    let update = state.runtime.ui_ready();
     state.consume(update);
     true
 }

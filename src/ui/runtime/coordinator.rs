@@ -50,6 +50,37 @@ impl RuntimeCoordinator {
             diagnostics,
         ))
     }
+
+    #[cfg(all(test, feature = "gpui-tests"))]
+    pub(crate) fn for_companion_view_test() -> Self {
+        Self::Capture(CaptureRuntime::new_with_catalog(
+            String::new(),
+            Err(
+                crate::media::render_catalog::RendererCatalogError::InvalidPrefix {
+                    detail: "No renderer in the companion view test".into(),
+                },
+            ),
+            StartupSelection {
+                draft: None,
+                auto_open: false,
+                adapt_video: false,
+                restore_profile: false,
+                source_binding: None,
+                topology_pin: None,
+                reason: String::new(),
+                audio_policy: crate::app::settings::StartupAudioPolicy::AutoCard,
+                bootstrap_audio: Default::default(),
+            },
+            PersistenceSession::load(Err("No settings store in the companion view test".into())),
+            crate::diagnostics::DiagnosticsHandle::for_test(),
+            || {
+                Err(crate::domain::capture::AudioError::Control(
+                    "No test audio server".into(),
+                ))
+            },
+        ))
+    }
+
     pub(crate) fn new_qualification(
         prefix: String,
         video: crate::media::qualification::QualificationVideo,

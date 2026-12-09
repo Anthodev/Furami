@@ -1,47 +1,47 @@
 {
   "schema": 1,
-  "rust_version": "1.97.1",
+  "rust_version": "1.100.1",
   "target": "x86_64-unknown-linux-gnu",
   "media_lock_sha256": "87d6286bfa66a22c0ba712e0ae4feabdebd28823a79f6b90a6de66dcbba02caf",
   "toolchain": {
     "rustc": {
-      "url": "https://static.rust-lang.org/dist/rustc-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-      "archive": "rustc-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-      "sha256": "9819d0a32d56bd339585319c80260e332779f5541fd66838ab7e016d6c814819"
+      "url": "https://static.rust-lang.org/dist/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "archive": "rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "sha256": "e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e"
     },
     "cargo": {
-      "url": "https://static.rust-lang.org/dist/cargo-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-      "archive": "cargo-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-      "sha256": "e1be5f5ff7f7f80ca506fb65770b759edbdc6d303781ed71c5de8ec8a8394779"
+      "url": "https://static.rust-lang.org/dist/cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "archive": "cargo-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "sha256": "f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638"
     },
     "rust-std": {
-      "url": "https://static.rust-lang.org/dist/rust-std-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-      "archive": "rust-std-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-      "sha256": "1c1e704ae80126b7de34f72ea2825f7fd01736dec20732faed47374b95282fba"
+      "url": "https://static.rust-lang.org/dist/rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "archive": "rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+      "sha256": "27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1"
     },
     "rust-src": {
-      "url": "https://static.rust-lang.org/dist/rust-src-1.97.1.tar.xz",
-      "archive": "rust-src-1.97.1.tar.xz",
-      "sha256": "e9a1e616d04c6845895c827a178b9227f7c7199f3f4a80af81ab3aff7b80156b"
+      "url": "https://static.rust-lang.org/dist/rust-src-1.100.1.tar.xz",
+      "archive": "rust-src-1.100.1.tar.xz",
+      "sha256": "7fa2b6310c255785f6567c5745b38a7c75070703f777d0c8c53a867019b31128"
     }
   },
   "rust_standard_library": {
     "license_expression": "MIT OR Apache-2.0",
-    "proc_macro_manifest_sha256": "82563b1be3d575d02ce51535920361b804a836b5b4a2a712fd036a254c841d36",
+    "proc_macro_manifest_sha256": "f91d22525f86110eb784ba390dd389033b87e8f7841c071a7803a1c63121a990",
     "notices": [
       {
-        "archive": "rust-std-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-        "path": "rust-std-1.97.1-x86_64-unknown-linux-gnu/LICENSE-APACHE",
+        "archive": "rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+        "path": "rust-std-1.100.1-x86_64-unknown-linux-gnu/LICENSE-APACHE",
         "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
       },
       {
-        "archive": "rust-std-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-        "path": "rust-std-1.97.1-x86_64-unknown-linux-gnu/LICENSE-MIT",
+        "archive": "rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+        "path": "rust-std-1.100.1-x86_64-unknown-linux-gnu/LICENSE-MIT",
         "sha256": "b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1"
       },
       {
-        "archive": "rust-std-1.97.1-x86_64-unknown-linux-gnu.tar.xz",
-        "path": "rust-std-1.97.1-x86_64-unknown-linux-gnu/COPYRIGHT",
+        "archive": "rust-std-1.100.1-x86_64-unknown-linux-gnu.tar.xz",
+        "path": "rust-std-1.100.1-x86_64-unknown-linux-gnu/COPYRIGHT",
         "sha256": "172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af"
       }
     ]

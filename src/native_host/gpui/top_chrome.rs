@@ -434,6 +434,11 @@ impl TopChrome {
             .map(|editor| &editor.group)
     }
 
+    #[cfg(all(test, feature = "gpui-tests"))]
+    pub(super) fn first_mode_field(&self) -> Option<&Entity<TextField>> {
+        self.editor.as_ref().map(|editor| &editor.first)
+    }
+
     pub(super) fn editor_for_popup(&self, popup: Popup) -> Option<&FocusHandle> {
         self.editor
             .as_ref()

@@ -22,17 +22,17 @@ The named Ubuntu packages describe the build environment, **not** redistributed 
 
 ## Building the application against this prefix with the pinned toolchain
 
-The application is built separately (see the [AppImage documentation](../appimage/README.md)). Keep the pinned Rust 1.97.1 and GNU BFD linker for native builds:
+The application is built separately (see the [AppImage documentation](../appimage/README.md)). Use the toolchain pinned in [`rust-toolchain.toml`](../../rust-toolchain.toml) and the GNU BFD linker for native builds:
 
 ```sh
 FURAMI_MEDIA_PREFIX=/absolute/path/to/media/prefix \
-RUSTC=/absolute/path/to/1.97.1/bin/rustc \
-RUSTDOC=/absolute/path/to/1.97.1/bin/rustdoc \
+RUSTC="$(rustup which rustc)" \
+RUSTDOC="$(rustup which rustdoc)" \
 CARGO_ENCODED_RUSTFLAGS=$'-Clinker-features=-lld\x1f-Clink-arg=-fuse-ld=bfd' \
-cargo +1.97.1 build --locked
+rustup run "$(rustup show active-toolchain | cut -d' ' -f1)" cargo build --locked
 ```
 
-`cargo` must be the rustup proxy to accept `+1.97.1`. `RUSTC` and `RUSTDOC` point at the same pinned toolchain, and `\x1f` separates the two encoded flags. The GPUI build needs development files for X11/XCB, fontconfig, FreeType and xkbcommon (including xkbcommon-x11).
+Run from the repository root with the pinned toolchain active. Using `rustup` ensures `cargo`, `RUSTC` and `RUSTDOC` come from that toolchain even if the system Rust binaries precede the rustup proxies on `PATH`. `\x1f` separates the two encoded flags. The GPUI build needs development files for X11/XCB, fontconfig, FreeType and xkbcommon (including xkbcommon-x11).
 
 ## Host audio helpers (runtime requirement, audio enabled only)
 

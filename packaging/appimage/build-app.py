@@ -24,6 +24,8 @@ APP_LOCK = HERE / "app.lock.json"
 STACK_LOCK = HERE.parent / "media/stack.lock.json"
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+RUST_VERSION = "1.100.1"
+RUST_TARGET = "x86_64-unknown-linux-gnu"
 PATCH_SPEC = importlib.util.spec_from_file_location("furami_app_media_patches", STACK_LOCK.with_name("source-patches.py"))
 source_patches = importlib.util.module_from_spec(PATCH_SPEC)
 PATCH_SPEC.loader.exec_module(source_patches)
@@ -164,7 +166,7 @@ def dependency_roles(metadata):
 
 def verify_candidate_graph(packages, roles):
     selected = {package["name"] for package in packages if roles[package["id"]] != "not-selected"}
-    if not any(package["name"] == "gpui-pre" and roles[package["id"]] == "shipped-code-candidate"
+    if not any(package["name"] == "gpui" and roles[package["id"]] == "shipped-code-candidate"
                for package in packages):
         raise ValueError("application Cargo graph is missing the GPUI runtime dependency")
     qt = sorted(name for name in selected
@@ -258,8 +260,8 @@ def rust_std_crate_license(name, source_path, manifest, app_lock):
     # verified COPYRIGHT and accompanying license texts supply Rust's default.
     if (name == source_path == package.get("name") == "proc_macro"
             and "license" not in package and "license-file" not in package
-            and app_lock["rust_version"] == "1.97.1"
-            and app_lock["target"] == "x86_64-unknown-linux-gnu"
+            and app_lock["rust_version"] == RUST_VERSION
+            and app_lock["target"] == RUST_TARGET
             and hashlib.sha256(manifest).hexdigest() ==
             app_lock["rust_standard_library"].get("proc_macro_manifest_sha256")):
         return None, app_lock["rust_standard_library"]["license_expression"]
@@ -289,6 +291,11 @@ def verified_rust_std_notices(directory, app_lock):
                 raise ValueError(f"Rust std notice hash mismatch: {item['path']}")
             verified.append((item, content))
     return verified
+
+
+def rust_src_library(app_lock):
+    archive = app_lock["toolchain"]["rust-src"]["archive"]
+    return archive.removesuffix(".tar.xz") + "/rust-src/lib/rustlib/src/rust/library"
 
 
 def rust_std_closure(output, linked_archives, app_lock, cache=None):
@@ -334,7 +341,7 @@ def rust_std_closure(output, linked_archives, app_lock, cache=None):
     return {"version": app_lock["rust_version"], "target": app_lock["target"],
             "license_expression": license_info["license_expression"],
             "source": {"archive": source["archive"], "sha256": source["sha256"],
-                       "path": f"rust-src-{app_lock['rust_version']}/rust-src/lib/rustlib/src/rust/library"},
+                       "path": rust_src_library(app_lock)},
             "notices": license_info["notices"], "archives": archives}
 
 
@@ -475,15 +482,17 @@ def run_build(media, output, cache, stack, label, inputs):
 def build_app(media, output, cache):
     app_lock = json.loads(APP_LOCK.read_text())
     stack = json.loads(STACK_LOCK.read_text())
-    if app_lock.get("schema") != 1 or app_lock.get("rust_version") != "1.97.1" or app_lock.get("target") != "x86_64-unknown-linux-gnu":
-        raise ValueError("app toolchain lock must pin Rust 1.97.1 and Linux x86_64")
+    if (app_lock.get("schema") != 1 or app_lock.get("rust_version") != RUST_VERSION
+            or app_lock.get("target") != RUST_TARGET):
+        raise ValueError(f"app toolchain lock must pin Rust {RUST_VERSION} and Linux x86_64")
     if app_lock.get("media_lock_sha256") != sha256(STACK_LOCK):
         raise ValueError("app lock media SHA256 differs from frozen stack.lock.json")
     sources = app_lock.get("toolchain", {})
+    version, target = app_lock["rust_version"], app_lock["target"]
     if set(sources) != {"rustc", "cargo", "rust-std", "rust-src"} or any(
         not HEX.fullmatch(entry.get("sha256", "")) or
-        entry.get("archive") != (f"{name}-1.97.1.tar.xz" if name == "rust-src"
-                                 else f"{name}-1.97.1-x86_64-unknown-linux-gnu.tar.xz") or
+        entry.get("archive") != (f"{name}-{version}.tar.xz" if name == "rust-src"
+                                 else f"{name}-{version}-{target}.tar.xz") or
         entry.get("url") != "https://static.rust-lang.org/dist/" + entry.get("archive", "")
         for name, entry in sources.items()
     ):

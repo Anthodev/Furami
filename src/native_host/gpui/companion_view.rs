@@ -1197,3 +1197,148 @@ mod tests {
         assert_eq!(device_extent(px(40_000.), px(540.), 2.), None);
     }
 }
+
+#[cfg(all(test, feature = "gpui-tests"))]
+mod interaction_tests {
+    use super::*;
+    use crate::ui::projection::{IntervalRange, Rate, RateRow, Rational, Selection};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn gpui_host_companion_escape_editing_preserves_selector_and_outside_closes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(super::super::text_field::register_keys);
+        let mut runtime = RuntimeCoordinator::for_companion_view_test();
+        let mut snapshot = runtime
+            .poll()
+            .ui_snapshot
+            .expect("initial capture projection");
+        let projection = Rc::make_mut(&mut snapshot);
+        projection.can_edit_selection = true;
+        projection.selection = Some(Selection {
+            source_key: "fixture".into(),
+            source_label: "Capture fixture".into(),
+            source_available: true,
+            size: None,
+            rate: Some(Rate {
+                numerator: 60,
+                denominator: 1,
+                text: "60/1".into(),
+            }),
+            format_policy: "auto",
+            manual_format_key: String::new(),
+            requested_format_label: String::new(),
+            resolved_format_label: String::new(),
+            audio_enabled: false,
+            audio_input_key: String::new(),
+            audio_input_label: String::new(),
+            renderer: Default::default(),
+        });
+        projection.catalog.interval_ranges.push(IntervalRange {
+            format_key: "NV12".into(),
+            kind: "continuous",
+            min: Rational {
+                numerator: 1,
+                denominator: 60,
+            },
+            max: Rational {
+                numerator: 1,
+                denominator: 30,
+            },
+            step: None,
+        });
+        projection.catalog.rate_rows.push(RateRow {
+            key: "60/1".into(),
+            label: "60 fps".into(),
+            numerator: 60,
+            denominator: 1,
+            exact: "60/1".into(),
+            eligible: true,
+            reason: String::new(),
+        });
+        let mut host = HostState::new(runtime, None, "");
+        host.view.snapshot = Some(snapshot);
+        host.overlay_opacity = 1.;
+        host.started = true;
+        host.chrome
+            .reconcile(true, host.view.snapshot.as_deref(), Instant::now());
+        host.chrome.open_popup(top_chrome::RATE_ID, Instant::now());
+        let popup = host.chrome.popup().expect("open rate selector");
+        let mailbox = Rc::clone(&host.companion_paint);
+        let state = Rc::new(RefCell::new(host));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        let (field, panel, invoker) = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let top = view.read(cx).top.as_ref().expect("capture chrome");
+            let panel = top_chrome::popup_root(top);
+            let field = top
+                .first_mode_field()
+                .expect("rendered manual framerate field")
+                .clone();
+            let invoker = top_chrome::restore_handle(top, top_chrome::RATE_ID).unwrap();
+            assert!(panel.is_rendered(window));
+            let focus = field.read(cx).handle();
+            assert!(focus.is_rendered(window));
+            focus.focus(window, cx);
+            window.draw(cx).clear(cx);
+            (field, panel, invoker)
+        });
+
+        cx.simulate_keystrokes("end 5");
+        cx.update(|_, cx| {
+            assert_eq!(field.read(cx).text(), "60/15");
+            assert!(field.read(cx).is_dirty());
+        });
+
+        cx.simulate_keystrokes("escape");
+        assert_eq!(state.borrow().chrome.popup(), Some(popup));
+        assert!(
+            state
+                .borrow()
+                .view
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.intent_error.as_ref())
+                .is_none()
+        );
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(panel.is_rendered(window));
+            let field = field.read(cx);
+            assert!(field.handle().is_focused(window));
+            assert_eq!(field.text(), "60/15");
+            assert!(field.is_dirty());
+        });
+
+        cx.simulate_keystrokes("tab");
+        assert_eq!(state.borrow().chrome.popup(), Some(popup));
+        {
+            let state = state.borrow();
+            let refusal = state
+                .view
+                .snapshot
+                .as_deref()
+                .and_then(|snapshot| snapshot.intent_error.as_ref())
+                .expect("guarded setRate refusal");
+            assert_eq!(refusal.action, "setRate");
+            assert_eq!(refusal.field, "rate");
+        }
+        cx.update(|window, cx| {
+            let field = field.read(cx);
+            assert!(!field.handle().is_focused(window));
+            assert!(!field.is_dirty());
+            assert_eq!(field.text(), "60/15");
+        });
+
+        cx.simulate_keystrokes("escape");
+        assert_eq!(state.borrow().chrome.popup(), None);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(!panel.is_rendered(window));
+            assert!(invoker.is_focused(window));
+        });
+    }
+}

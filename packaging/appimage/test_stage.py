@@ -336,35 +336,35 @@ class StageIntegrityTests(unittest.TestCase):
             app, appdir = root / "app", root / "AppDir"
             (app / "sources").mkdir(parents=True)
             appdir.mkdir()
-            linked_path = "first/rust/lib/rustlib/x86_64-unknown-linux-gnu/lib/libstd-abcd.rlib"
+            version, target = "1.100.1", "x86_64-unknown-linux-gnu"
+            source_library = f"rust-src-{version}/rust-src/lib/rustlib/src/rust/library"
+            linked_path = f"first/rust/lib/rustlib/{target}/lib/libstd-abcd.rlib"
             linked = app / linked_path
             linked.parent.mkdir(parents=True)
             linked.write_bytes(b"linked upstream standard library")
-            vendor_path = "first/rust/lib/rustlib/x86_64-unknown-linux-gnu/lib/libmemchr-def.rlib"
+            vendor_path = f"first/rust/lib/rustlib/{target}/lib/libmemchr-def.rlib"
             vendor_binary = app / vendor_path
             vendor_binary.write_bytes(b"linked vendored Rust library")
-            proc_macro_path = "first/rust/lib/rustlib/x86_64-unknown-linux-gnu/lib/libproc_macro-1234.rlib"
+            proc_macro_path = f"first/rust/lib/rustlib/{target}/lib/libproc_macro-1234.rlib"
             proc_macro_binary = app / proc_macro_path
             proc_macro_binary.write_bytes(b"linked toolchain proc_macro")
             proc_macro_manifest = b'[package]\nname = "proc_macro"\nversion = "0.0.0"\n'
-            source_file = app / "sources/rust-src-1.97.1.tar.xz"
+            source_file = app / f"sources/rust-src-{version}.tar.xz"
             with tarfile.open(source_file, "w:xz") as archive:
                 content = b'[package]\nname = "std"\nlicense = "MIT OR Apache-2.0"\n'
-                member = tarfile.TarInfo(
-                    "rust-src-1.97.1/rust-src/lib/rustlib/src/rust/library/std/Cargo.toml")
+                member = tarfile.TarInfo(f"{source_library}/std/Cargo.toml")
                 member.size = len(content)
                 archive.addfile(member, io.BytesIO(content))
-                directory = "rust-src-1.97.1/rust-src/lib/rustlib/src/rust/library/vendor/memchr-2.7.6/"
+                directory = f"{source_library}/vendor/memchr-2.8.3/"
                 for name, content in (("Cargo.toml", b'[package]\nname = "memchr"\nlicense = "Unlicense OR MIT"\n'),
                                       ("LICENSE-MIT", b"vendored exact MIT permission\n")):
                     member = tarfile.TarInfo(directory + name)
                     member.size = len(content)
                     archive.addfile(member, io.BytesIO(content))
-                member = tarfile.TarInfo(
-                    "rust-src-1.97.1/rust-src/lib/rustlib/src/rust/library/proc_macro/Cargo.toml")
+                member = tarfile.TarInfo(f"{source_library}/proc_macro/Cargo.toml")
                 member.size = len(proc_macro_manifest)
                 archive.addfile(member, io.BytesIO(proc_macro_manifest))
-            distribution = app / "sources/rust-std-1.97.1-x86_64-unknown-linux-gnu.tar.xz"
+            distribution = app / f"sources/rust-std-{version}-{target}.tar.xz"
             prefix = distribution.name.removesuffix(".tar.xz")
             notices = []
             with tarfile.open(distribution, "w:xz") as archive:
@@ -379,14 +379,14 @@ class StageIntegrityTests(unittest.TestCase):
                 "rust-src": {"archive": source_file.name, "sha256": stage.digest(source_file)},
                 "rust-std": {"archive": distribution.name, "sha256": stage.digest(distribution)}},
                 "binary": {"linked_archives": [linked_path, vendor_path, proc_macro_path], "rust_standard_library": {
-                    "version": "1.97.1", "target": "x86_64-unknown-linux-gnu",
+                    "version": version, "target": target,
                     "license_expression": "MIT OR Apache-2.0",
                     "source": {"archive": source_file.name, "sha256": stage.digest(source_file),
-                               "path": "rust-src-1.97.1/rust-src/lib/rustlib/src/rust/library"},
+                               "path": source_library},
                     "archives": [{"name": "std", "source_path": "std",
                                   "license_expression": "MIT OR Apache-2.0",
                                   "path": linked_path, "sha256": stage.digest(linked)},
-                                 {"name": "memchr", "source_path": "vendor/memchr-2.7.6",
+                                 {"name": "memchr", "source_path": "vendor/memchr-2.8.3",
                                   "license_expression": "Unlicense OR MIT",
                                   "path": vendor_path, "sha256": stage.digest(vendor_binary)},
                                  {"name": "proc_macro", "source_path": "proc_macro",
@@ -394,8 +394,8 @@ class StageIntegrityTests(unittest.TestCase):
                                   "path": proc_macro_path, "sha256": stage.digest(proc_macro_binary)}],
                     "notices": notices}}}
             owners = {}
-            lock = {"toolchain": manifest["toolchain"], "rust_version": "1.97.1",
-                    "target": "x86_64-unknown-linux-gnu", "rust_standard_library": {
+            lock = {"toolchain": manifest["toolchain"], "rust_version": version,
+                    "target": target, "rust_standard_library": {
                         "license_expression": "MIT OR Apache-2.0",
                         "proc_macro_manifest_sha256": hashlib.sha256(proc_macro_manifest).hexdigest(),
                         "notices": [dict(notice) for notice in notices]}}

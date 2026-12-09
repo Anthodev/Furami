@@ -35,12 +35,19 @@ printf '%s  %s\n' "$APT_DEBS_SHA256" /build/evidence/apt-debs.sha256 | sha256sum
 
 # Official component installers supply rustc, cargo, std, and corresponding
 # standard-library sources; never use Fedora's cargo/rustc.
-for component in rustc cargo rust-std rust-src; do
-  archive=$(python3 - "$component" <<'PY'
-import json, sys
-print(json.load(open('/workspace/packaging/appimage/app.lock.json'))['toolchain'][sys.argv[1]]['archive'])
+toolchain=$(python3 - <<'PY'
+import json
+with open('/workspace/packaging/appimage/app.lock.json') as source:
+    lock = json.load(source)
+print(lock['rust_version'])
+for component in ('rustc', 'cargo', 'rust-std', 'rust-src'):
+    print(component, lock['toolchain'][component]['archive'])
 PY
 )
+mapfile -t toolchain_entries <<< "$toolchain"
+rust_version=${toolchain_entries[0]}
+for entry in "${toolchain_entries[@]:1}"; do
+  read -r component archive <<< "$entry"
   mkdir -p "/build/toolchain-$component"
   tar -xf "/sources/$archive" --strip-components=1 -C "/build/toolchain-$component"
   "/build/toolchain-$component/install.sh" --prefix=/build/rust --disable-ldconfig >/build/evidence/install-"$component".log
@@ -48,8 +55,8 @@ done
 export PATH="/build/rust/bin:$PATH"
 rustc --version --verbose > /build/evidence/rustc-version.txt
 cargo --version --verbose > /build/evidence/cargo-version.txt
-[[ "$(rustc --version)" == 'rustc 1.97.1 '* ]]
-[[ "$(cargo --version)" == 'cargo 1.97.1 '* ]]
+[[ "$(rustc --version)" == "rustc $rust_version "* ]]
+[[ "$(cargo --version)" == "cargo $rust_version "* ]]
 [[ -d /build/rust/lib/rustlib/src/rust/library ]] || {
   echo 'verified Rust standard-library sources missing from installed toolchain' >&2
   exit 1

@@ -37,15 +37,16 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Pixels, Role, ScrollHandle,
-    SharedString, Size, Stateful, Subscription, Toggled, TransformationMatrix, WeakEntity, Window,
-    canvas, div, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Pixels, Role,
+    ScrollHandle, SharedString, Size, Stateful, Subscription, Toggled, TransformationMatrix,
+    WeakEntity, Window, canvas, div, prelude::*, px,
 };
 
 use crate::ui::projection::{Selection, Size as ProjectedSize, Snapshot};
 
 use super::{
     HostState, PendingFullscreen, brume,
+    capture_context::capture_incident,
     chrome::Popup,
     companion_view::{CompanionView, PanelBounds, measure_panel},
     controls::{Activate, Activation, HitRegions, rate_fps},
@@ -63,12 +64,14 @@ pub(super) const RATE_ID: &str = "rate";
 
 /// Catalog refresh cadence while a source/size/rate popup is open.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-/// Ribbon cells wrap to two rows of three below this logical width, measured
-/// on the ribbon extent (the client width minus the two window margins).
-const COMPACT_RIBBON_MAX: f32 = 660.;
-/// Selector surface width: the shared max content width plus both edge insets,
-/// clamped to the ribbon extent by the caller.
-const POPUP_TOTAL_WIDTH: f32 = brume::POPUP_MAX_WIDTH + 2. * brume::EDGE;
+const RIBBON_HEIGHT: f32 = brume::CONTROL_HEIGHT + 2. * brume::DIVIDER_WIDTH;
+const RIBBON_INSET: f32 = brume::GAP_SMALL + brume::DIVIDER_WIDTH;
+const RIBBON_ICON: f32 = 16.;
+const RIBBON_FOCUS_BORDER: f32 = 2.;
+const RIBBON_DENSE_PADDING: f32 = 3.;
+const RIBBON_DENSE_GAP: f32 = 2.;
+const RIBBON_OUTPUT_PREVIEW: f32 = 64.;
+const PICKER_TITLE_INSET: f32 = 16.;
 
 /// Which selector surface a popup invoker names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +102,67 @@ impl SelectorKind {
             SIZE_ID => Some(Self::Size),
             RATE_ID => Some(Self::Rate),
             _ => None,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Source => "Capture source",
+            Self::Output => "Playback output",
+            Self::Size => "Resolution",
+            Self::Rate => "Framerate",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RibbonControl {
+    Picker(SelectorKind),
+    Window,
+}
+
+impl RibbonControl {
+    const ALL: [Self; 5] = [
+        Self::Picker(SelectorKind::Source),
+        Self::Picker(SelectorKind::Output),
+        Self::Picker(SelectorKind::Size),
+        Self::Picker(SelectorKind::Rate),
+        Self::Window,
+    ];
+
+    fn selector(self) -> Option<SelectorKind> {
+        match self {
+            Self::Picker(kind) => Some(kind),
+            Self::Window => None,
+        }
+    }
+
+    fn presentation(self, fullscreen: bool) -> (&'static str, &'static str, &'static str) {
+        use SelectorKind::{Output, Rate, Size, Source};
+        let (id, icon) = match self {
+            Self::Picker(Source) => ("ribbon-source", "camera"),
+            Self::Picker(Output) => ("ribbon-output", "headphones"),
+            Self::Picker(Size) => ("ribbon-resolution", "device-desktop"),
+            Self::Picker(Rate) => ("ribbon-rate", "activity"),
+            Self::Window => (
+                "ribbon-fullscreen",
+                if fullscreen { "minimize" } else { "browser" },
+            ),
+        };
+        (
+            id,
+            icon,
+            self.selector().map_or("Window", SelectorKind::title),
+        )
+    }
+
+    fn focus(self, top: &TopChrome) -> &FocusHandle {
+        match self {
+            Self::Picker(SelectorKind::Source) => &top.source,
+            Self::Picker(SelectorKind::Output) => &top.audio,
+            Self::Picker(SelectorKind::Size) => &top.resolution,
+            Self::Picker(SelectorKind::Rate) => &top.rate,
+            Self::Window => &top.fullscreen,
         }
     }
 }
@@ -156,18 +220,123 @@ fn decimal_token(value: &str) -> Option<u64> {
     }
 }
 
-/// Same ribbon geometry for the ribbon and the popup surface: extent, height
-/// and the compact two-rows-of-three wrap.
-fn ribbon_metrics(viewport: Size<Pixels>) -> (f32, f32, bool) {
+struct RibbonLayout {
+    left: f32,
+    width: f32,
+    cell_widths: [f32; 5],
+    truncated: [bool; 2],
+    padding: f32,
+    gap: f32,
+}
+
+impl RibbonLayout {
+    fn chrome(padding: f32, gap: f32) -> (f32, f32) {
+        let cell = RIBBON_ICON + brume::GAP_SMALL + 2. * padding;
+        let frame = 2. * RIBBON_INSET + 4. * gap;
+        (cell, frame)
+    }
+
+    fn fit(window: &Window, values: &[SharedString; 5]) -> (Self, f32) {
+        let width = f32::from(window.viewport_size().width);
+        let mut font_size = brume::FONT_SIZE;
+        let measure = |font_size| {
+            values
+                .each_ref()
+                .map(|value| text_width(window, value, font_size))
+        };
+        let mut text = measure(font_size);
+        let fixed: f32 = text[2..].iter().sum();
+        let (cell, frame) = Self::chrome(RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP);
+        let limit = width - 2. * brume::WINDOW_MARGIN - frame - 5. * cell - 2. * font_size;
+        if fixed > limit && limit > 0. {
+            font_size *= limit / fixed;
+            text = measure(font_size);
+        }
+        (Self::new(width, text), font_size)
+    }
+
+    fn new(viewport_width: f32, mut text: [f32; 5]) -> Self {
+        let available = (viewport_width - 2. * brume::WINDOW_MARGIN).max(1.);
+        let (full_cell, full_frame) = Self::chrome(6., 4.);
+        let (padding, gap) = if text.iter().sum::<f32>() + 5. * full_cell + full_frame <= available
+        {
+            (6., 4.)
+        } else {
+            (RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP)
+        };
+        let (cell, frame) = Self::chrome(padding, gap);
+
+        let [source, output, size, rate, window] = text;
+        let budget = (available - frame - 5. * cell - size - rate - window).max(0.);
+        let remaining = budget - source;
+        let output_budget = if remaining >= output.min(RIBBON_OUTPUT_PREVIEW) {
+            remaining
+        } else {
+            (budget * 0.5).max(remaining)
+        };
+        text[1] = output.min(output_budget);
+        text[0] = source.min(budget - text[1]);
+        let truncated = [text[0] < source, text[1] < output];
+
+        let cell_widths = text.map(|value| value + cell);
+        let width = frame + cell_widths.iter().sum::<f32>();
+        Self {
+            left: (viewport_width - width) * 0.5,
+            width,
+            cell_widths,
+            truncated,
+            padding,
+            gap,
+        }
+    }
+
+    fn cell_left(&self, index: usize) -> f32 {
+        self.left
+            + RIBBON_INSET
+            + index as f32 * self.gap
+            + self.cell_widths[..index].iter().sum::<f32>()
+    }
+
+    fn hovered(&self, window: &Window) -> Option<RibbonControl> {
+        let pointer = window.mouse_position();
+        let top = brume::WINDOW_MARGIN + brume::DIVIDER_WIDTH;
+        if !window.is_window_hovered()
+            || pointer.y < px(top)
+            || pointer.y >= px(top + brume::CONTROL_HEIGHT)
+        {
+            return None;
+        }
+        self.cell_widths
+            .iter()
+            .enumerate()
+            .find_map(|(index, width)| {
+                let left = self.cell_left(index);
+                (pointer.x >= px(left) && pointer.x < px(left + width))
+                    .then_some(RibbonControl::ALL[index])
+            })
+    }
+
+    fn picker(&self, viewport: Size<Pixels>) -> Bounds<Pixels> {
+        let margin = brume::WINDOW_MARGIN;
+        let width = brume::POPUP_MAX_WIDTH.min((f32::from(viewport.width) - 2. * margin).max(1.));
+        let top = below_ribbon();
+        Bounds::new(
+            gpui::point(
+                px(clamp_to_window(self.left, width, f32::from(viewport.width))),
+                px(top),
+            ),
+            gpui::size(px(width), (viewport.height - px(top + margin)).max(px(1.))),
+        )
+    }
+}
+
+fn clamp_to_window(left: f32, width: f32, viewport_width: f32) -> f32 {
     let margin = brume::WINDOW_MARGIN;
-    let width = (f32::from(viewport.width) - 2. * margin).max(1.);
-    let compact = width < COMPACT_RIBBON_MAX;
-    let height = if compact {
-        brume::RIBBON_HEIGHT * 2.
-    } else {
-        brume::RIBBON_HEIGHT
-    };
-    (width, height, compact)
+    left.min(viewport_width - margin - width).max(margin)
+}
+
+pub(super) fn below_ribbon() -> f32 {
+    brume::WINDOW_MARGIN + RIBBON_HEIGHT + brume::GAP
 }
 
 fn accepts_chrome(state: &HostState) -> bool {
@@ -688,14 +857,7 @@ fn valid_exact_rate(text: &str) -> bool {
 /// The ribbon focus handle a selector popup returns focus to when it is
 /// dismissed.
 pub(super) fn restore_handle(top: &TopChrome, invoker: &'static str) -> Option<FocusHandle> {
-    let handle = match invoker {
-        SOURCE_ID => &top.source,
-        OUTPUT_ID => &top.audio,
-        SIZE_ID => &top.resolution,
-        RATE_ID => &top.rate,
-        _ => return None,
-    };
-    Some(handle.clone())
+    SelectorKind::from_invoker(invoker).map(|kind| RibbonControl::Picker(kind).focus(top).clone())
 }
 
 /// The popup panel's own focus handle, used when a selector surface has no
@@ -728,13 +890,10 @@ fn ribbon_targets(top: &TopChrome, state: &HostState) -> Vec<FocusTarget> {
     if state.view.snapshot.is_none() {
         return Vec::new();
     }
-    vec![
-        FocusTarget::plain(&top.source),
-        FocusTarget::plain(&top.audio),
-        FocusTarget::plain(&top.resolution),
-        FocusTarget::plain(&top.rate),
-        FocusTarget::plain(&top.fullscreen),
-    ]
+    RibbonControl::ALL
+        .into_iter()
+        .map(|control| FocusTarget::plain(control.focus(top)))
+        .collect()
 }
 
 fn popup_targets(
@@ -872,343 +1031,213 @@ pub(super) fn paint(
         // the window.
         return div();
     }
-    let mut root = div().child(paint_ribbon(
-        top,
-        host,
-        popup.is_none(),
-        regions,
-        window,
-        cx,
-    ));
-    if let Some(popup) = popup
-        && let Some(kind) = SelectorKind::from_invoker(popup.invoker)
-    {
-        let state = host.borrow();
-        if let Some(snapshot) = state.view.snapshot.as_deref() {
-            root = root.child(paint_popup(
-                top, host, kind, popup, snapshot, panel, regions, window, cx,
+    let state = host.borrow();
+    let snapshot = state.view.snapshot.as_deref();
+    let fullscreen = state.view.fullscreen;
+    let values = ribbon_values(snapshot, fullscreen);
+    let viewport = window.viewport_size();
+    let (layout, font_size) = RibbonLayout::fit(window, &values);
+    let picker = popup.and_then(|popup| SelectorKind::from_invoker(popup.invoker));
+    let interactive = popup.is_none() && snapshot.is_some();
+    let hint = (interactive && !snapshot.is_some_and(capture_incident))
+        .then(|| {
+            if state.chrome.keyboard_focused() || window.last_input_was_keyboard() {
+                RibbonControl::ALL
+                    .into_iter()
+                    .find(|control| control.focus(top).is_focused(window))
+            } else {
+                layout.hovered(window)
+            }
+        })
+        .flatten();
+    let keyboard_focused = state.chrome.keyboard_focused();
+    let weak = cx.weak_entity();
+    let mut ribbon = div()
+        .absolute()
+        .left(px(layout.left))
+        .top(px(brume::WINDOW_MARGIN))
+        .w(px(layout.width))
+        .h(px(RIBBON_HEIGHT))
+        .flex()
+        .items_center()
+        .px(px(brume::GAP_SMALL))
+        .gap(px(layout.gap))
+        .rounded(px(brume::RADIUS_SURFACE))
+        .bg(brume::SURFACE)
+        .border_1()
+        .border_color(brume::DIVIDER);
+
+    let mut hint_element = None;
+    for (index, (control, value)) in RibbonControl::ALL.into_iter().zip(values).enumerate() {
+        let (id, icon, title) = control.presentation(fullscreen);
+        let name: SharedString = format!("{title}: {value}").into();
+        if hint == Some(control) {
+            hint_element = Some(paint_hint(
+                name.clone(),
+                layout.cell_left(index),
+                viewport.width.into(),
+                window,
             ));
         }
+        let tint = if snapshot.is_some() {
+            brume::SECONDARY
+        } else {
+            brume::DISABLED_TEXT
+        };
+        let focus = control.focus(top);
+        let mut cell = div()
+            .id(id)
+            .accessibility_id(id)
+            .w(px(layout.cell_widths[index]))
+            .h(px(brume::CONTROL_HEIGHT))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .px(px(layout.padding - RIBBON_FOCUS_BORDER))
+            .gap(px(brume::GAP_SMALL))
+            .rounded(px(brume::RADIUS_CONTROL))
+            .border_2()
+            .border_color(
+                if interactive && keyboard_focused && focus.is_focused(window) {
+                    brume::ACCENT.into()
+                } else {
+                    gpui::transparent_black()
+                },
+            )
+            .role(Role::Button)
+            .aria_label(name)
+            .tab_stop(interactive)
+            .when(control == RibbonControl::Window, |cell| {
+                cell.aria_description(if fullscreen {
+                    "Exit full screen"
+                } else {
+                    "Enter full screen"
+                })
+            })
+            .when(picker.is_some() && picker == control.selector(), |cell| {
+                cell.bg(brume::CONTROL_HOVER)
+            })
+            .child(glyph(brume::icon(icon), RIBBON_ICON, tint))
+            .child(
+                div()
+                    .text_size(px(font_size))
+                    .text_color(if snapshot.is_some() {
+                        brume::FOREGROUND
+                    } else {
+                        tint
+                    })
+                    .whitespace_nowrap()
+                    .when(layout.truncated.get(index) == Some(&true), |value| {
+                        value.flex_1().min_w(px(0.)).truncate()
+                    })
+                    .child(value),
+            );
+        if interactive {
+            let view = weak.clone();
+            cell = with_activation(
+                cell.track_focus(focus)
+                    .focus_visible(|style| style.border_color(brume::ACCENT))
+                    .hover(|style| style.bg(brume::CONTROL_HOVER))
+                    .active(|style| style.bg(brume::CONTROL_PRESSED))
+                    .on_hover(move |_, _, cx| {
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    })
+                    .child(hit_layer(regions, -RIBBON_FOCUS_BORDER)),
+                ribbon_activate(Rc::clone(host), weak.clone(), control.selector()),
+            );
+        }
+        ribbon = ribbon.child(cell);
+    }
+
+    let mut root = div().child(ribbon).children(hint_element);
+    if let (Some(kind), Some(popup), Some(snapshot)) = (picker, popup, snapshot) {
+        root = root.child(paint_popup(
+            top,
+            host,
+            kind,
+            popup,
+            snapshot,
+            layout.picker(viewport),
+            panel,
+            regions,
+            window,
+            cx,
+        ));
     }
     root
 }
 
-fn paint_ribbon(
-    top: &mut TopChrome,
-    host: &Rc<RefCell<HostState>>,
-    enabled: bool,
-    regions: &HitRegions,
-    window: &mut Window,
-    cx: &mut Context<CompanionView>,
-) -> Div {
-    let viewport = window.viewport_size();
-    let (width, height, compact) = ribbon_metrics(viewport);
-    let weak = cx.weak_entity();
-    let state = host.borrow();
-    let Some(snapshot) = state.view.snapshot.as_deref() else {
-        // No projection yet: the ribbon is disabled but still paints its
-        // cells.
-        let source = ribbon_cell(
-            "ribbon-source",
-            "camera",
-            "Source",
-            "—".into(),
-            true,
-            false,
-            "Capture source".into(),
-            &top.source,
-            regions,
-            None,
-        );
-        let audio = ribbon_cell(
-            "ribbon-output",
-            "headphones",
-            "Audio",
+fn ribbon_values(snapshot: Option<&Snapshot>, fullscreen: bool) -> [SharedString; 5] {
+    let field = |value: &str, fallback: &'static str| {
+        if value.is_empty() {
+            SharedString::new_static(fallback)
+        } else if value.contains(['\n', '\r']) {
+            value.replace(['\n', '\r'], " ").into()
+        } else {
+            value.into()
+        }
+    };
+    let fullscreen = SharedString::new_static(if fullscreen {
+        "Full screen"
+    } else {
+        "Windowed"
+    });
+    let Some(snapshot) = snapshot else {
+        let unavailable = SharedString::new_static("—");
+        return [
+            unavailable.clone(),
             "Auto".into(),
-            true,
-            false,
-            "Playback audio output".into(),
-            &top.audio,
-            regions,
-            None,
-        );
-        let size = ribbon_cell(
-            "ribbon-resolution",
-            "maximize",
-            "Resolution",
-            "—".into(),
-            true,
-            false,
-            "Capture resolution".into(),
-            &top.resolution,
-            regions,
-            None,
-        );
-        let rate = ribbon_cell(
-            "ribbon-rate",
-            "refresh",
-            "Framerate",
-            "—".into(),
-            true,
-            false,
-            "Framerate".into(),
-            &top.rate,
-            regions,
-            None,
-        );
-        let fullscreen = ribbon_cell(
-            "ribbon-fullscreen",
-            "maximize",
-            "Window",
-            "Windowed".into(),
-            false,
-            false,
-            "Enter full screen".into(),
-            &top.fullscreen,
-            regions,
-            None,
-        );
-        return ribbon_surface(
-            width,
-            height,
-            compact,
-            source.into_any_element(),
-            audio.into_any_element(),
-            size.into_any_element(),
-            rate.into_any_element(),
-            fullscreen.into_any_element(),
-        );
+            unavailable.clone(),
+            unavailable,
+            fullscreen,
+        ];
     };
-    let fullscreen = state.view.fullscreen;
-    let fullscreen_value: SharedString = if fullscreen {
-        "Full screen".into()
-    } else {
-        "Windowed".into()
-    };
-    let fullscreen_icon = if fullscreen { "minimize" } else { "maximize" };
-    let fullscreen_a11y: SharedString = if fullscreen {
-        "Exit full screen".into()
-    } else {
-        "Enter full screen".into()
-    };
-    let source_value: SharedString = if snapshot.live.source_label.is_empty() {
-        "—".into()
-    } else {
-        snapshot.live.source_label.clone().into()
-    };
-    let audio_value: SharedString = if snapshot.output.selected_label.is_empty() {
-        "Auto".into()
-    } else {
-        snapshot.output.selected_label.clone().into()
-    };
-    let size_value: SharedString = if snapshot.live.size_label.is_empty() {
-        "—".into()
-    } else {
-        snapshot.live.size_label.clone().into()
-    };
-    let rate_value: SharedString = if snapshot.live.rate_label.is_empty() {
-        "—".into()
-    } else {
-        rate_fps(&snapshot.live.rate_label).into()
-    };
-    let source = ribbon_cell(
-        "ribbon-source",
-        "camera",
-        "Source",
-        source_value,
-        true,
-        enabled,
-        "Capture source".into(),
-        &top.source,
-        regions,
-        enabled.then(|| ribbon_activate(Rc::clone(host), weak.clone(), Some(SelectorKind::Source))),
-    );
-    let audio = ribbon_cell(
-        "ribbon-output",
-        "headphones",
-        "Audio",
-        audio_value,
-        true,
-        enabled,
-        "Playback audio output".into(),
-        &top.audio,
-        regions,
-        enabled.then(|| ribbon_activate(Rc::clone(host), weak.clone(), Some(SelectorKind::Output))),
-    );
-    let size = ribbon_cell(
-        "ribbon-resolution",
-        "maximize",
-        "Resolution",
-        size_value,
-        true,
-        enabled,
-        "Capture resolution".into(),
-        &top.resolution,
-        regions,
-        enabled.then(|| ribbon_activate(Rc::clone(host), weak.clone(), Some(SelectorKind::Size))),
-    );
-    let rate = ribbon_cell(
-        "ribbon-rate",
-        "refresh",
-        "Framerate",
-        rate_value,
-        true,
-        enabled,
-        "Framerate".into(),
-        &top.rate,
-        regions,
-        enabled.then(|| ribbon_activate(Rc::clone(host), weak.clone(), Some(SelectorKind::Rate))),
-    );
-    let fullscreen_cell = ribbon_cell(
-        "ribbon-fullscreen",
-        fullscreen_icon,
-        "Window",
-        fullscreen_value,
-        false,
-        enabled,
-        fullscreen_a11y,
-        &top.fullscreen,
-        regions,
-        enabled.then(|| ribbon_activate(Rc::clone(host), weak, None)),
-    );
-    ribbon_surface(
-        width,
-        height,
-        compact,
-        source.into_any_element(),
-        audio.into_any_element(),
-        size.into_any_element(),
-        rate.into_any_element(),
-        fullscreen_cell.into_any_element(),
-    )
+    let resolved = snapshot.applied.as_ref().or(snapshot.last_valid.as_ref());
+    [
+        field(&snapshot.live.source_label, "—"),
+        field(&snapshot.output.selected_label, "Auto"),
+        field(
+            resolved
+                .and_then(|row| row.size)
+                .map_or("", |_| snapshot.live.size_label.as_str()),
+            "—",
+        ),
+        resolved
+            .and_then(|row| row.rate.as_ref())
+            .map_or_else(|| "—".into(), |rate| rate_fps(&rate.text).into()),
+        fullscreen,
+    ]
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ribbon_surface(
-    width: f32,
-    height: f32,
-    compact: bool,
-    source: AnyElement,
-    audio: AnyElement,
-    size: AnyElement,
-    rate: AnyElement,
-    fullscreen: AnyElement,
-) -> Div {
-    // Row-major grid: five columns, or two rows of three cells when the ribbon
-    // extent is below the compact threshold; the sixth cell stays empty.
-    let row = |cells: Vec<AnyElement>| {
-        div()
-            .w_full()
-            .h(px(brume::RIBBON_HEIGHT))
-            .flex()
-            .children(cells)
-            .into_any_element()
-    };
-    let grid = if compact {
-        div().flex().flex_col().children([
-            row(vec![source, audio, size]),
-            row(vec![rate, fullscreen, div().flex_1().into_any_element()]),
-        ])
-    } else {
-        div()
-            .flex()
-            .w_full()
-            .children([row(vec![source, audio, size, rate, fullscreen])])
-    };
+fn text_width(window: &Window, text: &SharedString, font_size: f32) -> f32 {
+    let run = window.text_style().to_run(text.len());
+    f32::from(
+        window
+            .text_system()
+            .shape_line(text.clone(), px(font_size), &[run], None)
+            .width(),
+    )
+    .ceil()
+}
+
+fn paint_hint(text: SharedString, anchor: f32, viewport_width: f32, window: &Window) -> Div {
+    let font_size = 12.;
+    let width = (text_width(window, &text, font_size) + 2. * (brume::GAP + brume::DIVIDER_WIDTH))
+        .min(viewport_width - 2. * brume::WINDOW_MARGIN);
     div()
         .absolute()
-        .left(px(brume::WINDOW_MARGIN))
-        .top(px(brume::WINDOW_MARGIN))
+        .left(px(clamp_to_window(anchor, width, viewport_width)))
+        .top(px(below_ribbon()))
         .w(px(width))
-        .h(px(height))
-        .child(
-            grid.rounded(px(brume::RADIUS_SURFACE))
-                .bg(brume::SURFACE)
-                .border_1()
-                .border_color(brume::DIVIDER),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn ribbon_cell(
-    id: &'static str,
-    icon: &'static str,
-    caption: &'static str,
-    value: SharedString,
-    chevron: bool,
-    enabled: bool,
-    a11y: SharedString,
-    focus: &FocusHandle,
-    regions: &HitRegions,
-    activate: Option<Activate>,
-) -> Stateful<Div> {
-    let icon_tint = if enabled {
-        brume::SECONDARY
-    } else {
-        brume::DISABLED_TEXT
-    };
-    let caption_color = if enabled {
-        brume::SECONDARY
-    } else {
-        brume::DISABLED_TEXT
-    };
-    let value_color = if enabled {
-        brume::FOREGROUND
-    } else {
-        brume::SECONDARY
-    };
-    let content = div()
-        .flex_1()
-        .min_w(px(0.))
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_size(px(brume::FONT_SIZE_SMALL))
-                .text_color(caption_color)
-                .child(caption),
-        )
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_size(px(brume::FONT_SIZE))
-                .text_color(value_color)
-                .child(value),
-        );
-    let mut element = div()
-        .id(id)
-        .flex_1()
-        .h(px(brume::RIBBON_HEIGHT))
-        .flex()
-        .items_center()
-        .pl(px(brume::EDGE))
-        .pr(px(brume::GAP))
-        .gap(px(brume::GAP))
+        .px(px(brume::GAP))
+        .py(px(brume::GAP_SMALL))
         .rounded(px(brume::RADIUS_CONTROL))
-        .text_size(px(brume::FONT_SIZE))
-        .role(Role::Button)
-        .aria_label(a11y)
-        .tab_stop(enabled)
-        .when(enabled, |cell| cell.track_focus(focus))
-        .child(glyph(brume::icon(icon), brume::RIBBON_ICON_SIZE, icon_tint))
-        .child(content)
-        .when(chevron, |cell| {
-            cell.child(glyph(brume::icon("chevron-down"), 14., icon_tint))
-        });
-    if enabled {
-        element = element
-            .hover(|style| style.bg(brume::CONTROL_HOVER))
-            .active(|style| style.bg(brume::CONTROL_PRESSED));
-        element = element.child(hit_layer(regions));
-        if let Some(activate) = activate {
-            element = with_activation(element, activate);
-        }
-    }
-    element.focus_visible(|style| style.border_2().border_color(brume::ACCENT))
+        .bg(brume::TRACK)
+        .border_1()
+        .border_color(brume::DIVIDER)
+        .text_size(px(font_size))
+        .text_color(brume::FOREGROUND)
+        .child(text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1218,42 +1247,31 @@ fn paint_popup(
     kind: SelectorKind,
     popup: Popup,
     snapshot: &Snapshot,
+    bounds: Bounds<Pixels>,
     panel: Option<&PanelBounds>,
     regions: &HitRegions,
     window: &mut Window,
     cx: &mut Context<CompanionView>,
 ) -> Stateful<Div> {
-    let viewport = window.viewport_size();
-    let (_, ribbon_height, _) = ribbon_metrics(viewport);
-    let margin = brume::WINDOW_MARGIN;
-    let panel_width = POPUP_TOTAL_WIDTH.min((f32::from(viewport.width) - 2. * margin).max(1.));
-    let panel_max_height =
-        (f32::from(viewport.height) - 2. * margin - ribbon_height - brume::GAP).max(1.);
-    let title = match kind {
-        SelectorKind::Source => "Capture source",
-        SelectorKind::Output => "Audio output",
-        SelectorKind::Size => "Resolution",
-        SelectorKind::Rate => "Framerate",
-    };
     div()
         .id("top-selector-popup")
         .absolute()
-        .left(px(margin))
-        .top(px(margin + ribbon_height + brume::GAP))
-        .w(px(panel_width))
-        .max_h(px(panel_max_height))
+        .left(bounds.origin.x)
+        .top(bounds.origin.y)
+        .w(bounds.size.width)
+        .max_h(bounds.size.height)
         .rounded(px(brume::RADIUS_SURFACE))
         .bg(brume::MENU_SURFACE)
         .border_1()
         .border_color(brume::DIVIDER)
         .role(Role::Group)
-        .aria_label(title)
+        .aria_label(kind.title())
         .tab_stop(false)
         .track_focus(&top.popup_root)
         .children(panel.map(|panel| measure_panel(Rc::clone(panel))))
         .child(
             paint_selector(top, host, kind, popup, snapshot, regions, window, cx)
-                .max_h(px(panel_max_height))
+                .max_h((bounds.size.height - px(2. * brume::DIVIDER_WIDTH)).max(px(1.)))
                 .p(px(brume::EDGE))
                 .overflow_y_scroll()
                 .track_scroll(&top.panel_scroll),
@@ -1277,6 +1295,11 @@ fn paint_selector(
         .flex()
         .flex_col()
         .gap(px(brume::GAP));
+    let title = || {
+        label(kind.title(), LabelVariant::Title, true)
+            .pl(px(PICKER_TITLE_INSET - brume::EDGE - brume::DIVIDER_WIDTH))
+            .py(px(brume::GAP_SMALL))
+    };
     match kind {
         SelectorKind::Source => {
             let refreshable = !snapshot.catalog.busy && !snapshot.closing;
@@ -1286,11 +1309,7 @@ fn paint_selector(
                     .flex()
                     .items_center()
                     .gap(px(brume::GAP))
-                    .child(
-                        label("Capture source", LabelVariant::Secondary, true)
-                            .flex_1()
-                            .min_w(px(0.)),
-                    )
+                    .child(title().flex_1().min_w(px(0.)))
                     .child(icon_button(
                         "source-refresh",
                         "refresh",
@@ -1358,7 +1377,7 @@ fn paint_selector(
             }
         }
         SelectorKind::Output => {
-            panel = panel.child(label("Audio output", LabelVariant::Secondary, true).w_full());
+            panel = panel.child(title().w_full());
             let keys: Vec<String> = snapshot
                 .output
                 .rows
@@ -1404,14 +1423,7 @@ fn paint_selector(
         }
         SelectorKind::Size | SelectorKind::Rate => {
             let size_mode = kind == SelectorKind::Size;
-            panel = panel.child(
-                label(
-                    if size_mode { "Resolution" } else { "Framerate" },
-                    LabelVariant::Title,
-                    true,
-                )
-                .w_full(),
-            );
+            panel = panel.child(title().w_full());
             if !snapshot.catalog.error.is_empty() {
                 panel = panel.child(
                     label(snapshot.catalog.error.clone(), LabelVariant::Error, true).w_full(),
@@ -1912,7 +1924,7 @@ fn icon_button(
         element = element
             .hover(|style| style.bg(brume::CONTROL_HOVER))
             .active(|style| style.bg(brume::CONTROL_PRESSED));
-        element = element.child(hit_layer(regions));
+        element = element.child(hit_layer(regions, 0.));
         if let Some(activate) = activate {
             element = with_activation(element, activate);
         }
@@ -2017,11 +2029,11 @@ fn with_activation(element: Stateful<Div>, activate: Activate) -> Stateful<Div> 
 /// rectangle, so the companion's X input region names the pixels GPUI actually
 /// committed. Rows never record: while a popup is open the input region is the
 /// whole panel rectangle.
-fn hit_layer(regions: &HitRegions) -> impl IntoElement {
+fn hit_layer(regions: &HitRegions, inset: f32) -> impl IntoElement {
     let regions = regions.clone();
     canvas(move |bounds, _, _| regions.record(bounds), |_, _, _, _| {})
         .absolute()
-        .inset_0()
+        .inset(px(inset))
 }
 
 #[cfg(test)]
@@ -2084,6 +2096,62 @@ mod tests {
         ] {
             assert!(!valid_exact_rate(invalid), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn gpui_host_monoligne_fits_and_centers_a_natural_width_ribbon() {
+        let layout = RibbonLayout::new(960., [86., 29., 80., 63., 62.]);
+        let margin = px(brume::WINDOW_MARGIN);
+        let popup = layout.picker(gpui::size(px(960.), px(600.)));
+        assert_eq!(layout.left + layout.width * 0.5, 480.);
+        assert!(layout.left > 200.);
+        assert_eq!(popup.origin.x, px(layout.left));
+        assert_eq!(popup.origin.y, margin + px(38. + brume::GAP));
+        assert_eq!(popup.origin.y + popup.size.height, px(600.) - margin);
+    }
+
+    #[test]
+    fn gpui_host_monoligne_keeps_the_complete_source_when_the_output_can_shrink() {
+        let values = [170., 220., 98., 68., 64.];
+        let layout = RibbonLayout::new(640., values);
+        let (cell, _) = RibbonLayout::chrome(layout.padding, layout.gap);
+        assert!(layout.cell_widths[0] >= values[0] + cell);
+        assert!(layout.cell_widths[1] >= RIBBON_OUTPUT_PREVIEW + cell);
+        assert_eq!(layout.truncated, [false, true]);
+        assert_eq!(RibbonLayout::new(960., values).truncated, [false, false]);
+        assert_eq!(RibbonLayout::new(480., values).truncated, [true, true]);
+    }
+
+    #[test]
+    fn gpui_host_monoligne_at_480_shortens_only_device_values_and_clamps_the_popup() {
+        let fixed_values = [98., 68., 64.];
+        let layout = RibbonLayout::new(
+            480.,
+            [
+                450.,
+                300.,
+                fixed_values[0],
+                fixed_values[1],
+                fixed_values[2],
+            ],
+        );
+        let cell_extra = RIBBON_ICON + brume::GAP_SMALL + 2. * layout.padding;
+        assert_eq!(layout.left, brume::WINDOW_MARGIN);
+        for (i, natural) in fixed_values.into_iter().enumerate() {
+            assert_eq!(layout.cell_widths[i + 2] - cell_extra, natural);
+        }
+        let mut visible_device_widths = layout.cell_widths[..2]
+            .iter()
+            .map(|width| width - cell_extra);
+        assert!(visible_device_widths.all(|width| (24. ..100.).contains(&width)));
+        assert!(layout.cell_left(4) + layout.cell_widths[4] < 480. - brume::WINDOW_MARGIN);
+
+        let short_output = RibbonLayout::new(480., [450., 29., 98., 68., 64.]);
+        assert_eq!(short_output.cell_widths[1] - cell_extra, 29.);
+        let short = RibbonLayout::new(320., [10.; 5]);
+        let wide_panel = short.picker(gpui::size(px(320.), px(540.)));
+        assert!(wide_panel.origin.x < px(short.left));
+        assert_eq!(wide_panel.origin.x + wide_panel.size.width, px(312.));
     }
 
     #[test]

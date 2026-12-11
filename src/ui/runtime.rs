@@ -26,6 +26,7 @@ use crate::{
             AudioAvailability, AudioSelection, AudioSilence, CandidateId, LossEvidence,
             ObservationEpoch, PlaybackGain, SelectionToken, WatchId, WatchStamp,
         },
+        failure::ApplyFailure,
         output::{
             LiveSinkTarget, OutputRevision, OutputSilence, PersistentOutputChoice, SinkCatalog,
             SinkIdentity,
@@ -3141,38 +3142,50 @@ impl CaptureRuntime {
         let restart_generation = identity.attempt().map(AttemptId::get).unwrap_or(0);
         let quit = model.shutdown_ready();
         let mut diagnostic = String::new();
+        let mut context_diagnostic = String::new();
+        let recovery = model.recovery();
+        let recovering = recovery.is_some();
+        let append_line = |target: &mut String, message: &str| {
+            if !target.is_empty() {
+                target.push('\n');
+            }
+            target.push_str(message);
+        };
         if changed {
-            if let Some(rejection) = model.validation_rejection() {
-                diagnostic.push_str(&rejection.failure.to_string());
-                if let Some(treatment) = &rejection.failure.treatment {
-                    diagnostic.push_str(&format!(
-                        "\nTreatment diagnostics: {}",
-                        serde_json::json!(treatment)
-                    ));
+            let mut append_failure = |failure: &ApplyFailure, shown_in_recovery: bool| {
+                let message = failure.to_string();
+                append_line(&mut diagnostic, &message);
+                if !shown_in_recovery {
+                    append_line(&mut context_diagnostic, &message);
                 }
+                if let Some(treatment) = &failure.treatment {
+                    let details =
+                        format!("Treatment diagnostics: {}", serde_json::json!(treatment));
+                    append_line(&mut diagnostic, &details);
+                    append_line(&mut context_diagnostic, &details);
+                }
+            };
+            if let Some(rejection) = model.validation_rejection() {
+                append_failure(&rejection.failure, false);
             }
             if let Some(failures) = model.failures() {
+                if let Some(incumbent) = &failures.incumbent {
+                    append_failure(
+                        incumbent,
+                        recovery.is_some_and(|loss| &loss.failure == incumbent),
+                    );
+                }
                 for failure in failures
-                    .incumbent
+                    .candidate
                     .iter()
-                    .chain(failures.candidate.iter())
                     .chain(failures.restore.iter())
                     .chain(failures.resume.iter())
                     .chain(failures.cleanup.iter())
                 {
-                    if !diagnostic.is_empty() {
-                        diagnostic.push('\n');
-                    }
-                    diagnostic.push_str(&failure.to_string());
-                    if let Some(treatment) = &failure.treatment {
-                        diagnostic.push_str(&format!(
-                            "\nTreatment diagnostics: {}",
-                            serde_json::json!(treatment)
-                        ));
-                    }
+                    append_failure(failure, false);
                 }
             }
-            if let Some(recovery) = model.recovery() {
+            if let Some(recovery) = recovery {
                 if !diagnostic.is_empty() {
                     diagnostic.push('\n');
                 }
@@ -3186,10 +3199,8 @@ impl CaptureRuntime {
                 }
             }
             if !self.command_error.is_empty() {
-                if !diagnostic.is_empty() {
-                    diagnostic.push('\n');
-                }
-                diagnostic.push_str(&self.command_error);
+                append_line(&mut diagnostic, &self.command_error);
+                append_line(&mut context_diagnostic, &self.command_error);
             }
         }
         let phase = if quit {
@@ -3299,8 +3310,8 @@ impl CaptureRuntime {
             && let Some(fatal) = engine.runner_mut().fatal_native_failure()
         {
             diagnostic = fatal.to_string();
+            context_diagnostic.clone_from(&diagnostic);
         }
-        let mut context_diagnostic = diagnostic.clone();
         if changed && engine.model().active().is_some() {
             let stats = selection_text(stream_settings(engine.model()));
             diagnostic = if diagnostic.is_empty() {
@@ -3319,18 +3330,16 @@ impl CaptureRuntime {
                 engine.runner_mut().report.clone()
             };
         }
-        if changed && context_diagnostic.is_empty() && engine.model().active().is_none() {
+        if changed
+            && !recovering
+            && context_diagnostic.is_empty()
+            && engine.model().active().is_none()
+        {
             context_diagnostic = "Open capture to start the selected configuration.".into();
         }
         if changed && renderer_interpolation_inactive(engine.model()) {
-            if !diagnostic.is_empty() {
-                diagnostic.push('\n');
-            }
-            diagnostic.push_str(INTERPOLATION_INACTIVE_TEXT);
-            if !context_diagnostic.is_empty() {
-                context_diagnostic.push('\n');
-            }
-            context_diagnostic.push_str(INTERPOLATION_INACTIVE_TEXT);
+            append_line(&mut diagnostic, INTERPOLATION_INACTIVE_TEXT);
+            append_line(&mut context_diagnostic, INTERPOLATION_INACTIVE_TEXT);
         }
         let runner = engine.runner_mut();
         UiUpdate {
@@ -3921,19 +3930,26 @@ mod tests {
         let lost = await_update(&mut runtime, |update| {
             update.product_phase == "Disconnected"
         });
-        assert!(
-            runtime
-                .engine
-                .as_ref()
-                .unwrap()
-                .model()
-                .recovery()
-                .is_some()
-        );
+        let model = runtime.engine.as_ref().unwrap().model();
+        let loss = model.recovery().unwrap();
+        let loss_text = loss.failure.to_string();
         assert_eq!(
-            runtime.ui.snapshot.as_ref().unwrap().stream_stats.as_ref(),
-            Some(&incumbent)
+            model.failures().unwrap().incumbent.as_ref(),
+            Some(&loss.failure)
         );
+        let disconnected = runtime.ui.snapshot.as_ref().unwrap();
+        assert_eq!(disconnected.stream_stats.as_ref(), Some(&incumbent));
+        assert!(!disconnected.recovery.evidence.is_empty());
+        assert_eq!(disconnected.recovery.stage, loss_text);
+        assert!(lost.diagnostic.contains("Capture lost: "));
+        assert!(
+            lost.diagnostic
+                .contains(&format!("Recovery stage: {loss_text}"))
+        );
+        assert!(!lost.context_diagnostic.contains(loss_text.as_str()));
+        assert!(!lost.context_diagnostic.contains("Capture lost: "));
+        assert!(!lost.context_diagnostic.contains("Recovery stage: "));
+        assert!(!lost.context_diagnostic.contains("Open capture to start"));
         if lost.release_native {
             runtime.native_released(AttemptId::new(lost.generation).unwrap());
         }

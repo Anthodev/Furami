@@ -1,4 +1,4 @@
-//! Ephemeral Hyprland blur override for the hidden XWayland chrome companion.
+//! Ephemeral Hyprland blur override for the parked XWayland chrome companion.
 
 use std::{
     env, fs,
@@ -20,7 +20,7 @@ use std::{
 use async_io::{Async, Timer};
 use serde::Deserialize;
 
-use super::CHROME_APP_ID;
+use super::{CHROME_APP_ID, x11::CompanionGeometry};
 
 const DEADLINE: Duration = Duration::from_millis(250);
 const PROBE_LIMIT: Duration = Duration::from_millis(50);
@@ -67,13 +67,17 @@ async fn apply_before(deadline: Instant) -> BlurOutcome {
         end
     end
     if not target then return "furami-blur-not-mapped" end
-    if not target.hidden then return "furami-blur-rejected" end
+    local size = target.size
+    if size.x <= 0 or size.y <= 0 then return "furami-blur-not-mapped" end
+    if size.x > {width} or size.y > {height} then return "furami-blur-rejected" end
     local result = hl.dispatch(hl.dsp.window.set_prop({{
         window = target, prop = "no_blur", value = "1",
     }}))
     return result.ok and ("furami-blur-set " .. target.address) or "furami-blur-rejected"
 end)()"#,
         process::id(),
+        width = CompanionGeometry::HYPRLAND_BOOTSTRAP.width,
+        height = CompanionGeometry::HYPRLAND_BOOTSTRAP.height,
     );
     let mut response = [0; RESPONSE_LIMIT];
     let preferred = preferred_instance();

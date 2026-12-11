@@ -968,32 +968,29 @@ impl HostState {
         }
         if matches!(self.companion_mode, CompanionMode::AwaitingBlur(_)) {
             if let Some(outcome) = blur_outcome {
-                let geometry = match outcome {
-                    BlurOutcome::Applied => Some(self.x11().companion_geometry()?),
-                    BlurOutcome::Unavailable => None,
-                };
+                let geometry = self.x11().companion_geometry()?;
                 if self.x11().blur_reply_interrupted(self.xid())? {
                     // The normal drain will handle the queued interruption
                     // before this phase can accept another reply.
                     return Ok(None);
                 }
-                if let Some(geometry) = geometry {
-                    // Still mapped and in the focused family. Resize this XID
-                    // in place: the invalidated 1×1 paint is intentional.
-                    self.x11().place_companion(geometry)?;
-                    self.companion_geometry = Some(geometry);
-                    if let Some(blur) = &mut self.companion_blur {
-                        blur.outcome = Some(outcome);
-                    }
-                    tracing::info!(event_code = "gpui_hyprland_blur_applied");
-                    self.stage_companion(now);
-                } else {
-                    self.hide_companion()?;
-                    if let Some(blur) = &mut self.companion_blur {
-                        blur.outcome = Some(outcome);
-                    }
-                    tracing::warn!(event_code = "gpui_hyprland_blur_unavailable");
+                self.x11().place_companion(geometry)?;
+                if self.x11().blur_reply_interrupted(self.xid())? {
+                    return Ok(None);
                 }
+                self.companion_geometry = Some(geometry);
+                if let Some(blur) = &mut self.companion_blur {
+                    blur.outcome = Some(outcome);
+                }
+                match outcome {
+                    BlurOutcome::Applied => {
+                        tracing::info!(event_code = "gpui_hyprland_blur_applied");
+                    }
+                    BlurOutcome::Unavailable => {
+                        tracing::warn!(event_code = "gpui_hyprland_blur_unavailable");
+                    }
+                }
+                self.stage_companion(now);
             }
             return Ok(None);
         }
@@ -2180,21 +2177,15 @@ async fn start_windows(cx: &mut AsyncApp, state: &Rc<RefCell<HostState>>) -> boo
     };
 
     let mailbox = Rc::clone(&state.borrow().companion_paint);
-    // GPUI maps even with `show: false`. On Hyprland, the backend's +2 X
-    // offset gives exactly (0, 0, 1, 1), which XWayland starts hidden.
-    // Other WMs keep both staging edges outside the X root.
-    let parking = if hyprland {
-        Bounds {
-            origin: point(px(-2. / scale), px(0.)),
-            size: size(px(1. / scale), px(1. / scale)),
-        }
-    } else {
-        let origin = -256. / scale;
-        let staging_size = 32. / scale;
-        Bounds {
-            origin: point(px(origin), px(origin)),
-            size: size(px(staging_size), px(staging_size)),
-        }
+    let CompanionGeometry {
+        x,
+        y,
+        width,
+        height,
+    } = CompanionGeometry::PARKING;
+    let parking = Bounds {
+        origin: point(px(f32::from(x) / scale), px(f32::from(y) / scale)),
+        size: size(px(f32::from(width) / scale), px(f32::from(height) / scale)),
     };
     let companion_state = Rc::clone(state);
     let opening = cx.open_window(
@@ -2335,18 +2326,20 @@ mod tests {
     }
 
     #[test]
-    fn gpui_host_companion_blur_waits_for_and_discards_a_hidden_map_reply() {
-        let (tx, rx) = sync_channel(1);
-        let mut blur = CompanionBlur {
-            blur_map_serial: 1,
-            pending: Some(rx),
-            ..Default::default()
-        };
-        assert!(blur.poll(CompanionMode::Unmapped).is_none());
-        assert!(blur.pending.is_some());
-        assert!(tx.try_send((1, BlurOutcome::Applied)).is_ok());
-        assert!(blur.poll(CompanionMode::Unmapped).is_none());
-        assert!(blur.pending.is_none());
+    fn gpui_host_companion_blur_drains_either_outcome_after_hiding() {
+        for outcome in [BlurOutcome::Applied, BlurOutcome::Unavailable] {
+            let (tx, rx) = sync_channel(1);
+            let mut blur = CompanionBlur {
+                blur_map_serial: 1,
+                pending: Some(rx),
+                ..Default::default()
+            };
+            assert!(blur.poll(CompanionMode::Unmapped).is_none());
+            assert!(blur.pending.is_some());
+            assert!(tx.try_send((1, outcome)).is_ok());
+            assert!(blur.poll(CompanionMode::Unmapped).is_none());
+            assert!(blur.pending.is_none());
+        }
     }
 
     #[test]
@@ -2363,10 +2356,18 @@ mod tests {
         let (tx, rx) = sync_channel(1);
         blur.pending = Some(rx);
         assert!(tx.try_send((2, BlurOutcome::Applied)).is_ok());
-        assert!(matches!(
+        assert_eq!(
             blur.poll(CompanionMode::AwaitingBlur(2)),
             Some(BlurOutcome::Applied)
-        ));
+        );
+
+        let (tx, rx) = sync_channel(1);
+        blur.pending = Some(rx);
+        assert!(tx.try_send((2, BlurOutcome::Unavailable)).is_ok());
+        assert_eq!(
+            blur.poll(CompanionMode::AwaitingBlur(2)),
+            Some(BlurOutcome::Unavailable)
+        );
 
         let (tx, rx) = sync_channel(1);
         blur.pending = Some(rx);

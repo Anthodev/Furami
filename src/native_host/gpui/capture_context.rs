@@ -1,11 +1,8 @@
-//! Lower-left capture session context and stream statistics for the GPUI
-//! frontend.
+//! Capture session context and stream statistics for the GPUI frontend.
 //!
-//! The block carries the operational truth (intent error, context diagnostic,
-//! diagnostics fault, settings refusal, output reselection, recovery
-//! evidence/stage/candidates) and, below it, the structured stream statistics
-//! label. Both anchor to the bottom-left window margin; the bottom right is
-//! left to the Options trigger.
+//! Diagnostics, intent errors, settings and audio-output notices stay beside
+//! the bottom-left statistics. Capture recovery paints separately below the
+//! ribbon when the projection reports a real incident.
 //!
 //! Independence rules:
 //!
@@ -49,7 +46,7 @@ use super::{
     HostState, brume,
     companion_view::CompanionView,
     controls::{Activate, Activation, HitRegions},
-    top_chrome::FocusTarget,
+    top_chrome::{FocusTarget, below_ribbon},
 };
 
 /// Width reserved on the right for the bottom Options trigger: one 48 px hit
@@ -163,7 +160,15 @@ pub(super) fn targets(context: &CaptureContext, state: &HostState, cx: &App) -> 
         .collect()
 }
 
-/// Render the bottom-left context and statistics block.
+pub(super) fn capture_incident(snapshot: &Snapshot) -> bool {
+    matches!(
+        snapshot.product_phase.as_str(),
+        "Disconnected" | "Recovering"
+    ) || !snapshot.recovery.stage.is_empty()
+        || !snapshot.recovery.candidates.is_empty()
+}
+
+/// Render the bottom-left context and the capture incident below the ribbon.
 ///
 /// Returns an empty element when the block must not paint. The caller decides
 /// whether chrome is painted at all (opacity/blank), exactly like the top
@@ -183,6 +188,8 @@ pub(super) fn paint(
         return div();
     }
     let diagnostic = state.view.diagnostic.as_str();
+    let incident = snapshot.is_some_and(capture_incident);
+    let mut recovery = Vec::new();
 
     let keys: Vec<String> = snapshot
         .map(|snapshot| {
@@ -242,9 +249,17 @@ pub(super) fn paint(
                 text.push_str(" — ");
                 text.push_str(&snapshot.recovery.evidence);
             }
-            children.push(
-                label(text, Tone::Secondary, true)
-                    .w_full()
+            recovery.push(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(brume::GAP))
+                    .children(
+                        brume::icon("alert-triangle").map(|icon| {
+                            glyph(icon, brume::ICON_SIZE, brume::ERROR).flex_shrink_0()
+                        }),
+                    )
+                    .child(label(text, Tone::Error, true).min_w(px(0.)))
                     .into_any_element(),
             );
         }
@@ -262,7 +277,7 @@ pub(super) fn paint(
                 _ => None,
             };
             let focus = action.as_ref().map(|_| context.handle(&row.key, cx));
-            children.push(
+            recovery.push(
                 recovery_row(
                     row.label.clone(),
                     row.detail.clone(),
@@ -278,7 +293,9 @@ pub(super) fn paint(
         }
     }
 
+    // Recovery snapshots may still carry the last confirmed stream's settings.
     if !stats_hidden
+        && !incident
         && let Some(stats) = snapshot.and_then(|snapshot| snapshot.stream_stats.as_ref())
     {
         children.push(
@@ -288,22 +305,44 @@ pub(super) fn paint(
         );
     }
 
-    if children.is_empty() {
-        return div();
-    }
-
     let margin = brume::WINDOW_MARGIN;
-    let width = (f32::from(window.viewport_size().width) - 2. * margin - RIGHT_RESERVE).max(1.);
+    let width = (f32::from(window.viewport_size().width) - 2. * margin).max(1.);
+    let column = || {
+        div()
+            .absolute()
+            .left(px(margin))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(brume::GAP_SMALL))
+    };
     div()
-        .absolute()
-        .left(px(margin))
-        .bottom(px(margin))
-        .w(px(width))
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(px(brume::GAP_SMALL))
-        .children(children)
+        .when(!children.is_empty(), |root| {
+            root.child(
+                column()
+                    .bottom(px(margin))
+                    .w(px((width - RIGHT_RESERVE).max(1.)))
+                    .children(children),
+            )
+        })
+        .when(!recovery.is_empty(), |root| {
+            root.child(
+                column()
+                    .top(px(below_ribbon()))
+                    .w(incident_width(window.viewport_size().width))
+                    .p(px(brume::EDGE))
+                    .rounded(px(brume::RADIUS_SURFACE))
+                    .border_1()
+                    .border_color(brume::DIVIDER)
+                    .bg(brume::MENU_SURFACE)
+                    .children(recovery),
+            )
+        })
+}
+
+fn incident_width(viewport_width: gpui::Pixels) -> gpui::Pixels {
+    let reserved = 2. * brume::WINDOW_MARGIN + brume::VOLUME_WIDTH + brume::GAP;
+    (viewport_width - px(reserved)).max(px(1.))
 }
 
 /// Hidden while a popup or a mandatory decision owns the bottom surface, or
@@ -467,7 +506,7 @@ fn hit_layer(regions: &HitRegions) -> impl IntoElement {
 
 /// One bundled SVG glyph painted at its stable asset path, like every other
 /// Brume control (the pinned GPUI `Svg` element copies bytes per frame).
-fn glyph(icon: brume::Icon, size: f32, tint: gpui::Rgba) -> impl IntoElement {
+fn glyph(icon: brume::Icon, size: f32, tint: gpui::Rgba) -> impl IntoElement + Styled {
     let path = SharedString::new_static(icon.path);
     let color: gpui::Hsla = tint.into();
     canvas(
@@ -490,18 +529,16 @@ fn glyph(icon: brume::Icon, size: f32, tint: gpui::Rgba) -> impl IntoElement {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tone {
-    Secondary,
     Note,
     Error,
 }
 
-/// Plain-text Brume label in the secondary, note or error variant. GPUI text is never
+/// Plain-text Brume note or error. GPUI text is never
 /// interpreted as markup, so device names, diagnostics and recovery text paint
 /// directly.
 fn label(text: impl Into<SharedString>, tone: Tone, enabled: bool) -> Div {
     let text: SharedString = text.into();
     let (size, color) = match tone {
-        Tone::Secondary => (brume::FONT_SIZE, brume::SECONDARY),
         Tone::Note => (brume::FONT_SIZE_SMALL, brume::SECONDARY),
         Tone::Error => (brume::FONT_SIZE, brume::ERROR),
     };
@@ -575,6 +612,15 @@ impl HostState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpui_host_recovery_panel_leaves_the_volume_column_clear_at_minimum_width() {
+        let viewport = px(480.);
+        let window_margin = px(brume::WINDOW_MARGIN);
+        let volume_left = viewport - window_margin - px(brume::VOLUME_WIDTH);
+        let recovery_right = window_margin + incident_width(viewport);
+        assert_eq!(recovery_right + px(brume::GAP), volume_left);
+    }
 
     #[test]
     fn gpui_host_capture_context_decodes_exact_three_component_keys() {

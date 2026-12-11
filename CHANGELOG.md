@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Interface
+
+- Keep the capture controls on one line, even at the minimum window size. Icons and values replace the visible labels; hover or use the keyboard to see what each control does. The selector titles have more room inside their panels.
+- Show capture recovery directly below the ribbon and hide the previous stream's statistics while the signal is unavailable.
+- Keep the ribbon and Options visible under Hyprland when the compositor's blur IPC is unavailable.
+
 ## [2.1.0] - 2026-11-23
 
 ### Interface

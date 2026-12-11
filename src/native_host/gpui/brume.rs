@@ -101,7 +101,7 @@ pub(super) const ICON_SIZE: f32 = 18.0;
 pub(super) const RIBBON_ICON_SIZE: f32 = 20.0;
 pub(super) const RIBBON_HEIGHT: f32 = 48.0;
 pub(super) const VOLUME_WIDTH: f32 = 44.0;
-pub(super) const POPUP_MAX_WIDTH: f32 = 420.0;
+pub(super) const POPUP_MAX_WIDTH: f32 = 280.0;
 pub(super) const MENU_WIDTH: f32 = 320.0;
 pub(super) const SETTINGS_WIDTH: f32 = 400.0;
 pub(super) const POPUP_MAX_LIST_HEIGHT: f32 = 320.0;
@@ -137,12 +137,33 @@ pub(super) struct Icon {
     pub(super) bytes: &'static [u8],
 }
 
-const ICONS: [(&str, Icon); 15] = [
+const ICONS: [(&str, Icon); 19] = [
+    (
+        "activity",
+        Icon {
+            path: "icons/activity.svg",
+            bytes: include_bytes!("../../../assets/icons/activity.svg"),
+        },
+    ),
+    (
+        "alert-triangle",
+        Icon {
+            path: "icons/alert-triangle.svg",
+            bytes: include_bytes!("../../../assets/icons/alert-triangle.svg"),
+        },
+    ),
     (
         "adjustments",
         Icon {
             path: "icons/adjustments.svg",
             bytes: include_bytes!("../../../assets/icons/adjustments.svg"),
+        },
+    ),
+    (
+        "browser",
+        Icon {
+            path: "icons/browser.svg",
+            bytes: include_bytes!("../../../assets/icons/browser.svg"),
         },
     ),
     (
@@ -164,6 +185,13 @@ const ICONS: [(&str, Icon); 15] = [
         Icon {
             path: "icons/chevron-down.svg",
             bytes: include_bytes!("../../../assets/icons/chevron-down.svg"),
+        },
+    ),
+    (
+        "device-desktop",
+        Icon {
+            path: "icons/device-desktop.svg",
+            bytes: include_bytes!("../../../assets/icons/device-desktop.svg"),
         },
     ),
     (

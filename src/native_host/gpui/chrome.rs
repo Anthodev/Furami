@@ -166,6 +166,10 @@ impl ChromeState {
         }
     }
 
+    pub(super) fn keyboard_focused(&self) -> bool {
+        self.keyboard_focus
+    }
+
     pub(super) fn keyboard(&mut self, focused_enabled: bool, now: Instant) {
         if self.available {
             self.keyboard_focus = focused_enabled;

@@ -56,11 +56,18 @@ pub(in crate::native_host::gpui) struct CompanionGeometry {
 }
 
 impl CompanionGeometry {
+    pub(in crate::native_host::gpui) const PARKING: Self = Self {
+        x: -256,
+        y: -256,
+        width: 32,
+        height: 32,
+    };
+
+    // Hyprland may retain its hidden flag after mapping a 1×1 popup at the origin.
     pub(in crate::native_host::gpui) const HYPRLAND_BOOTSTRAP: Self = Self {
         x: 0,
         y: 0,
-        width: 1,
-        height: 1,
+        ..Self::PARKING
     };
 
     fn extent(self) -> (u16, u16) {
@@ -78,7 +85,9 @@ impl PlacementTarget {
     fn accepts(self, geometry: CompanionGeometry) -> bool {
         match self {
             Self::Client(client) => {
-                client != CompanionGeometry::HYPRLAND_BOOTSTRAP && client == geometry
+                client != CompanionGeometry::PARKING
+                    && client != CompanionGeometry::HYPRLAND_BOOTSTRAP
+                    && client == geometry
             }
             Self::HyprlandBootstrap => geometry == CompanionGeometry::HYPRLAND_BOOTSTRAP,
         }
@@ -180,7 +189,7 @@ impl X11 {
             )
         {
             return Err(Error::Geometry(
-                "GPUI initially placed its companion inside the X11 root",
+                "invalid initial placement or extent for the GPUI companion",
             ));
         }
         if geometry.depth != 32 || !self.is_argb_visual(attributes.visual)? {
@@ -465,7 +474,7 @@ impl X11 {
         self.map_concealed_companion(false)
     }
 
-    /// Map the verified 1×1 IPC bootstrap, never a presentation frame.
+    /// Map the verified small IPC bootstrap, never a presentation frame.
     pub(in crate::native_host::gpui) fn map_hyprland_bootstrap(&self) -> Result<bool, Error> {
         self.map_concealed_companion(true)
     }
@@ -833,9 +842,10 @@ fn placement_invalidated(
     previous.is_some_and(|previous| previous != actual || previous.extent() != desired.extent())
 }
 
-fn valid_initial_parking(geometry: CompanionGeometry, hyprland_bootstrap: bool) -> bool {
-    if hyprland_bootstrap && geometry == CompanionGeometry::HYPRLAND_BOOTSTRAP {
-        return true;
+fn valid_initial_parking(geometry: CompanionGeometry, hyprland: bool) -> bool {
+    if hyprland {
+        // The compositor can move the mapped popup before the observer binds it.
+        return geometry.extent() == CompanionGeometry::HYPRLAND_BOOTSTRAP.extent();
     }
     let CompanionGeometry {
         x,
@@ -943,6 +953,12 @@ mod tests {
     #[test]
     fn gpui_host_companion_bootstrap_geometry_is_not_a_presentation_placement() {
         let bootstrap = CompanionGeometry::HYPRLAND_BOOTSTRAP;
+        let formerly_hidden = CompanionGeometry {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
         let client = CompanionGeometry {
             x: 0,
             y: 0,
@@ -956,6 +972,8 @@ mod tests {
         let bootstrap_target = PlacementTarget::HyprlandBootstrap;
         let client_target = PlacementTarget::Client(client);
         assert!(accepts(bootstrap_target, bootstrap, bootstrap));
+        assert!(!accepts(bootstrap_target, bootstrap, formerly_hidden));
+        assert!(!accepts(bootstrap_target, formerly_hidden, bootstrap));
         assert!(!accepts(bootstrap_target, bootstrap, client));
         assert!(!accepts(bootstrap_target, client, bootstrap));
         assert!(!accepts(client_target, bootstrap, bootstrap));
@@ -970,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn gpui_host_companion_initial_parking_checks_both_edges_and_hyprland_exception() {
+    fn gpui_host_companion_initial_parking_checks_extent_on_hyprland_and_edges_elsewhere() {
         let parked = |x, y, width, height, hyprland| {
             valid_initial_parking(
                 CompanionGeometry {
@@ -983,15 +1001,16 @@ mod tests {
             )
         };
         assert!(parked(-32, -40, 32, 32, false));
-        assert!(parked(-32, -40, 32, 32, true));
         assert!(!parked(-31, -40, 32, 32, false));
         assert!(!parked(-40, -31, 32, 32, false));
         assert!(!parked(-40, 0, 32, 32, false));
         assert!(!parked(-40, -40, 0, 32, false));
-        assert!(!parked(0, 0, 1, 1, false));
-        assert!(parked(0, 0, 1, 1, true));
-        assert!(!parked(0, 0, 2, 1, true));
-        assert!(!parked(0, 1, 1, 1, true));
+        assert!(!parked(0, 0, 32, 32, false));
+        assert!(parked(0, 0, 32, 32, true));
+        assert!(parked(14, 48, 32, 32, true));
+        assert!(!parked(0, 0, 1, 1, true));
+        assert!(!parked(14, 48, 33, 32, true));
+        assert!(!parked(14, 48, 32, 33, true));
     }
 
     #[test]

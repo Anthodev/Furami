@@ -2,11 +2,17 @@
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-12
+
 ### Interface
 
-- Keep the capture controls on one line, even at the minimum window size. Icons and values replace the visible labels; hover or use the keyboard to see what each control does. The selector titles have more room inside their panels.
-- Show capture recovery directly below the ribbon and hide the previous stream's statistics while the signal is unavailable.
-- Keep the ribbon and Options visible under Hyprland when the compositor's blur IPC is unavailable.
+- feat(ui): add a compact single-line capture ribbon ([eafbab91](https://github.com/Anthodev/furami/commit/eafbab9188de689f05fb726656e0a218455a4405)). The controls stay on one line even at the minimum window size. Icons and values replace visible labels; hover or use the keyboard to see what each control does. Recovery appears below the ribbon and hides stale stream statistics while the signal is unavailable. The ribbon and Options remain visible under Hyprland when the compositor's blur IPC is unavailable.
+
+### Build
+
+- chore(build): upgrade to Rust 1.100.1 and official GPUI 0.3.0 ([9eadec8e](https://github.com/Anthodev/furami/commit/9eadec8e1e8619678f2b5bea31bbfd6d0705ce90)).
+
+Full changelog: [v2.1.0...v2.2.0](https://github.com/Anthodev/furami/compare/v2.1.0...v2.2.0)
 
 ## [2.1.0] - 2026-11-23
 

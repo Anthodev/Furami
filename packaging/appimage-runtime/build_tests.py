@@ -2,17 +2,21 @@
 """Focused safeguards for immutable inputs, static ELF and two-build comparison."""
 
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
 import os
+import socket
+import ssl
 import struct
 import subprocess
 import tarfile
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 HERE = Path(__file__).resolve().parent
 
@@ -33,6 +37,170 @@ def write_apk_index(path, data):
         member = tarfile.TarInfo("APKINDEX")
         member.size = len(data)
         archive.addfile(member, io.BytesIO(data))
+
+
+def http_response(headers, body):
+    connection = Mock()
+    connection.makefile.return_value = io.BytesIO(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n\r\n" + body)
+    response = http.client.HTTPResponse(connection, method="GET")
+    response.begin()
+    return response
+
+
+class RuntimeDownloadTests(unittest.TestCase):
+    url = "https://example.invalid/locked-source.tar.gz"
+    data = b"locked input"
+    expected = hashlib.sha256(data).hexdigest()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.cache = Path(temp.name)
+        self.path = self.cache / "source.tar.gz"
+        self.sleep = self.enterContext(patch("time.sleep"))
+        self.stderr = self.enterContext(patch("sys.stderr", new_callable=io.StringIO))
+
+    def obtain(self):
+        build.obtain(self.url, self.expected, self.path)
+
+    def test_wrapped_timeout_retries_and_publishes_verified_input(self):
+        with patch.object(build.urllib.request, "urlopen", side_effect=[
+                urllib.error.URLError(TimeoutError("opening timed out")), io.BytesIO(self.data)
+        ]) as open_url:
+            self.obtain()
+        self.assertEqual([attempt.args[0] for attempt in open_url.call_args_list], [self.url] * 2)
+        self.sleep.assert_called_once_with(1)
+        self.assertEqual(self.path.read_bytes(), self.data)
+        self.assertEqual(list(self.cache.iterdir()), [self.path])
+        message = self.stderr.getvalue()
+        self.assertIn(self.path.name, message)
+        self.assertIn(self.url, message)
+        self.assertIn("opening timed out", message)
+
+    def test_mid_transfer_timeout_discards_partial_before_retry(self):
+        interrupted = io.BytesIO()
+
+        def during_backoff(_delay):
+            self.assertTrue(interrupted.closed)
+            self.assertEqual(list(self.cache.iterdir()), [])
+
+        self.sleep.side_effect = during_backoff
+        with (patch.object(interrupted, "read", side_effect=[
+                  b"unusable prefix", TimeoutError("reading timed out")]),
+              patch.object(build.urllib.request, "urlopen",
+                           side_effect=[interrupted, io.BytesIO(self.data)]) as open_url):
+            self.obtain()
+        self.assertEqual(open_url.call_count, 2)
+        self.assertEqual(self.path.read_bytes(), self.data)
+        self.assertEqual(list(self.cache.iterdir()), [self.path])
+
+    def test_short_http_body_with_declared_length_retries(self):
+        headers = f"Content-Length: {len(self.data)}".encode("ascii")
+        truncated = http_response(headers, self.data[:-3])
+        complete = http_response(headers, self.data)
+        with patch.object(build.urllib.request, "urlopen", side_effect=[truncated, complete]) as open_url:
+            self.obtain()
+        self.assertEqual(open_url.call_count, 2)
+        self.sleep.assert_called_once_with(1)
+        self.assertEqual(self.path.read_bytes(), self.data)
+        self.assertEqual(list(self.cache.iterdir()), [self.path])
+        self.assertIn("3 bytes missing", self.stderr.getvalue())
+
+    def test_chunked_http_body_does_not_use_content_length(self):
+        headers = b"Transfer-Encoding: chunked\r\nContent-Length: 100"
+        body = f"{len(self.data):x}\r\n".encode("ascii") + self.data + b"\r\n0\r\n\r\n"
+        with patch.object(build.urllib.request, "urlopen", return_value=http_response(headers, body)) as open_url:
+            self.obtain()
+        open_url.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), self.data)
+
+    def test_exhausted_timeouts_report_asset_and_url_without_publishing(self):
+        interrupted = io.BytesIO()
+        with (patch.object(interrupted, "read", side_effect=[
+                  b"incomplete", TimeoutError("attempt 3 timed out")]),
+              patch.object(build.urllib.request, "urlopen", side_effect=[
+                  urllib.error.URLError(TimeoutError("opening timed out")),
+                  TimeoutError("socket timed out"),
+                  interrupted,
+              ]) as open_url):
+            with self.assertRaises(OSError) as caught:
+                self.obtain()
+        self.assertEqual(open_url.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(3)])
+        self.assertEqual(list(self.cache.iterdir()), [])
+        message = str(caught.exception)
+        self.assertIn(self.path.name, message)
+        self.assertIn(self.url, message)
+        self.assertIn("attempt 3 timed out", message)
+
+    def test_transient_http_and_network_failures_retry(self):
+        for error in (
+                *(urllib.error.HTTPError(self.url, code, "temporary", None, io.BytesIO())
+                  for code in (408, 429, 500, 502, 503, 504)),
+                urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "temporary DNS failure")),
+                urllib.error.URLError(ConnectionResetError("connection reset")),
+                http.client.IncompleteRead(b"truncated transfer", 1),
+        ):
+            with self.subTest(error=error):
+                with patch.object(build.urllib.request, "urlopen",
+                                  side_effect=[error, io.BytesIO(self.data)]) as open_url:
+                    self.obtain()
+                self.assertEqual(open_url.call_count, 2)
+                self.assertEqual(self.path.read_bytes(), self.data)
+                self.path.unlink()
+
+    def test_permanent_network_failures_report_asset_and_url_without_retry(self):
+        for error in (
+                urllib.error.HTTPError(self.url, 404, "Not Found", None, io.BytesIO()),
+                urllib.error.URLError(ssl.SSLCertVerificationError("untrusted certificate")),
+                urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "unknown host")),
+        ):
+            with self.subTest(error=error):
+                with patch.object(build.urllib.request, "urlopen", side_effect=error) as open_url:
+                    with self.assertRaises(OSError) as caught:
+                        self.obtain()
+                open_url.assert_called_once()
+                self.sleep.assert_not_called()
+                self.assertEqual(list(self.cache.iterdir()), [])
+                message = str(caught.exception)
+                self.assertIn(self.path.name, message)
+                self.assertIn(self.url, message)
+                self.assertIn(str(error), message)
+
+    def test_checksum_mismatch_discards_download_without_retry(self):
+        for headers in (
+                b"Content-Length: 5",
+                b"Content-Length: 100\r\nContent-Length: 5",
+                b"Content-Length: +100",
+                b"Connection: close",
+        ):
+            with self.subTest(headers=headers):
+                wrong = http_response(headers, b"wrong")
+                with patch.object(build.urllib.request, "urlopen", return_value=wrong) as open_url:
+                    with self.assertRaisesRegex(ValueError, "downloaded source.tar.gz: SHA256") as caught:
+                        self.obtain()
+                self.assertIn(self.url, str(caught.exception))
+                open_url.assert_called_once()
+                self.sleep.assert_not_called()
+                self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_local_publish_timeout_does_not_retry_network(self):
+        with (patch.object(build.urllib.request, "urlopen", return_value=io.BytesIO(self.data)) as open_url,
+              patch.object(Path, "replace", side_effect=TimeoutError("cache write timed out"))):
+            with self.assertRaisesRegex(TimeoutError, "cache write timed out"):
+                self.obtain()
+        open_url.assert_called_once()
+        self.sleep.assert_not_called()
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    def test_bad_cached_input_does_not_get_replaced_by_network(self):
+        self.path.write_bytes(b"tampered")
+        with patch.object(build.urllib.request, "urlopen") as open_url:
+            with self.assertRaisesRegex(ValueError, "cached source.tar.gz: SHA256"):
+                self.obtain()
+        open_url.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), b"tampered")
 
 
 class RuntimeRecipeTests(unittest.TestCase):
@@ -82,14 +250,6 @@ class RuntimeRecipeTests(unittest.TestCase):
                 build.build(output, cache, Path("relative-fuse.tar.xz"))
             self.assertFalse(output.exists())
             self.assertFalse(cache.exists())
-
-    def test_bad_cached_input_does_not_get_replaced_by_network(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "source.tar.gz"
-            path.write_bytes(b"tampered")
-            with self.assertRaisesRegex(ValueError, "cached source.tar.gz: SHA256"):
-                build.obtain("https://example.invalid/source.tar.gz", "a" * 64, path)
-            self.assertEqual(path.read_bytes(), b"tampered")
 
     def test_effective_installed_overlay_rejects_old_duplicates_and_extras(self):
         lock = {"base_packages": {"zlib": "1-r0", "musl": "2-r0"},

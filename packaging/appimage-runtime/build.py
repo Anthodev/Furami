@@ -3,15 +3,20 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +24,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 LOCK_FILE = HERE / "runtime.lock.json"
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+DOWNLOAD_RETRY_DELAYS = (1, 3)
+RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 COMMIT = "75849dce7cc37e4319b633df1f116ca895c71a12"
 COMPONENTS = {
     "type2-runtime": ("MIT", "type2_runtime", "type2-runtime.LICENSE"),
@@ -97,27 +104,79 @@ def verify_lock(lock):
             raise ValueError("unsafe source archive name")
 
 
+class _DownloadError(OSError):
+    def __init__(self, error, retryable):
+        super().__init__(str(error))
+        self.retryable = retryable
+
+
+def _network_call(operation, /, *args, **kwargs):
+    # Only network operations can mark a failure retryable; cache I/O stays outside this boundary.
+    try:
+        return operation(*args, **kwargs)
+    except (OSError, http.client.HTTPException) as error:
+        if isinstance(error, urllib.error.HTTPError):
+            retryable = error.code in RETRYABLE_HTTP_STATUSES
+            error.close()
+        else:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            retryable = (
+                isinstance(reason, (TimeoutError, ConnectionResetError, ConnectionAbortedError,
+                                    BrokenPipeError, http.client.IncompleteRead, ssl.SSLEOFError))
+                or (isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN)
+            )
+        raise _DownloadError(error, retryable) from error
+
+
+def _download(url, expected, path):
+    digest = hashlib.sha256()
+    # Concurrent builders sharing a cache must not open or remove one another's partial files.
+    target = tempfile.NamedTemporaryFile(mode="wb", prefix=f".{path.name}.", suffix=".partial",
+                                         dir=path.parent, delete=False)
+    tmp = Path(target.name)
+    try:
+        with target, _network_call(urllib.request.urlopen, url, timeout=120) as response:
+            for block in iter(lambda: _network_call(response.read, 1024 * 1024), b""):
+                digest.update(block)
+                target.write(block)
+            # Bounded HTTPResponse.read can silently hit EOF with declared bytes remaining.
+            # Only an unambiguous Content-Length provides evidence of truncation here.
+            if isinstance(response, http.client.HTTPResponse) and response.length:
+                declared = response.headers.get_all("Content-Length", ())
+                if (response.getheader("Transfer-Encoding") is None and len(declared) == 1
+                        and re.fullmatch(r"[0-9]+", declared[0].strip(" \t"))):
+                    raise _DownloadError(f"incomplete HTTP response: {response.length} bytes missing",
+                                         retryable=True)
+        actual = digest.hexdigest()
+        if actual != expected:
+            raise ValueError(f"downloaded {path.name}: SHA256 {actual} != {expected} (from {url})")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def obtain(url, expected, path):
     if path.is_symlink():
         raise ValueError(f"refusing symlink in source cache: {path}")
     if path.is_file():
         actual = sha256(path)
         if actual != expected:
-            raise ValueError(f"cached {path.name}: SHA256 {actual} != {expected}")
+            raise ValueError(f"cached {path.name}: SHA256 {actual} != {expected} (from {url})")
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".partial")
-    try:
-        digest = hashlib.sha256()
-        with urllib.request.urlopen(url, timeout=120) as response, tmp.open("wb") as target:
-            for block in iter(lambda: response.read(1024 * 1024), b""):
-                digest.update(block)
-                target.write(block)
-        if digest.hexdigest() != expected:
-            raise ValueError(f"downloaded {path.name}: SHA256 {digest.hexdigest()} != {expected}")
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    attempts = len(DOWNLOAD_RETRY_DELAYS) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            _download(url, expected, path)
+        except _DownloadError as error:
+            message = f"download {path.name} from {url} (attempt {attempt}/{attempts}): {error}"
+            if not error.retryable or attempt == attempts:
+                raise OSError(message) from error
+            delay = DOWNLOAD_RETRY_DELAYS[attempt - 1]
+            print(f"{message}; retrying in {delay}s", file=sys.stderr, flush=True)
+            time.sleep(delay)
+        else:
+            return
 
 
 def private_proof_binding(lock):

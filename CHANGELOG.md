@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-12
+
+### Fixes
+
+- Restore stream statistics to the bottom-left corner while the capture ribbon is visible ([#59](https://github.com/Anthodev/furami/pull/59)).
+
+### Build
+
+- Update bundled FFmpeg to 8.1.4 and preserve latest-frame capture for MJPEG inputs ([#59](https://github.com/Anthodev/furami/pull/59)).
+
+Full changelog: [v2.2.0...v2.2.1](https://github.com/Anthodev/furami/compare/v2.2.0...v2.2.1)
+
 ## [2.2.0] - 2026-12-12
 
 ### Interface

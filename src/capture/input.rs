@@ -319,6 +319,7 @@ pub struct InputSpec {
     requested: RequestedFacts,
     url: CString,
     lavf_options: CString,
+    lavf_options_sequential: CString,
 }
 impl InputSpec {
     pub fn from_validated(
@@ -344,14 +345,18 @@ impl InputSpec {
         let mode = validated.mode();
         let format = lavf_format(mode.captured_fourcc)
             .ok_or(InputError::UnmappedFourCc(mode.captured_fourcc))?;
-        let lavf_options = CString::new(format!(
-            "input_format={format},video_size={}x{},framerate={}/{},furami_latest=1",
-            mode.size.width(),
-            mode.size.height(),
-            mode.rate.numerator(),
-            mode.rate.denominator(),
-        ))
-        .map_err(|_| InputError::MalformedSpec("NUL in generated lavf options"))?;
+        let build_lavf_options = |latest: u8| {
+            CString::new(format!(
+                "input_format={format},video_size={}x{},framerate={}/{},furami_latest={latest}",
+                mode.size.width(),
+                mode.size.height(),
+                mode.rate.numerator(),
+                mode.rate.denominator(),
+            ))
+            .map_err(|_| InputError::MalformedSpec("NUL in generated lavf options"))
+        };
+        let lavf_options = build_lavf_options(1)?;
+        let lavf_options_sequential = build_lavf_options(0)?;
         Ok(Self {
             requested: RequestedFacts {
                 identity: validated.identity().clone(),
@@ -361,6 +366,7 @@ impl InputSpec {
             },
             url: node_argument(selected_node)?,
             lavf_options,
+            lavf_options_sequential,
         })
     }
     pub fn requested(&self) -> &RequestedFacts {
@@ -374,6 +380,9 @@ impl InputSpec {
     }
     pub fn lavf_options(&self) -> &CStr {
         &self.lavf_options
+    }
+    pub fn lavf_options_sequential(&self) -> &CStr {
+        &self.lavf_options_sequential
     }
 }
 
@@ -428,6 +437,24 @@ mod tests {
                 .split(',')
                 .find_map(|option| option.strip_prefix("framerate=")),
             Some("60000/1001")
+        );
+        assert_eq!(
+            input
+                .lavf_options()
+                .to_str()
+                .unwrap()
+                .split(',')
+                .find_map(|option| option.strip_prefix("furami_latest=")),
+            Some("1")
+        );
+        assert_eq!(
+            input
+                .lavf_options_sequential()
+                .to_str()
+                .unwrap()
+                .split(',')
+                .find_map(|option| option.strip_prefix("furami_latest=")),
+            Some("0")
         );
         assert_eq!(input.requested().mode, mode);
         assert_eq!(input.requested().node, Path::new("/dev/video,a=b:c"));

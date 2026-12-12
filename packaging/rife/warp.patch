@@ -1,0 +1,14 @@
+--- a/warp.cpp
++++ b/warp.cpp
+@@ -41 +41,2 @@
+-        pipeline_warp->create(spirv.data(), spirv.size() * 4, specializations);
++        if (spirv.empty() || pipeline_warp->create(spirv.data(), spirv.size() * 4, specializations) != 0)
++            return -1;
+@@ -58 +59,2 @@
+-        pipeline_warp_pack4->create(spirv.data(), spirv.size() * 4, specializations);
++        if (spirv.empty() || pipeline_warp_pack4->create(spirv.data(), spirv.size() * 4, specializations) != 0)
++            return -1;
+@@ -76 +78,2 @@
+-        pipeline_warp_pack8->create(spirv.data(), spirv.size() * 4, specializations);
++        if (spirv.empty() || pipeline_warp_pack8->create(spirv.data(), spirv.size() * 4, specializations) != 0)
++            return -1;

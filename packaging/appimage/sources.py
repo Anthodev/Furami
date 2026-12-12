@@ -734,6 +734,15 @@ def assemble(provenance, audit, output, caches, acquire):
     for row in source_patches.entries(media_manifest['sources']):
         add(media / 'source-inputs' / row['file'], 'furami/packaging/media/' + row['file'],
             row['sha256'], component=row['source'])
+    if provenance.get('rife_helper'):
+        spec = importlib.util.spec_from_file_location(
+            'furami_materials_rife_asset', HERE / 'rife_asset.py')
+        rife = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rife)
+        helper = provenance['rife_helper']
+        add(Path(helper['materials']), rife.MATERIALS, helper['materials_sha256'], role='corresponding-source')
+        for target, path in rife.material_members().items():
+            add(path, target, role='corresponding-source')
     if provenance.get('original_recipes'):
         original = Path(provenance['original_recipes'])
         for path in sorted(original.rglob('*')):

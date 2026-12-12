@@ -11,6 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::frame_generation::{
+    FrameGenerationPlan, FrameGenerationStatus, FrameGenerationUnavailable,
+};
 use super::session::{
     ObservedFacts, RequestedFacts, SessionError, SessionFacts, Verification, VerificationStatus,
 };
@@ -46,6 +49,7 @@ pub struct SessionConfig {
     pub selected_route: Option<SelectedRouteAuthorization>,
     pub treatments: PreparedTreatments,
     pub treatment_key: TreatmentAttemptKey,
+    pub frame_generation: Option<FrameGenerationPlan>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -196,6 +200,7 @@ pub(crate) struct Snapshot {
     /// unsuccessful operation must not hide this bounded health event.
     pub treatment_fault: Option<TreatmentSnapshot>,
     pub diagnostics: Option<RuntimeMediaObservation>,
+    pub frame_generation: FrameGenerationStatus,
 }
 
 /// Cold owner facts only; neither backend configuration requests nor readiness.
@@ -393,6 +398,15 @@ pub(crate) enum BackendEvent {
     },
     AudioAvailability(AudioAvailability),
     Diagnostics(Box<RuntimeMediaObservation>),
+    FrameGenerationSample {
+        epoch: u64,
+        sample: FrameGenerationSample,
+    },
+    FrameGenerationDiscontinuity,
+    FrameGenerationResetFailed {
+        id: u64,
+        error: i32,
+    },
     AudioDetached {
         epoch: AudioEpoch,
         outcome: Result<(), AudioError>,
@@ -406,6 +420,10 @@ pub(crate) trait OwnerBackend {
     /// property read is allowed once external audio can be opening or active.
     fn refresh_pause(&mut self) -> Result<Option<bool>, MediaError>;
     fn refresh_observed(&mut self, started: bool) -> Result<Option<ObservedFacts>, MediaError>;
+    fn frame_generation_rate(&self) -> Option<crate::domain::capture::FrameRate> {
+        None
+    }
+    fn refresh_frame_generation(&mut self, _epoch: u64) {}
     fn audio_status(&self) -> AudioAvailability {
         AudioAvailability::Disabled
     }
@@ -494,7 +512,8 @@ impl OwnerEndpoint {
                         config.watch,
                         config.output,
                     )
-                    .with_treatments(config.treatment_key, config.treatments),
+                    .with_treatments(config.treatment_key, config.treatments)
+                    .with_frame_generation(config.frame_generation),
                     surface,
                     commands,
                     gain,
@@ -513,13 +532,19 @@ impl OwnerEndpoint {
         prefix: String,
         video: super::qualification::QualificationVideo,
         renderer: super::render_catalog::CompiledRendererSettings,
+        frame_generation: Option<FrameGenerationPlan>,
     ) -> Result<Self, MediaError> {
         let expected = video.size();
         Self::spawn_task(
             generation,
             move |surface, commands, gain, stop, latest, snapshot| {
                 run_backend(
-                    super::ffi::MpvBackend::for_qualification(prefix, video, renderer),
+                    super::ffi::MpvBackend::for_qualification(
+                        prefix,
+                        video,
+                        renderer,
+                        frame_generation,
+                    ),
                     surface,
                     commands,
                     gain,
@@ -713,6 +738,7 @@ impl OwnerEndpoint {
                     treatments: None,
                     treatment_fault: None,
                     diagnostics: None,
+                    frame_generation: FrameGenerationStatus::Off,
                 };
                 let outcome = task(
                     &surface_rx,
@@ -1003,6 +1029,14 @@ fn run_backend<B: OwnerBackend>(
     if let Err(error) = &outcome {
         stop.request(Some(error.clone()));
         snapshot.failure = Some(error.clone());
+        if snapshot.frame_generation != FrameGenerationStatus::Off {
+            snapshot.frame_generation =
+                FrameGenerationStatus::Unavailable(if error.code == FRAME_GENERATION_RESET_ERROR {
+                    FrameGenerationUnavailable::Failed
+                } else {
+                    FrameGenerationUnavailable::NativeProofLost
+                });
+        }
         publish(latest, snapshot);
     }
     tracing::info!(
@@ -1071,11 +1105,18 @@ fn run_owner<B: OwnerBackend>(
     snapshot.initialized = true;
     snapshot.playback = backend.initial_playback();
     snapshot.audio = backend.audio_status();
+    let mut frame_generation = backend
+        .frame_generation_rate()
+        .map(FrameGenerationTelemetry::new);
+    if frame_generation.is_some() {
+        snapshot.frame_generation = FrameGenerationStatus::Starting;
+    }
     publish(latest, snapshot);
     let id = RequestId::next(&mut last_request)?;
     backend.submit(id, BackendCommand::LoadInput)?;
     let mut readiness_started = Some(Instant::now());
     let mut pending = Some((id, InFlight::LoadInput));
+    let mut qualification_reset_failure = None;
     loop {
         if stop.is_set() {
             return stop.outcome();
@@ -1139,6 +1180,15 @@ fn run_owner<B: OwnerBackend>(
                     if matches!(command, BackendCommand::SetPaused { .. }) {
                         snapshot.pause = None;
                         snapshot.pause_pending = matches!(input, OwnerInput::QualificationVideo(_));
+                        if let Some(telemetry) = &mut frame_generation {
+                            telemetry.invalidate(false);
+                            if !matches!(
+                                snapshot.frame_generation,
+                                FrameGenerationStatus::Unavailable(_)
+                            ) {
+                                snapshot.frame_generation = FrameGenerationStatus::Starting;
+                            }
+                        }
                     }
                     let in_flight = match &command {
                         BackendCommand::ApplyTreatments { key, .. } => {
@@ -1174,6 +1224,7 @@ fn run_owner<B: OwnerBackend>(
                 }
             }
         }
+        let previous_frame_generation = snapshot.frame_generation;
         let mut drained = false;
         for _ in 0..64 {
             if stop.is_set() {
@@ -1245,6 +1296,15 @@ fn run_owner<B: OwnerBackend>(
                 }
                 BackendEvent::PlaybackRestart | BackendEvent::VideoReconfig => {
                     let started = matches!(event, BackendEvent::PlaybackRestart);
+                    if !started && let Some(telemetry) = &mut frame_generation {
+                        telemetry.invalidate(true);
+                        if !matches!(
+                            snapshot.frame_generation,
+                            FrameGenerationStatus::Unavailable(_)
+                        ) {
+                            snapshot.frame_generation = FrameGenerationStatus::Starting;
+                        }
+                    }
                     if let Some(observed) = backend.refresh_observed(started)? {
                         apply_observed(snapshot, input, started, observed)?;
                         if let Some(paused) = backend.refresh_pause()? {
@@ -1277,6 +1337,34 @@ fn run_owner<B: OwnerBackend>(
                     if observation.generation == snapshot.generation.get() {
                         snapshot.diagnostics = Some(*observation);
                         publish(latest, snapshot);
+                    }
+                }
+                BackendEvent::FrameGenerationSample { epoch, sample } => {
+                    if let Some(telemetry) = &mut frame_generation {
+                        telemetry.observe(epoch, sample, Instant::now());
+                    }
+                }
+                BackendEvent::FrameGenerationDiscontinuity => {
+                    if let Some(telemetry) = &mut frame_generation {
+                        telemetry.invalidate(true);
+                        if !matches!(
+                            snapshot.frame_generation,
+                            FrameGenerationStatus::Unavailable(_)
+                        ) {
+                            snapshot.frame_generation = FrameGenerationStatus::Starting;
+                        }
+                    }
+                }
+                BackendEvent::FrameGenerationResetFailed { id, error } => {
+                    if let Some(telemetry) = &mut frame_generation
+                        && matches!(&pending, Some((expected, InFlight::SetPaused { .. })) if expected.get() == id)
+                    {
+                        telemetry
+                            .failed
+                            .get_or_insert(FrameGenerationUnavailable::Failed);
+                        if matches!(input, OwnerInput::QualificationVideo(_)) {
+                            qualification_reset_failure = Some(error);
+                        }
                     }
                 }
                 BackendEvent::AudioDetached { epoch, outcome } => {
@@ -1338,6 +1426,11 @@ fn run_owner<B: OwnerBackend>(
                             format!("mpv END_FILE reason={reason} error={error}"),
                         ));
                     }
+                    if frame_generation.is_some() {
+                        snapshot.frame_generation = FrameGenerationStatus::Unavailable(
+                            FrameGenerationUnavailable::NativeProofLost,
+                        );
+                    }
                     publish(latest, snapshot);
                 }
                 BackendEvent::Shutdown => {
@@ -1370,7 +1463,37 @@ fn run_owner<B: OwnerBackend>(
         if stop.is_set() {
             return stop.outcome();
         }
-        if snapshot.readiness != previous_readiness {
+        // Qualification cannot reopen Off, but an observed native terminal or
+        // cancellation still owns the outcome over a filter-only refusal.
+        if drained && let Some(error) = qualification_reset_failure {
+            return Err(MediaError::new(
+                FRAME_GENERATION_RESET_ERROR,
+                format!("mpv frame generation reset failed: {error}"),
+            ));
+        }
+        if let Some(telemetry) = &mut frame_generation {
+            let now = Instant::now();
+            snapshot.frame_generation = if applied_health_revoked || snapshot.stream_ended.is_some()
+            {
+                FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::NativeProofLost)
+            } else if drained {
+                if snapshot.readiness == Some(OpenReadiness::Live)
+                    && snapshot.pause.is_some_and(|pause| !pause.paused)
+                    && !matches!(pending, Some((_, InFlight::SetPaused { .. })))
+                    && let Some(epoch) = telemetry.poll(now)
+                {
+                    backend.refresh_frame_generation(epoch);
+                }
+                telemetry.status(now)
+            } else {
+                // Invalidation is immediate, but don't publish positive or
+                // filter-only evidence ahead of queued native health events.
+                snapshot.frame_generation
+            };
+        }
+        if snapshot.readiness != previous_readiness
+            || snapshot.frame_generation != previous_frame_generation
+        {
             publish(latest, snapshot);
         }
         // Yield even when the bounded native batch had no NONE. A hostile event
@@ -1380,6 +1503,196 @@ fn run_owner<B: OwnerBackend>(
 }
 
 const OPEN_READINESS_DEADLINE: Duration = Duration::from_secs(10);
+
+const FRAME_GENERATION_POLL: Duration = Duration::from_millis(250);
+const FRAME_GENERATION_ATTESTATION: Duration = Duration::from_secs(2);
+const FRAME_GENERATION_ACTIVITY: Duration = Duration::from_secs(1);
+const FRAME_GENERATION_RESET_ERROR: &str = "frame_generation_reset";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FrameGenerationSample {
+    state: FrameGenerationSampleState,
+    originals: u64,
+    generated: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameGenerationSampleState {
+    Waiting,
+    Generating,
+    Failed(FrameGenerationUnavailable),
+}
+
+impl FrameGenerationSample {
+    pub(super) fn parse(text: &std::ffi::CStr) -> Option<Self> {
+        let bytes = text.to_bytes();
+        // The largest well-formed record contains two 20-digit u64s.
+        if bytes.len() > b"v1:unsupported:".len() + 41 {
+            return None;
+        }
+        let mut fields = bytes.split(|&byte| byte == b':');
+        if fields.next()? != b"v1" {
+            return None;
+        }
+        let state = match fields.next()? {
+            b"configured" | b"waiting" => FrameGenerationSampleState::Waiting,
+            b"generating" => FrameGenerationSampleState::Generating,
+            b"unsupported" => {
+                FrameGenerationSampleState::Failed(FrameGenerationUnavailable::Unsupported)
+            }
+            b"overload" => FrameGenerationSampleState::Failed(FrameGenerationUnavailable::Overload),
+            b"failed" => FrameGenerationSampleState::Failed(FrameGenerationUnavailable::Failed),
+            _ => return None,
+        };
+        fn counter(bytes: &[u8]) -> Option<u64> {
+            if bytes.len() > 1 && bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            std::str::from_utf8(bytes).ok()?.parse().ok()
+        }
+        let originals = counter(fields.next()?)?;
+        let generated = counter(fields.next()?)?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            state,
+            originals,
+            generated,
+        })
+    }
+}
+
+/// A new epoch discards in-flight evidence. At a pause boundary the same
+/// filter retains its counters; a reconfigured graph can start new counters.
+/// In either case, after invalidation require a fresh advance rather than
+/// attesting from mpv's cached metadata on the last outgoing image.
+struct FrameGenerationTelemetry {
+    epoch: u64,
+    poll_at: Option<Instant>,
+    live_since: Option<Instant>,
+    activity: Option<Instant>,
+    counts: Option<(u64, u64)>,
+    needs_baseline: bool,
+    require_advance: bool,
+    waiting: FrameGenerationStatus,
+    attested: bool,
+    failed: Option<FrameGenerationUnavailable>,
+}
+
+impl FrameGenerationTelemetry {
+    fn new(rate: crate::domain::capture::FrameRate) -> Self {
+        Self {
+            epoch: 0,
+            poll_at: None,
+            live_since: None,
+            activity: None,
+            counts: None,
+            needs_baseline: false,
+            require_advance: false,
+            waiting: if u64::from(rate.numerator()) > 30 * u64::from(rate.denominator()) {
+                FrameGenerationStatus::WaitingForRepeatedFrames
+            } else {
+                FrameGenerationStatus::WaitingForMotion
+            },
+            attested: false,
+            failed: None,
+        }
+    }
+
+    fn invalidate(&mut self, graph_changed: bool) {
+        self.epoch += 1;
+        self.require_advance |= self.live_since.is_some();
+        self.needs_baseline = self.require_advance;
+        self.live_since = None;
+        self.poll_at = None;
+        self.attested = false;
+        self.activity = None;
+        if graph_changed {
+            self.counts = None;
+        }
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<u64> {
+        self.live_since.get_or_insert(now);
+        if !self.attested && self.expired(now) {
+            self.failed
+                .get_or_insert(FrameGenerationUnavailable::Unattested);
+        }
+        if self.failed.is_some() || self.poll_at.is_some_and(|next| now < next) {
+            return None;
+        }
+        self.poll_at = Some(now + FRAME_GENERATION_POLL);
+        Some(self.epoch)
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.live_since.is_some_and(|start| {
+            now.saturating_duration_since(start) >= FRAME_GENERATION_ATTESTATION
+        })
+    }
+
+    fn observe(&mut self, epoch: u64, sample: FrameGenerationSample, now: Instant) {
+        if epoch != self.epoch || self.failed.is_some() || (!self.attested && self.expired(now)) {
+            return;
+        }
+        if self.live_since.is_none() {
+            // Accept the first current-epoch record as a baseline even before
+            // the explicit live timer starts; without this, no sample could
+            // ever attest. The baseline also discharges a pending fresh-advance
+            // requirement, which exists exactly for this first post-invalidate
+            // record.
+            self.live_since = Some(now);
+            self.counts = Some((sample.originals, sample.generated));
+            std::mem::take(&mut self.needs_baseline);
+            return;
+        }
+        let advancing = match self.counts {
+            Some((originals, generated)) => {
+                if sample.originals < originals || sample.generated < generated {
+                    return;
+                }
+                sample.originals > originals || sample.generated > generated
+            }
+            None => false,
+        };
+        let generated = self
+            .counts
+            .is_some_and(|(_, generated)| sample.generated > generated);
+        self.counts = Some((sample.originals, sample.generated));
+        let needs_baseline = std::mem::take(&mut self.needs_baseline);
+        if needs_baseline {
+            return;
+        }
+        if self.require_advance {
+            if !advancing {
+                return;
+            }
+            self.require_advance = false;
+        }
+        self.attested = true;
+        match sample.state {
+            FrameGenerationSampleState::Failed(reason) => self.failed = Some(reason),
+            FrameGenerationSampleState::Generating if generated => self.activity = Some(now),
+            _ => {}
+        }
+    }
+
+    fn status(&self, now: Instant) -> FrameGenerationStatus {
+        if let Some(reason) = self.failed {
+            FrameGenerationStatus::Unavailable(reason)
+        } else if !self.attested {
+            FrameGenerationStatus::Starting
+        } else if self
+            .activity
+            .is_some_and(|stamp| now.saturating_duration_since(stamp) < FRAME_GENERATION_ACTIVITY)
+        {
+            FrameGenerationStatus::Generating
+        } else {
+            self.waiting
+        }
+    }
+}
 
 /// This bounds initial readiness observation, not blocking native calls or
 /// destruction. Once accepted, readiness never arms this owner's budget again.
@@ -1737,6 +2050,8 @@ pub(crate) mod test_support {
         audio_epoch: Option<AudioEpoch>,
         observed: ObservedFacts,
         open_treatments: Option<(TreatmentAttemptKey, PreparedTreatments)>,
+        frame_generation_rate: Option<crate::domain::capture::FrameRate>,
+        refresh_frame_generation_count: usize,
     }
 
     impl Driver {
@@ -1778,6 +2093,8 @@ pub(crate) mod test_support {
                     audio_epoch: None,
                     observed: ObservedFacts::default(),
                     open_treatments: None,
+                    frame_generation_rate: None,
+                    refresh_frame_generation_count: 0,
                 },
             )
         }
@@ -1868,6 +2185,14 @@ pub(crate) mod test_support {
     }
 
     impl FakeBackend {
+        pub(super) fn with_frame_generation(
+            mut self,
+            rate: crate::domain::capture::FrameRate,
+        ) -> Self {
+            self.frame_generation_rate = Some(rate);
+            self
+        }
+
         pub(crate) fn with_open_treatments(
             mut self,
             key: TreatmentAttemptKey,
@@ -1949,6 +2274,14 @@ pub(crate) mod test_support {
         ) -> Result<Option<ObservedFacts>, MediaError> {
             Ok(Some(self.observed.clone()))
         }
+
+        fn frame_generation_rate(&self) -> Option<crate::domain::capture::FrameRate> {
+            self.frame_generation_rate
+        }
+
+        fn refresh_frame_generation(&mut self, _epoch: u64) {
+            self.refresh_frame_generation_count += 1;
+        }
         fn shutdown(&mut self) -> Result<(), MediaError> {
             let _ = self.shutdown_started.send(());
             if self.config.hold_shutdown {
@@ -2010,6 +2343,165 @@ mod tests {
         owner.take_stopped().unwrap().unwrap()
     }
 
+    fn attestation_snapshot(
+        now: Instant,
+        elapsed: u64,
+        attested: bool,
+    ) -> (FrameGenerationTelemetry, u64, FrameGenerationStatus) {
+        let rate = crate::domain::capture::FrameRate::new(60, 1).unwrap();
+        let mut telemetry = FrameGenerationTelemetry::new(rate);
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:generating:10:5").unwrap(),
+            now,
+        );
+        if attested {
+            telemetry.observe(
+                0,
+                FrameGenerationSample::parse(c"v1:generating:11:6").unwrap(),
+                now,
+            );
+        }
+        telemetry.attested = attested;
+        // Simulate the documented poll path: the timer arms live_since and the
+        // expired attestation window fails into Unattested. Any baseline
+        // sample already armed live_since, so start from a clean timer.
+        telemetry.require_advance = attested;
+        telemetry.needs_baseline = false;
+        telemetry.live_since = Some(now - Duration::from_secs(elapsed));
+        telemetry.poll_at = None;
+        let epoch = telemetry.poll(now);
+        telemetry.poll_at = Some(now + FRAME_GENERATION_POLL);
+        let status = telemetry.status(now);
+        (telemetry, epoch.unwrap_or(0), status)
+    }
+
+    #[test]
+    fn frame_generation_missing_metadata_times_out_to_unattested_native_status() {
+        let now = Instant::now();
+        let (telemetry, epoch, status) = attestation_snapshot(now, 2, false);
+        assert_eq!(
+            status,
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Unattested)
+        );
+        // A late sample must not resurrect the window.
+        let mut telemetry = telemetry;
+        telemetry.observe(
+            epoch,
+            FrameGenerationSample::parse(c"v1:generating:10:5").unwrap(),
+            now,
+        );
+        assert_eq!(telemetry.status(now), status);
+    }
+
+    #[test]
+    fn frame_generation_attested_samples_preserve_latest_state_and_stop_advancing_generating() {
+        let now = Instant::now();
+        let rate = crate::domain::capture::FrameRate::new(60, 1).unwrap();
+        let mut telemetry = FrameGenerationTelemetry::new(rate);
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:generating:10:5").unwrap(),
+            now,
+        );
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:generating:11:6").unwrap(),
+            now,
+        );
+        let status = telemetry.status(now);
+        assert_eq!(status, FrameGenerationStatus::Generating);
+        // The counter stops advancing for one second.
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:generating:11:6").unwrap(),
+            now,
+        );
+        let stalled = telemetry.status(now + Duration::from_secs(2));
+        assert_eq!(stalled, FrameGenerationStatus::WaitingForRepeatedFrames);
+        // A regressed sample is invalid.
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:generating:10:5").unwrap(),
+            now,
+        );
+        assert_eq!(telemetry.status(now), FrameGenerationStatus::Generating);
+    }
+
+    #[test]
+    fn frame_generation_stale_epoch_and_paused_needs_baseline_reject_earlier_samples() {
+        let rate = crate::domain::capture::FrameRate::new(60, 1).unwrap();
+        let mut telemetry = FrameGenerationTelemetry::new(rate);
+        let now = Instant::now();
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:generating:10:5").unwrap(),
+            now,
+        );
+        telemetry.attested = true;
+        // A stale epoch sample is invalid.
+        telemetry.observe(
+            9,
+            FrameGenerationSample::parse(c"v1:generating:20:10").unwrap(),
+            now,
+        );
+        assert_eq!(telemetry.counts, Some((10, 5)));
+        // Pause invalidation retains counters but demands a fresh advance in
+        // the new epoch.
+        telemetry.invalidate(false);
+        let epoch = telemetry.epoch;
+        telemetry.observe(
+            epoch,
+            FrameGenerationSample::parse(c"v1:generating:10:5").unwrap(),
+            now,
+        );
+        assert!(!telemetry.attested);
+        telemetry.observe(
+            epoch,
+            FrameGenerationSample::parse(c"v1:generating:11:6").unwrap(),
+            now,
+        );
+        assert!(telemetry.attested);
+    }
+
+    #[test]
+    fn frame_generation_telemetry_follows_waiting_generating_and_failure_states() {
+        let rate = crate::domain::capture::FrameRate::new(30, 1).unwrap();
+        let mut telemetry = FrameGenerationTelemetry::new(rate);
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:waiting:0:0").unwrap(),
+            Instant::now(),
+        );
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:waiting:1:0").unwrap(),
+            Instant::now(),
+        );
+        assert_eq!(
+            telemetry.status(Instant::now()),
+            FrameGenerationStatus::WaitingForMotion
+        );
+        telemetry.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:generating:2:1").unwrap(),
+            Instant::now(),
+        );
+        assert_eq!(
+            telemetry.status(Instant::now()),
+            FrameGenerationStatus::Generating
+        );
+        let mut unsupported = telemetry;
+        unsupported.observe(
+            0,
+            FrameGenerationSample::parse(c"v1:unsupported:2:1").unwrap(),
+            Instant::now(),
+        );
+        assert_eq!(
+            unsupported.status(Instant::now()),
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Unsupported)
+        );
+    }
     #[test]
     fn diagnostics_follow_owner_snapshot_without_changing_readiness() {
         let (mut owner, driver) = start(Config::default());
@@ -2499,6 +2991,65 @@ mod tests {
                 .is_some_and(|pause| pause.paused)
         );
         driver.destroyed.recv().unwrap();
+    }
+
+    #[test]
+    fn frame_generation_qualification_reset_failure_yields_to_queued_native_terminal() {
+        for terminal in [None, Some(BackendEvent::QueueOverflow)] {
+            let (driver, backend) = Driver::pair(Config {
+                hold_initialize: true,
+                ..Config::default()
+            });
+            let expected = crate::domain::capture::FrameSize::new(320, 180).unwrap();
+            let backend = backend
+                .with_frame_generation(crate::domain::capture::FrameRate::new(60, 1).unwrap());
+            let mut owner =
+                OwnerEndpoint::spawn_qualification_with_backend(generation(), expected, backend)
+                    .unwrap();
+            assert_eq!(owner.attach(token()), SubmitStatus::Accepted);
+            driver.initialized.recv().unwrap();
+            assert_eq!(
+                owner.submit(generation(), pause_intent()),
+                SubmitStatus::Accepted
+            );
+            // Prequeue both batches while initialize is blocked. The load
+            // reply drains first, and the next turn admits pause before the
+            // reset refusal and any native terminal are decoded.
+            driver.send(BackendEvent::CommandReply { id: 1, error: 0 });
+            driver.send(BackendEvent::None);
+            driver.send(BackendEvent::FrameGenerationResetFailed { id: 2, error: -12 });
+            let (code, reason) = if let Some(terminal) = terminal {
+                driver.send(terminal);
+                (
+                    "event_overflow",
+                    FrameGenerationUnavailable::NativeProofLost,
+                )
+            } else {
+                ("frame_generation_reset", FrameGenerationUnavailable::Failed)
+            };
+            driver.initialize_release.send(()).unwrap();
+            assert_eq!(load(&driver).get(), 1);
+            let (id, command) = driver.submitted.recv().unwrap();
+            assert_eq!((id.get(), command), (2, pause_command()));
+            owner.wait_for_ack().unwrap();
+            assert_eq!(
+                owner
+                    .take_stopped()
+                    .unwrap()
+                    .unwrap()
+                    .outcome
+                    .unwrap_err()
+                    .code,
+                code
+            );
+            let snapshot = owner.take_snapshot().unwrap();
+            assert!(snapshot.pause.is_none());
+            assert_eq!(
+                snapshot.frame_generation,
+                FrameGenerationStatus::Unavailable(reason)
+            );
+            driver.destroyed.recv().unwrap();
+        }
     }
 
     #[test]
@@ -3287,6 +3838,7 @@ mod recovery_readiness_tests {
             treatments: None,
             treatment_fault: None,
             diagnostics: None,
+            frame_generation: FrameGenerationStatus::Off,
         }
     }
 

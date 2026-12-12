@@ -1,5 +1,8 @@
 //! Validated local Y4M input; the owned descriptor remains alive in the media owner.
 use crate::domain::capture::{FrameRate, FrameSize};
+use crate::media::frame_generation::{
+    FrameGenerationMode, FrameGenerationPlan, FrameGenerationStatus,
+};
 use std::{
     ffi::{CStr, CString},
     fs::{File, OpenOptions},
@@ -14,6 +17,44 @@ pub enum QualificationVideoError {
     Path,
     #[error("qualification_format: invalid YUV4MPEG2 header")]
     Format,
+}
+
+/// Correlated qualification-only frame-generation state: the mode explicitly
+/// requested on the file route, the plan admitted for it (if any) and the
+/// initial owner status or typed refusal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QualificationFrameGeneration {
+    requested: FrameGenerationMode,
+    plan: Option<FrameGenerationPlan>,
+    status: FrameGenerationStatus,
+}
+
+impl QualificationFrameGeneration {
+    pub fn new(
+        requested: FrameGenerationMode,
+        plan: Option<FrameGenerationPlan>,
+        status: FrameGenerationStatus,
+    ) -> Self {
+        Self {
+            requested,
+            plan,
+            status,
+        }
+    }
+
+    pub const fn status(&self) -> FrameGenerationStatus {
+        self.status
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        FrameGenerationMode,
+        Option<FrameGenerationPlan>,
+        FrameGenerationStatus,
+    ) {
+        (self.requested, self.plan, self.status)
+    }
 }
 
 #[derive(Debug)]

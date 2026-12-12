@@ -39,7 +39,7 @@ if [[ ${1:-} == --capture-ubuntu-only ]]; then
     --output /out --version "$FURAMI_VERSION" --in-container --capture-ubuntu-only
 fi
 python3 /workspace/packaging/appimage/tool-closure.py --phase preflight
-# The media 408/317 closure above is finalized before adding three
+# The media 409/318 closure above is finalized before adding three
 # packaging-only packages; never relabel these as media/AppDir dependencies.
 apt-get install --yes --no-install-recommends --download-only file
 python3 /workspace/packaging/appimage/tool-closure.py --phase downloaded

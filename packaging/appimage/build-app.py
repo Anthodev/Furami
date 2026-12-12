@@ -442,7 +442,39 @@ def emit_failed_build_log(log_path):
             pass
 
 
-def run_build(media, output, cache, stack, label, inputs):
+def container_command(media, cache, stack, workspace, build):
+    return ["podman", "run", "--rm", "--pull=always", "--platform", stack["platform"],
+            "--security-opt", "label=disable", "--volume", f"{workspace.resolve()}:/workspace:ro",
+            "--volume", f"{media}:/out:ro", "--volume", f"{cache}:/sources:ro",
+            "--volume", f"{build}:/build", "--workdir", "/workspace",
+            "--env", f"APT_SNAPSHOT={stack['apt_snapshot']}",
+            "--env", f"CA_CERT_SHA256={stack['sources']['ca_certificates']['sha256']}",
+            "--env", f"SOURCE_DATE_EPOCH={stack['source_date_epoch']}",
+            "--env", f"APT_CLOSURE_SHA256={stack['apt_closure']['sha256']}",
+            "--env", f"APT_INSTALLED_SHA256={stack['apt_closure']['installed_sha256']}",
+            "--env", f"APT_DEBS_SHA256={stack['apt_closure']['downloaded_debs_sha256']}",
+            "--env", f"FURAMI_BUILD_JOBS={os.environ.get('FURAMI_BUILD_JOBS', '2')}"]
+
+
+def build_rife_helper(media, build, ca_cache, rife_cache, stack):
+    build.mkdir(parents=True)
+    (build / "evidence").mkdir(parents=True, exist_ok=True)
+    rife_cache.mkdir(parents=True, exist_ok=True)
+    ca_cache.mkdir(parents=True, exist_ok=True)
+    obtain(stack["sources"]["ca_certificates"], ca_cache)
+    command = container_command(media, ca_cache, stack, REPOSITORY, build)
+    command += ["--volume", f"{rife_cache}:/rife-sources", stack["container"],
+                "bash", "packaging/appimage/app-container-build.sh", "rife-helper"]
+    log_path = build / "build.log"
+    with log_path.open("w") as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+    if result.returncode:
+        emit_failed_build_log(log_path)
+        raise ValueError(f"RIFE helper container exited {result.returncode}; see {log_path}")
+    return build / "rife/provider"
+
+
+def run_build(media, output, cache, stack, label, inputs, rife_helper=None):
     build = output / label
     build.mkdir()
     workspace = output / f"{label}-workspace"
@@ -452,18 +484,11 @@ def run_build(media, output, cache, stack, label, inputs):
         raise ValueError("application reproducibility requires a positive pinned epoch")
     evidence = build / "evidence"
     evidence.mkdir(exist_ok=True)
-    command = ["podman", "run", "--rm", "--pull=always", "--platform", stack["platform"],
-               "--security-opt", "label=disable", "--volume", f"{workspace.resolve()}:/workspace:ro",
-               "--volume", f"{media}:/out:ro", "--volume", f"{cache}:/sources:ro",
-               "--volume", f"{build}:/build", "--workdir", "/workspace",
-               "--env", f"APT_SNAPSHOT={stack['apt_snapshot']}",
-               "--env", f"CA_CERT_SHA256={stack['sources']['ca_certificates']['sha256']}",
-               "--env", f"SOURCE_DATE_EPOCH={epoch}",
-               "--env", f"APT_CLOSURE_SHA256={stack['apt_closure']['sha256']}",
-               "--env", f"APT_INSTALLED_SHA256={stack['apt_closure']['installed_sha256']}",
-               "--env", f"APT_DEBS_SHA256={stack['apt_closure']['downloaded_debs_sha256']}",
-               "--env", f"FURAMI_BUILD_JOBS={os.environ.get('FURAMI_BUILD_JOBS', '2')}",
-               stack["container"], "bash", "packaging/appimage/app-container-build.sh"]
+    command = container_command(media, cache, stack, workspace, build)
+    if rife_helper:
+        for field in ("url", "bytes", "sha256"):
+            command += ["--env", f"FURAMI_RIFE_HELPER_{field.upper()}={rife_helper[field]}"]
+    command += [stack["container"], "bash", "packaging/appimage/app-container-build.sh"]
     log_path = build / "build.log"
     receipt = {"schema": 1, "command": command}
     (evidence / "container-command.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
@@ -479,7 +504,7 @@ def run_build(media, output, cache, stack, label, inputs):
     return binary
 
 
-def build_app(media, output, cache):
+def build_app(media, output, cache, rife_helper=None):
     app_lock = json.loads(APP_LOCK.read_text())
     stack = json.loads(STACK_LOCK.read_text())
     if (app_lock.get("schema") != 1 or app_lock.get("rust_version") != RUST_VERSION
@@ -519,9 +544,11 @@ def build_app(media, output, cache):
     receipt = {"schema": 1, "inputs": before, "media_path": str(media),
                "media_manifest_sha256": media_before, "source_cache": str(cache),
                "source_archives": {entry["archive"]: entry["sha256"] for entry in all_sources}}
+    if rife_helper:
+        receipt["rife_helper"] = rife_helper
     snapshot_inputs(output, before)
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    first = run_build(media, output, cache, stack, "first", before)
+    first = run_build(media, output, cache, stack, "first", before, rife_helper)
     if before != input_hashes() or media_before != sha256(media / "manifest.json"):
         raise ValueError("source inputs changed during build")
     for relative, expected in before.items():
@@ -591,6 +618,8 @@ def build_app(media, output, cache):
                 "evidence": {p.relative_to(output).as_posix(): sha256(p) for p in sorted(output.glob("*/evidence/*")) if p.is_file()},
                 "known_gaps": ["Cargo graph names possible compiled code, not retained functions; linker map and DT_NEEDED provide actual linkage."],
                 "runtime_loads": ["lib/libmpv.so"]}
+    if rife_helper:
+        manifest["rife_helper"] = rife_helper
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     print(f"Built {binary}; reproducibility: {comparison['status']}; manifest: {output / 'manifest.json'}")
 
@@ -600,9 +629,11 @@ if __name__ == "__main__":
     parser.add_argument("--media-output", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source-cache", type=Path)
+    parser.add_argument("--rife-helper-trust", type=Path)
     args = parser.parse_args()
     try:
         build_app(args.media_output.resolve(), args.output.resolve(),
-                  (args.source_cache or args.output / "sources").resolve())
+                  (args.source_cache or args.output / "sources").resolve(),
+                  json.loads(args.rife_helper_trust.read_text()) if args.rife_helper_trust else None)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

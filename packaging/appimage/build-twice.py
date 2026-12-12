@@ -62,13 +62,16 @@ def compare(args):
         for selected_cache in (cache, runtime_cache):
             builder.private_cache_outside(selected_cache, (args.reassemble_from, out))
     out.mkdir(parents=True)
+    helper_tag = getattr(args, 'release_tag', None)
     for label in ('first', 'second'):
         if getattr(args, 'reassemble_from', None):
             builder.reassemble(args.reassemble_from / label, out / label, args.acquire_sources)
         else:
             command = [sys.executable, str(HERE / 'build.py'), '--output', str(out / label),
-                       '--source-cache', str(cache), '--jobs', str(args.jobs)]
-            command += ['--runtime-source-cache', str(runtime_cache)]
+                       '--source-cache', str(cache), '--jobs', str(args.jobs),
+                       '--runtime-source-cache', str(runtime_cache)]
+            if helper_tag:
+                command += ['--release-tag', helper_tag]
             if args.version:
                 command += ['--version', args.version]
             if args.acquire_sources:
@@ -175,6 +178,7 @@ if __name__ == '__main__':
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--acquire-sources', action='store_true')
     parser.add_argument('--reassemble-from', type=Path)
+    parser.add_argument('--release-tag', help='build each side with the external RIFE helper assets')
     args = parser.parse_args()
     try:
         compare(args)

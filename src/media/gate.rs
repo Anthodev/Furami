@@ -6,6 +6,7 @@ use super::{
         RuntimeMediaObservation, SessionConfig, Snapshot, SurfaceToken, TreatmentSnapshot,
         TreatmentStatus,
     },
+    frame_generation::FrameGenerationStatus,
     render_catalog::{RendererCapabilities, RendererCatalogError, compile_renderer},
     session::{SessionFacts, Source, VerificationStatus},
 };
@@ -14,18 +15,16 @@ use crate::{
         gate::{GatePhase, GateState, GateUpdate},
         ports::{
             AudioOutcome, FactStatus, ImmediateIntent, OpenReadiness, OpenReceipt, SessionEvent,
-            SessionRunner, StartFailure, StopReason, StopSubmission, SubmitStatus,
-            VerificationSummary,
+            SessionOpenOptions, SessionRunner, StartFailure, StopReason, StopSubmission,
+            SubmitStatus, VerificationSummary,
         },
     },
     capture::PreparedCapture,
     domain::{
         capture::{
-            AudioAvailability, AudioEpoch, AudioSelection, AudioSilence, FrameRate, PlaybackGain,
-            WatchStamp,
+            AudioAvailability, AudioEpoch, AudioSelection, AudioSilence, FrameRate, WatchStamp,
         },
         failure::{ApplyFailure, Cause, FailureCategory, LifecycleFailure, Stage, ValidationLayer},
-        output::OutputPlan,
         state::{
             AttemptId, AttemptKey, AttemptPurpose, DraftSettings, InitialPlayback, PauseRequestId,
             TreatmentAttemptKey, TreatmentPass,
@@ -85,6 +84,7 @@ pub(crate) struct GateRunner {
     applied_treatment: Option<TreatmentAttemptKey>,
     last_treatment_fault: Option<(TreatmentAttemptKey, u64)>,
     treatment_fault_event: Option<SessionEvent>,
+    frame_generation_status: FrameGenerationStatus,
     pause_request: Option<(PauseRequestId, bool)>,
     last_pause_request: Option<PauseRequestId>,
     create_native: bool,
@@ -143,6 +143,7 @@ impl GateRunner {
             applied_treatment: None,
             last_treatment_fault: None,
             treatment_fault_event: None,
+            frame_generation_status: FrameGenerationStatus::Off,
             pause_request: None,
             last_pause_request: None,
             create_native: false,
@@ -665,6 +666,9 @@ impl GateRunner {
                     });
                     self.opening_result_sent = true;
                     self.verified = true;
+                    if snapshot.frame_generation != self.frame_generation_status {
+                        self.retained_progress = Some(snapshot);
+                    }
                     return Some(SessionEvent::OpenVerified {
                         key,
                         receipt: Box::new(receipt),
@@ -685,10 +689,24 @@ impl GateRunner {
         {
             self.pause_request = None;
             self.last_pause_request = Some(request);
+            if snapshot.frame_generation != self.frame_generation_status {
+                self.retained_progress = Some(snapshot);
+            }
             return Some(SessionEvent::PauseObserved {
                 attempt: key.attempt,
                 request,
                 paused: observation.paused,
+            });
+        }
+        if self.verified && self.frame_generation_status != snapshot.frame_generation {
+            self.frame_generation_status = snapshot.frame_generation;
+            return Some(SessionEvent::FrameGeneration {
+                key: TreatmentAttemptKey {
+                    apply: key.apply,
+                    attempt: key.attempt,
+                    pass: TreatmentPass::Open,
+                },
+                status: self.frame_generation_status,
             });
         }
         self.detached_event
@@ -716,10 +734,14 @@ impl SessionRunner for GateRunner {
         key: AttemptKey,
         prepared: PreparedCapture,
         treatments: Self::PreparedTreatments,
-        gain: PlaybackGain,
-        playback: InitialPlayback,
-        output: OutputPlan,
+        options: SessionOpenOptions,
     ) -> Result<(), StartFailure> {
+        let SessionOpenOptions {
+            gain,
+            playback,
+            output,
+            frame_generation,
+        } = options;
         let requested = prepared.settings().clone();
         if self.endpoint.is_some() || self.key.is_some() || self.state.blocked() {
             return Err(StartFailure::ResourcesCreated(ApplyFailure::new(
@@ -770,6 +792,7 @@ impl SessionRunner for GateRunner {
             watch,
             selected_route,
             treatments,
+            frame_generation,
             treatment_key: TreatmentAttemptKey {
                 apply: key.apply,
                 attempt: key.attempt,
@@ -811,6 +834,7 @@ impl SessionRunner for GateRunner {
         self.applied_treatment = None;
         self.last_treatment_fault = None;
         self.treatment_fault_event = None;
+        self.frame_generation_status = FrameGenerationStatus::Off;
         self.last_blocked = None;
         self.pause_request = None;
         self.last_pause_request = None;
@@ -1453,6 +1477,16 @@ fn log_session_event(key: Option<AttemptKey>, event: &SessionEvent) {
     let (kind, attempt) = match event {
         SessionEvent::TreatmentResult { key, .. } => ("TreatmentResult", key.attempt),
         SessionEvent::TreatmentFault { key, .. } => ("TreatmentFault", key.attempt),
+        SessionEvent::FrameGeneration { key, status } => {
+            tracing::info!(
+                event_code = "frame_generation_status",
+                apply_id = key.apply.get(),
+                attempt_id = key.attempt.get(),
+                status = status.token(),
+                reason = status.reason().map(|reason| reason.token()),
+            );
+            return;
+        }
         SessionEvent::OpenVerified { key, .. } => ("OpenVerified", key.attempt),
         SessionEvent::OpenFailed { key, .. } => ("OpenFailed", key.attempt),
         SessionEvent::SessionFailed { attempt, .. } => ("SessionFailed", *attempt),
@@ -1503,8 +1537,9 @@ mod tests {
         app::ports::OpenReadiness,
         capture::{apply::fixture_prepared, linux::session_fixture},
         domain::{
-            capture::{CaptureMode, CapturedFourCc, FrameRate, FrameSize},
+            capture::{CaptureMode, CapturedFourCc, FrameRate, FrameSize, PlaybackGain},
             failure::TreatmentFailure,
+            output::OutputPlan,
             state::{ApplyId, AttemptPurpose},
         },
         media::controller::{
@@ -1933,9 +1968,12 @@ mod tests {
                 key(value),
                 fixture_prepared(settings()).unwrap(),
                 prepared_treatments(&settings()),
-                PlaybackGain::default(),
-                InitialPlayback::Live,
-                output_fixture_plan(),
+                SessionOpenOptions {
+                    gain: PlaybackGain::default(),
+                    playback: InitialPlayback::Live,
+                    output: output_fixture_plan(),
+                    frame_generation: None,
+                },
             )
             .unwrap();
         assert!(runner.take_native_update().create_native);
@@ -2209,9 +2247,12 @@ mod tests {
                     key(2),
                     fixture_prepared(settings()).unwrap(),
                     prepared_treatments(&settings()),
-                    PlaybackGain::default(),
-                    InitialPlayback::Live,
-                    output_fixture_plan(),
+                    SessionOpenOptions {
+                        gain: PlaybackGain::default(),
+                        playback: InitialPlayback::Live,
+                        output: output_fixture_plan(),
+                        frame_generation: None,
+                    },
                 )
                 .is_err()
         );
@@ -2318,9 +2359,12 @@ mod tests {
                 key(1),
                 fixture_prepared(settings()).unwrap(),
                 prepared_treatments(&settings()),
-                PlaybackGain::default(),
-                InitialPlayback::Live,
-                output_fixture_plan(),
+                SessionOpenOptions {
+                    gain: PlaybackGain::default(),
+                    playback: InitialPlayback::Live,
+                    output: output_fixture_plan(),
+                    frame_generation: None,
+                },
             ),
             Err(StartFailure::NoResourcesCreated(_))
         ));
@@ -2354,9 +2398,12 @@ mod tests {
                     key(2),
                     fixture_prepared(settings()).unwrap(),
                     prepared_treatments(&settings()),
-                    PlaybackGain::default(),
-                    InitialPlayback::Live,
-                    output_fixture_plan(),
+                    SessionOpenOptions {
+                        gain: PlaybackGain::default(),
+                        playback: InitialPlayback::Live,
+                        output: output_fixture_plan(),
+                        frame_generation: None,
+                    },
                 )
                 .is_err()
         );
@@ -2463,9 +2510,12 @@ mod tests {
                     key(2),
                     fixture_prepared(settings()).unwrap(),
                     prepared_treatments(&settings()),
-                    PlaybackGain::default(),
-                    InitialPlayback::Live,
-                    output_fixture_plan(),
+                    SessionOpenOptions {
+                        gain: PlaybackGain::default(),
+                        playback: InitialPlayback::Live,
+                        output: output_fixture_plan(),
+                        frame_generation: None,
+                    },
                 )
                 .is_err()
         );
@@ -2539,6 +2589,7 @@ mod tests {
             failure: None,
             audio,
             treatment_fault: None,
+            frame_generation: FrameGenerationStatus::Off,
             diagnostics: None,
         }
     }
@@ -2594,9 +2645,12 @@ mod tests {
                 key(1),
                 fixture_prepared(settings.clone()).unwrap(),
                 prepared_treatments(settings),
-                PlaybackGain::default(),
-                InitialPlayback::Live,
-                output_fixture_plan(),
+                SessionOpenOptions {
+                    gain: PlaybackGain::default(),
+                    playback: InitialPlayback::Live,
+                    output: output_fixture_plan(),
+                    frame_generation: None,
+                },
             )
             .unwrap();
         // Inject already observed snapshots without waking a native backend.

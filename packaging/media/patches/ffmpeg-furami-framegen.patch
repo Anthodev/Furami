@@ -1,0 +1,2753 @@
+diff --git a/configure b/configure
+index f5e1fbb..8f2fcfe 100755
+--- a/configure
++++ b/configure
+@@ -4177,6 +4177,7 @@ frei0r_src_filter_deps="frei0r"
+ fruc_vulkan_filter_deps="vulkan vulkan_1_4 spirv_compiler"
+ fspp_filter_deps="gpl"
+ fsync_filter_deps="avformat"
++furami_framegen_filter_deps="furami_rife_linux"
+ gblur_vulkan_filter_deps="vulkan spirv_compiler"
+ hflip_vulkan_filter_deps="vulkan spirv_compiler"
+ histeq_filter_deps="gpl"
+@@ -6246,6 +6247,7 @@ case $target_os in
+         enable dos_paths
+         ;;
+     linux)
++        enable furami_rife_linux
+         enable section_data_rel_ro
+         enabled_any arm aarch64 && enable_weak linux_perf
+         ;;
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+index e00652e..27ae7c1 100644
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -334,6 +334,7 @@ OBJS-$(CONFIG_FREI0R_FILTER)                 += vf_frei0r.o
+ OBJS-$(CONFIG_FRUC_VULKAN_FILTER)            += vf_fruc_vulkan.o vulkan.o vulkan_filter.o
+ OBJS-$(CONFIG_FSPP_FILTER)                   += vf_fspp.o vf_fsppdsp.o qp_table.o
+ OBJS-$(CONFIG_FSYNC_FILTER)                  += vf_fsync.o
++OBJS-$(CONFIG_FURAMI_FRAMEGEN_FILTER)        += vf_furami_framegen.o furami_framegen_cadence.o furami_framegen_rife.o
+ OBJS-$(CONFIG_GAINMAP_FILTER)                += vf_gainmap.o colorspace.o framesync.o
+ OBJS-$(CONFIG_GBLUR_FILTER)                  += vf_gblur.o
+ OBJS-$(CONFIG_GBLUR_VULKAN_FILTER)           += vf_gblur_vulkan.o vulkan.o vulkan_filter.o
+@@ -690,6 +691,7 @@ TOOLS     = graph2dot
+ TESTPROGS = drawutils filtfmts formats integral
+ 
+ TESTPROGS-$(CONFIG_DRAWVG_FILTER) += drawvg
++TESTPROGS-$(CONFIG_FURAMI_FRAMEGEN_FILTER) += furami_framegen
+ 
+ TOOLS-$(CONFIG_LIBZMQ) += zmqsend
+ 
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+index 931ac84..85bbee9 100644
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -307,6 +307,7 @@ extern const FFFilter ff_vf_frei0r;
+ extern const FFFilter ff_vf_fruc_vulkan;
+ extern const FFFilter ff_vf_fspp;
+ extern const FFFilter ff_vf_fsync;
++extern const FFFilter ff_vf_furami_framegen;
+ extern const FFFilter ff_vf_gainmap;
+ extern const FFFilter ff_vf_gblur;
+ extern const FFFilter ff_vf_gblur_vulkan;
+diff --git a/libavfilter/furami_framegen_cadence.c b/libavfilter/furami_framegen_cadence.c
+new file mode 100644
+index 0000000..8d81832
+--- /dev/null
++++ b/libavfilter/furami_framegen_cadence.c
+@@ -0,0 +1,473 @@
++/* Furami preview frame cadence. Original pixels never enter an output copy. */
++#include <limits.h>
++#include <stddef.h>
++#include <string.h>
++
++#include "libavutil/common.h"
++#include "libavutil/dict.h"
++#include "libavutil/error.h"
++#include "libavutil/mathematics.h"
++#include "libavutil/mem.h"
++#include "furami_framegen_cadence.h"
++
++enum { CLOCK_HZ = 60000, TOLERANCE = 120, PROOF = 12 };
++
++struct FuramiCadence {
++    AVRational in_tb, out_tb;
++    int64_t scale, observed, slot_interval;
++    int period, slow;
++    unsigned multiplier;
++    int transitions, alternating, phase, last_equal;
++    int eof, job, generated_slots, drain_error;
++    unsigned next_slot;
++    int64_t slot_pts[FURAMI_MAX_SLOTS];
++    FuramiFrameStatus status;
++    uint64_t originals, generated;
++    /* At 30: prev is the newly retained input, first is its predecessor.
++     * At 60: prev is history (already published), slot is the held duplicate,
++     * and last is the following input, not yet published. */
++    AVFrame *prev, *first, *slot, *last;
++    AVFrame *slots[FURAMI_MAX_SLOTS];
++};
++
++static int terminal(const FuramiCadence *s)
++{
++    return s->status >= FURAMI_UNSUPPORTED;
++}
++
++static void clear_phase(FuramiCadence *s)
++{
++    s->observed = AV_NOPTS_VALUE;
++    s->transitions = s->alternating = s->phase = 0;
++    s->last_equal = -1;
++}
++
++FuramiCadence *ff_furami_cadence_alloc(AVRational rate, AVRational in_tb,
++                                     unsigned multiplier, AVRational *out_tb)
++{
++    FuramiCadence *s = av_mallocz(sizeof(*s));
++    int rnum, rden;
++    int64_t base;
++    int clock = multiplier == 4 ? 2 * CLOCK_HZ : CLOCK_HZ;
++
++    if (!s)
++        return NULL;
++    s->in_tb = s->out_tb = *out_tb = in_tb;
++    s->scale = 1;
++    s->status = FURAMI_UNSUPPORTED;
++    clear_phase(s);
++    if ((multiplier != 2 && multiplier != 4) ||
++        rate.num <= 0 || rate.den <= 0 || in_tb.num <= 0 || in_tb.den <= 0)
++        return s;
++    av_reduce(&rnum, &rden, rate.num, rate.den, INT_MAX);
++    if (rden == 1 && (rnum == 30 || rnum == 60))
++        s->period = CLOCK_HZ / rnum;
++    else if (rden == 1001 && (rnum == 30000 || rnum == 60000))
++        s->period = CLOCK_HZ / rnum * rden;
++    else
++        return s;
++    s->slow = s->period > 1001;
++    s->multiplier = multiplier;
++    av_reduce(&rnum, &rden, in_tb.num, in_tb.den, INT_MAX);
++    base = rden / av_gcd(rden, clock) * (int64_t)clock;
++    if (base > INT_MAX)
++        return s;
++    s->scale = rnum * (base / rden);
++    s->slot_interval = s->period * base * (s->slow ? 1 : 2) / (CLOCK_HZ * multiplier);
++    s->out_tb = *out_tb = (AVRational){ 1, base };
++    s->status = FURAMI_CONFIGURED;
++    return s;
++}
++
++unsigned ff_furami_cadence_window(const FuramiCadence *s, int64_t *budget_us)
++{
++    unsigned arrivals = s->slow ? s->multiplier / 2 : s->multiplier;
++
++    /* Allow the same positive arrival jitter as the cadence proof. The
++     * transport bound still applies independently of the wall-clock bound. */
++    *budget_us = arrivals * (s->period + TOLERANCE) * INT64_C(1000000) / CLOCK_HZ;
++    return arrivals;
++}
++
++void ff_furami_cadence_reset(FuramiCadence *s)
++{
++    av_frame_free(&s->prev);
++    av_frame_free(&s->first);
++    av_frame_free(&s->slot);
++    av_frame_free(&s->last);
++    for (unsigned i = 0; i < FURAMI_MAX_SLOTS; i++)
++        av_frame_free(&s->slots[i]);
++    clear_phase(s);
++    s->eof = s->job = s->generated_slots = 0;
++    s->next_slot = 0;
++    if (!terminal(s))
++        s->status = FURAMI_WAITING;
++}
++
++void ff_furami_cadence_free(FuramiCadence **state)
++{
++    if (*state)
++        ff_furami_cadence_reset(*state);
++    av_freep(state);
++}
++
++void ff_furami_cadence_fault(FuramiCadence *s, FuramiFrameStatus status)
++{
++    if (terminal(s))
++        return;
++    s->status = status;
++    s->job = 0;
++    clear_phase(s);
++    if (!s->slow)
++        av_frame_free(&s->prev);
++    else if (!s->first)
++        FFSWAP(AVFrame *, s->first, s->prev);
++    else if (s->prev)
++        FFSWAP(AVFrame *, s->last, s->prev);
++}
++
++static int value_count(const AVDictionary *d, const AVDictionaryEntry *entry)
++{
++    const AVDictionaryEntry *e = NULL;
++    int count = 0;
++
++    while ((e = av_dict_get(d, entry->key, e, AV_DICT_MATCH_CASE)))
++        count += !strcmp(e->value, entry->value);
++    return count;
++}
++
++static int same_dict(const AVDictionary *a, const AVDictionary *b)
++{
++    const AVDictionaryEntry *ea = NULL;
++
++    if (av_dict_count(a) != av_dict_count(b))
++        return 0;
++    /* Compare mappings independent of insertion order, including multikey
++     * dictionaries where a key/value pair may occur more than once. */
++    while ((ea = av_dict_iterate(a, ea)))
++        if (value_count(a, ea) != value_count(b, ea))
++            return 0;
++    return 1;
++}
++
++static int same_properties(const AVFrame *a, const AVFrame *b)
++{
++    if (a->width != b->width || a->height != b->height || a->format != b->format ||
++        a->sample_aspect_ratio.num != b->sample_aspect_ratio.num ||
++        a->sample_aspect_ratio.den != b->sample_aspect_ratio.den ||
++        a->crop_top != b->crop_top || a->crop_bottom != b->crop_bottom ||
++        a->crop_left != b->crop_left || a->crop_right != b->crop_right ||
++        a->color_range != b->color_range || a->colorspace != b->colorspace ||
++        a->color_primaries != b->color_primaries || a->color_trc != b->color_trc ||
++        a->chroma_location != b->chroma_location || a->flags != b->flags ||
++        a->nb_side_data != b->nb_side_data || !same_dict(a->metadata, b->metadata))
++        return 0;
++    for (int i = 0; i < a->nb_side_data; i++) {
++        const AVFrameSideData *x = a->side_data[i], *y = b->side_data[i];
++        if (x->type != y->type || x->size != y->size ||
++            (x->size && memcmp(x->data, y->data, x->size)) ||
++            !same_dict(x->metadata, y->metadata))
++            return 0;
++    }
++    return 1;
++}
++
++static int visible_planes(const AVFrame *f, int bytes[3], int rows[3])
++{
++    bytes[0] = f->width;
++    rows[0] = f->height;
++    switch (f->format) {
++    case AV_PIX_FMT_YUYV422:
++        bytes[0] *= 2;
++        return 1;
++    case AV_PIX_FMT_NV12:
++        bytes[1] = f->width;
++        rows[1] = f->height / 2;
++        return 2;
++    case AV_PIX_FMT_YUV420P:
++    case AV_PIX_FMT_YUVJ420P:
++    case AV_PIX_FMT_YUV422P:
++    case AV_PIX_FMT_YUVJ422P:
++        bytes[1] = bytes[2] = f->width / 2;
++        rows[1] = rows[2] = (f->format == AV_PIX_FMT_YUV420P ||
++                             f->format == AV_PIX_FMT_YUVJ420P) ? f->height / 2 : f->height;
++        return 3;
++    default:
++        return 0;
++    }
++}
++
++static int same_pixels(const AVFrame *a, const AVFrame *b)
++{
++    int bytes[3], rows[3];
++    int planes = visible_planes(a, bytes, rows);
++
++    for (int p = 0; p < planes; p++)
++        for (int y = 0; y < rows[p]; y++)
++            if (memcmp(a->data[p] + (ptrdiff_t)y * a->linesize[p],
++                       b->data[p] + (ptrdiff_t)y * b->linesize[p], bytes[p]))
++                return 0;
++    return planes != 0;
++}
++
++static int hard_cut(const AVFrame *a, const AVFrame *b)
++{
++    enum { W = 32, H = 18 };
++    const int step = a->format == AV_PIX_FMT_YUYV422 ? 2 : 1;
++    /* Every tile's width/height is one of two consecutive values. Their
++     * product is a common denominator for all tile means, including inputs
++     * smaller than the thumbnail. Use it to compare the sum exactly. */
++    const int64_t denom = (int64_t)FFMAX(a->width / W, 1) * ((a->width + W - 1) / W)
++                        * FFMAX(a->height / H, 1) * ((a->height + H - 1) / H);
++    int64_t sad = 0;
++    int64_t hist[16] = { 0 }, variation = 0;
++    int changed = 0;
++
++    for (int gy = 0; gy < H; gy++) {
++        int64_t y0 = (int64_t)gy * a->height / H, y1 = (int64_t)(gy + 1) * a->height / H;
++        for (int gx = 0; gx < W; gx++) {
++            int64_t x0 = (int64_t)gx * a->width / W, x1 = (int64_t)(gx + 1) * a->width / W;
++            /* Sub-thumbnail inputs repeat a sample in empty cells, but the
++             * full-resolution histogram still counts each pixel only once. */
++            int histogram = x1 != x0 && y1 != y0;
++            int width = FFMAX(x1 - x0, 1), height = FFMAX(y1 - y0, 1);
++            int64_t sa = 0, sb = 0, diff;
++            int64_t count = (int64_t)width * height;
++
++            for (int y = y0; y < y0 + height; y++) {
++                const uint8_t *pa = a->data[0] + (ptrdiff_t)y * a->linesize[0];
++                const uint8_t *pb = b->data[0] + (ptrdiff_t)y * b->linesize[0];
++                for (int x = x0 * step; x < (x0 + width) * step; x += step) {
++                    unsigned va = pa[x], vb = pb[x];
++                    sa += va;
++                    sb += vb;
++                    if (histogram) {
++                        hist[va >> 4]++;
++                        hist[vb >> 4]--;
++                    }
++                }
++            }
++            diff = FFABS(sa - sb);
++            sad += diff * (denom / count);
++            changed += diff >= 24 * count;
++        }
++    }
++    if (sad >= 32 * W * H * denom && 5 * changed >= 3 * W * H)
++        return 1;
++    for (int i = 0; i < 16; i++)
++        variation += FFABS(hist[i]);
++    return 10 * variation >= INT64_C(9) * a->width * a->height;
++}
++
++static int scale_timing(const FuramiCadence *s, AVFrame *f)
++{
++    if ((f->pts != AV_NOPTS_VALUE && (f->pts < -INT64_MAX / s->scale ||
++                                     f->pts > INT64_MAX / s->scale)) ||
++        f->duration > INT64_MAX / s->scale)
++        return AVERROR(ERANGE);
++    if (f->pts != AV_NOPTS_VALUE)
++        f->pts *= s->scale;
++    if (f->duration > 0)
++        f->duration *= s->scale;
++    f->time_base = s->out_tb;
++    return 0;
++}
++
++static int prepare_slots(FuramiCadence *s, const AVFrame *a, const AVFrame *b)
++{
++    int64_t prior = a->pts;
++
++    for (unsigned i = 1; i < s->multiplier; i++) {
++        int64_t offset = s->slot_interval * i;
++        int64_t pts;
++
++        if (s->slot && i == s->multiplier / 2) {
++            /* The synthetic midpoint replaces the actual duplicate slot. */
++            pts = s->slot->pts;
++        } else {
++            if (a->pts > INT64_MAX - offset)
++                return 0;
++            pts = a->pts + offset;
++        }
++        if (pts <= prior || pts >= b->pts)
++            return 0;
++        s->slot_pts[i - 1] = prior = pts;
++    }
++    return 1;
++}
++
++static void set_slot_timing(const FuramiCadence *s, AVFrame *f, unsigned i)
++{
++    f->pts = s->slot_pts[i];
++    f->duration = s->slot && s->multiplier == 2 ? s->slot->duration : s->slot_interval;
++    f->time_base = s->out_tb;
++}
++
++static int push30(FuramiCadence *s, AVFrame *frame, int continuous)
++{
++    s->first = s->prev;
++    s->prev = frame;
++    if (!continuous || s->transitions < PROOF || !prepare_slots(s, s->first, frame))
++        return 0;
++    if (same_pixels(s->first, frame) || hard_cut(s->first, frame)) {
++        for (unsigned i = 0; i < s->multiplier - 1; i++) {
++            s->slots[i] = av_frame_clone(s->first);
++            if (!s->slots[i])
++                return AVERROR(ENOMEM);
++            set_slot_timing(s, s->slots[i], i);
++        }
++    } else {
++        s->job = 1;
++    }
++    return 0;
++}
++
++static int push60(FuramiCadence *s, AVFrame *frame, int continuous)
++{
++    int equal = continuous && same_pixels(s->prev, frame);
++
++    if (s->slot) {
++        /* The duplicate may be replaced only once the next distinct input
++         * verifies the second interval. Keep the actual duplicate for fallback. */
++        s->last = frame;
++        if (continuous && !equal && prepare_slots(s, s->prev, frame) &&
++            !hard_cut(s->prev, frame))
++            s->job = 1;
++    } else if (continuous && equal && s->phase && s->last_equal == 0) {
++        s->slot = frame;
++    } else {
++        s->last = frame;
++    }
++
++    if (!continuous || s->last_equal == equal) {
++        s->alternating = continuous;
++        s->phase = 0;
++    } else if (s->alternating < PROOF) {
++        s->phase = ++s->alternating == PROOF;
++    }
++    s->last_equal = continuous ? equal : -1;
++    return 0;
++}
++
++int ff_furami_cadence_push(FuramiCadence *s, AVFrame **input, uint64_t *gaps)
++{
++    AVFrame *f = *input;
++    int64_t observed = AV_NOPTS_VALUE;
++    uint64_t delta;
++    int continuous, ret;
++
++    *input = NULL;
++    if (!terminal(s) && f->pts != AV_NOPTS_VALUE)
++        observed = av_rescale_q(f->pts, s->in_tb, (AVRational){ 1, CLOCK_HZ });
++    ret = scale_timing(s, f);
++    if (ret < 0) {
++        av_frame_free(&f);
++        /* The input cannot be represented in the negotiated link TB. Report
++         * the error only after poll hands over the earlier valid originals. */
++        ff_furami_cadence_fault(s, FURAMI_FAILED);
++        s->drain_error = ret;
++        return 0;
++    }
++    if (terminal(s)) {
++        s->last = f;
++        return 0;
++    }
++    delta = (uint64_t)observed - s->observed;
++    if (gaps && s->prev && observed != AV_NOPTS_VALUE && s->observed != AV_NOPTS_VALUE &&
++        observed > s->observed && delta > (unsigned)(s->period + TOLERANCE))
++        (*gaps)++;
++    continuous = s->prev && observed != AV_NOPTS_VALUE &&
++                 s->observed != AV_NOPTS_VALUE && observed > s->observed &&
++                 delta >= (unsigned)(s->period - TOLERANCE) &&
++                 delta <= (unsigned)(s->period + TOLERANCE) &&
++                 same_properties(s->prev, f);
++    if (!continuous)
++        s->transitions = 0;
++    else if (s->transitions < PROOF)
++        s->transitions++;
++    s->observed = observed;
++    s->status = FURAMI_WAITING;
++    return s->slow ? push30(s, f, continuous) : push60(s, f, continuous);
++}
++
++void ff_furami_cadence_eof(FuramiCadence *s)
++{
++    s->eof = 1;
++}
++
++static int output(FuramiCadence *s, AVFrame **out, AVFrame **src, int kind)
++{
++    *out = *src;
++    *src = NULL;
++    if (kind > 0) {
++        s->generated++;
++        s->status = FURAMI_GENERATING;
++    } else if (!kind) {
++        s->originals++;
++    }
++    return FURAMI_OUTPUT;
++}
++
++int ff_furami_cadence_poll(FuramiCadence *s, AVFrame **frame, FuramiSynthesis *job)
++{
++    if (s->job) {
++        job->a = s->slow ? s->first : s->prev;
++        job->b = s->slow ? s->prev : s->last;
++        return FURAMI_SYNTHESIZE;
++    }
++    if (s->first)
++        return output(s, frame, &s->first, 0);
++    if (s->next_slot < FURAMI_MAX_SLOTS && s->slots[s->next_slot]) {
++        unsigned i = s->next_slot++;
++        return output(s, frame, &s->slots[i], s->generated_slots ? 1 : -1);
++    }
++    s->next_slot = s->generated_slots = 0;
++    if (s->slot && (s->last || s->eof || terminal(s)))
++        return output(s, frame, &s->slot, 0);
++    if (s->last) {
++        if (!s->slow && !terminal(s)) {
++            av_frame_free(&s->prev);
++            s->prev = av_frame_clone(s->last);
++            if (!s->prev)
++                return AVERROR(ENOMEM);
++        }
++        return output(s, frame, &s->last, 0);
++    }
++    if (s->drain_error)
++        return s->drain_error;
++    if (s->eof) {
++        if (s->slow && s->prev)
++            return output(s, frame, &s->prev, 0);
++        av_frame_free(&s->prev);
++        return FURAMI_DRAINED;
++    }
++    return FURAMI_NEED_INPUT;
++}
++
++void ff_furami_cadence_resolve(FuramiCadence *s, AVFrame *frames[FURAMI_MAX_SLOTS])
++{
++    for (unsigned i = 0; i < s->multiplier - 1; i++) {
++        set_slot_timing(s, frames[i], i);
++        s->slots[i] = frames[i];
++        frames[i] = NULL;
++    }
++    av_frame_free(&s->slot);
++    s->generated_slots = 1;
++    s->job = 0;
++}
++
++void ff_furami_cadence_skip(FuramiCadence *s)
++{
++    s->job = 0;
++}
++
++FuramiFrameStatus ff_furami_cadence_status(const FuramiCadence *s)
++{
++    return s->status;
++}
++
++void ff_furami_cadence_counts(const FuramiCadence *s, uint64_t *originals, uint64_t *generated)
++{
++    *originals = s->originals;
++    *generated = s->generated;
++}
+diff --git a/libavfilter/furami_framegen_cadence.h b/libavfilter/furami_framegen_cadence.h
+new file mode 100644
+index 0000000..06ad2b0
+--- /dev/null
++++ b/libavfilter/furami_framegen_cadence.h
+@@ -0,0 +1,50 @@
++#ifndef AVFILTER_FURAMI_FRAMEGEN_CADENCE_H
++#define AVFILTER_FURAMI_FRAMEGEN_CADENCE_H
++
++#include <stdint.h>
++#include "libavutil/frame.h"
++#include "libavutil/rational.h"
++
++typedef struct FuramiCadence FuramiCadence;
++
++enum { FURAMI_MAX_SLOTS = 3 };
++
++typedef enum FuramiFrameStatus {
++    FURAMI_CONFIGURED, FURAMI_WAITING, FURAMI_GENERATING,
++    FURAMI_UNSUPPORTED, FURAMI_OVERLOAD, FURAMI_FAILED,
++} FuramiFrameStatus;
++
++typedef struct FuramiSynthesis {
++    const AVFrame *a, *b;
++} FuramiSynthesis;
++
++/* The caller takes the returned state even when the rate or timebase was
++ * inadmissible; those states pass originals through. NULL means OOM. */
++FuramiCadence *ff_furami_cadence_alloc(AVRational rate, AVRational in_tb,
++                                     unsigned multiplier, AVRational *out_tb);
++/* Number of transport arrivals and maximum wall-clock time after submit. */
++unsigned ff_furami_cadence_window(const FuramiCadence *state, int64_t *budget_us);
++void ff_furami_cadence_free(FuramiCadence **state);
++/* Discard pending refs/phase, not lifetime counters or a terminal failure. */
++void ff_furami_cadence_reset(FuramiCadence *state);
++void ff_furami_cadence_fault(FuramiCadence *state, FuramiFrameStatus status);
++/* Submit only after poll returns NEED_INPUT; takes *frame and clears it. */
++int ff_furami_cadence_push(FuramiCadence *state, AVFrame **frame, uint64_t *gaps);
++void ff_furami_cadence_eof(FuramiCadence *state);
++
++enum {
++    FURAMI_NEED_INPUT, FURAMI_OUTPUT, FURAMI_SYNTHESIZE, FURAMI_DRAINED,
++};
++/* OUTPUT transfers an owned AVFrame carrying an exact output PTS.
++ * SYNTHESIZE borrows a/b until resolve, skip, fault, or reset. */
++int ff_furami_cadence_poll(FuramiCadence *state, AVFrame **frame,
++                          FuramiSynthesis *job);
++/* Takes the complete result set. A skipped job drains only native inputs. */
++void ff_furami_cadence_resolve(FuramiCadence *state,
++                              AVFrame *frames[FURAMI_MAX_SLOTS]);
++void ff_furami_cadence_skip(FuramiCadence *state);
++FuramiFrameStatus ff_furami_cadence_status(const FuramiCadence *state);
++void ff_furami_cadence_counts(const FuramiCadence *state,
++                              uint64_t *originals, uint64_t *generated);
++
++#endif
+diff --git a/libavfilter/furami_framegen_rife.c b/libavfilter/furami_framegen_rife.c
+new file mode 100644
+index 0000000..2857484
+--- /dev/null
++++ b/libavfilter/furami_framegen_rife.c
+@@ -0,0 +1,885 @@
++/*
++ * Furami RIFE frame generation channel
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with FFmpeg; if not, write to the Free Software Foundation, Inc.,
++ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stddef.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "libavutil/error.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/macros.h"
++#include "libavutil/mem.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/time.h"
++#include "libavutil/uuid.h"
++
++#include "furami_framegen_rife.h"
++
++enum {
++    CONTROL_FD = 3,
++    PIXEL_FD   = 4,
++    PARAM_FD   = 5,
++    MODEL_FD   = 6,
++    EXEC_FD    = 7,
++    WIRE_WORDS = 16,
++    WIRE_BYTES = WIRE_WORDS * 4,
++    WIRE_MAGIC = 0x31465246,
++    MAX_MAPPING_BYTES = 256 * 1024 * 1024,
++    MAX_PIXELS = MAX_MAPPING_BYTES / (5 * 2),
++};
++
++enum WireType {
++    WIRE_HELLO = 1,
++    WIRE_READY,
++    WIRE_JOB,
++    WIRE_RESULT,
++    WIRE_ERROR,
++};
++
++enum ChannelState {
++    HELLO_PENDING,
++    WAITING_READY,
++    IDLE,
++    IN_FLIGHT,
++    FAILED,
++};
++
++typedef struct HelperSpawn {
++    pthread_mutex_t lock;
++    int done;
++    int error;
++    pid_t pid;
++} HelperSpawn;
++
++typedef struct FrameTuple {
++    enum AVPixelFormat format;
++    int width, height;
++    enum AVColorSpace matrix;
++    enum AVColorRange range;
++    enum AVColorPrimaries primaries;
++    enum AVColorTransferCharacteristic transfer;
++    enum AVChromaLocation chroma_location;
++    AVRational sar;
++    size_t crop_top, crop_bottom, crop_left, crop_right;
++} FrameTuple;
++
++struct FuramiRife {
++    int control;
++    pid_t pid;
++    uint8_t *pixels;
++    size_t map_size, slot_size, y_size, c_size;
++    int c_height;
++    unsigned multiplier;
++    FrameTuple tuple;
++    enum ChannelState state;
++    int error;
++    int64_t deadline_us;
++    uint64_t sequence;
++    uint8_t hello[WIRE_BYTES];
++    pthread_t thread;
++    HelperSpawn spawn;
++    int spawn_fds[EXEC_FD - CONTROL_FD + 1];
++    int thread_started, mutex_initialized;
++};
++
++static unsigned wire_format(enum AVPixelFormat format)
++{
++    switch (format) {
++    case AV_PIX_FMT_YUV420P:
++    case AV_PIX_FMT_YUVJ420P:
++    case AV_PIX_FMT_NV12:
++        return 1;
++    case AV_PIX_FMT_YUV422P:
++    case AV_PIX_FMT_YUVJ422P:
++    case AV_PIX_FMT_YUYV422:
++        return 2;
++    default:
++        return 0;
++    }
++}
++
++static unsigned wire_matrix(const AVFrame *f)
++{
++    switch (f->colorspace) {
++    case AVCOL_SPC_BT470BG:
++    case AVCOL_SPC_SMPTE170M:
++        return 1;
++    case AVCOL_SPC_BT709:
++        return 2;
++    case AVCOL_SPC_UNSPECIFIED:
++        /* Capture may omit matrix tags; resolve the wire value only. */
++        return f->height >= 720 ? 2 : 1;
++    default:
++        return 0;
++    }
++}
++
++static unsigned wire_range(const AVFrame *f)
++{
++    switch (f->color_range) {
++    case AVCOL_RANGE_MPEG:
++        return 1;
++    case AVCOL_RANGE_JPEG:
++        return 2;
++    case AVCOL_RANGE_UNSPECIFIED:
++        /* YUVJ formats carry a full-range designation in the layout. */
++        return f->format == AV_PIX_FMT_YUVJ420P ||
++               f->format == AV_PIX_FMT_YUVJ422P ? 2 : 1;
++    default:
++        return 0;
++    }
++}
++
++/* Chroma coordinates travel in 1/256 luma sample units, 0 or 128
++ * horizontally. Vertical 4:2:0 coordinates are 0, 128 or 256; 4:2:2 chroma
++ * rows coincide with luma rows, so only their horizontal phase is
++ * representable and a declared vertical bottom position is unsupported.
++ * Unspecified locations resolve to the layout's own default: JPEG full-range
++ * chroma is centered, everything else is left-sited. */
++static int wire_chroma_location(const AVFrame *f, int *xpos, int *ypos)
++{
++    enum AVChromaLocation loc = f->chroma_location;
++    int x, y;
++
++    if (loc == AVCHROMA_LOC_UNSPECIFIED)
++        loc = wire_range(f) == 2 ? AVCHROMA_LOC_CENTER : AVCHROMA_LOC_LEFT;
++    if (av_chroma_location_enum_to_pos(&x, &y, loc) < 0)
++        return 0;
++    if (wire_format(f->format) == 2) {
++        if (y == 256)
++            return 0;
++        y = 0;
++    }
++    *xpos = x;
++    *ypos = y;
++    return 1;
++}
++
++/* Frames admitted by ff_furami_rife_frame_supported must still pass this
++ * slot-size invariant, or the shared 256 MiB envelope overflows. */
++int ff_furami_rife_slot_bytes_admissible(const AVFrame *frame)
++{
++    int64_t y_size, c_size;
++    int c_height;
++
++    if (frame->width <= 0 || frame->height <= 0 ||
++        ((frame->width | frame->height) & 1) ||
++        (int64_t)frame->width * frame->height > MAX_PIXELS)
++        return 0;
++    c_height = wire_format(frame->format) == 1 ? frame->height / 2 : frame->height;
++    y_size = (int64_t)frame->width * frame->height;
++    c_size = (int64_t)(frame->width / 2) * c_height;
++
++    return 5 * (y_size + 2 * c_size) <= MAX_MAPPING_BYTES;
++}
++
++int ff_furami_rife_frame_supported(const AVFrame *frame)
++{
++    int chroma_x, chroma_y;
++
++    return wire_format(frame->format) &&
++           frame->width > 0 && frame->height > 0 &&
++           !((frame->width | frame->height) & 1) &&
++           (int64_t)frame->width * frame->height <= MAX_PIXELS &&
++           wire_matrix(frame) && wire_range(frame) &&
++           wire_chroma_location(frame, &chroma_x, &chroma_y) &&
++           !(frame->flags & AV_FRAME_FLAG_INTERLACED) &&
++           frame->color_trc != AVCOL_TRC_SMPTE2084 &&
++           frame->color_trc != AVCOL_TRC_ARIB_STD_B67 &&
++           !av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA) &&
++           !av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER) &&
++           !av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS) &&
++           !av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_VIVID) &&
++           !av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_SMPTE_2094_APP5) &&
++           !(frame->color_trc == AVCOL_TRC_UNSPECIFIED &&
++             (av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) ||
++              av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)));
++}
++
++static FrameTuple frame_tuple(const AVFrame *f)
++{
++    return (FrameTuple) {
++        f->format, f->width, f->height, f->colorspace, f->color_range,
++        f->color_primaries, f->color_trc, f->chroma_location,
++        f->sample_aspect_ratio, f->crop_top, f->crop_bottom,
++        f->crop_left, f->crop_right,
++    };
++}
++
++static int matching_frame(const FuramiRife *s, const AVFrame *f)
++{
++    const FrameTuple *t = &s->tuple;
++    return ff_furami_rife_frame_supported(f) &&
++           f->format == t->format && f->width == t->width && f->height == t->height &&
++           f->colorspace == t->matrix && f->color_range == t->range &&
++           f->color_primaries == t->primaries && f->color_trc == t->transfer &&
++           f->chroma_location == t->chroma_location &&
++           f->sample_aspect_ratio.num == t->sar.num && f->sample_aspect_ratio.den == t->sar.den &&
++           f->crop_top == t->crop_top && f->crop_bottom == t->crop_bottom &&
++           f->crop_left == t->crop_left && f->crop_right == t->crop_right;
++}
++
++static uint32_t word(const uint8_t packet[WIRE_BYTES], unsigned i)
++{
++    return AV_RL32(packet + 4 * i);
++}
++
++static void put_word(uint8_t packet[WIRE_BYTES], unsigned i, uint32_t value)
++{
++    AV_WL32(packet + 4 * i, value);
++}
++
++static void init_packet(uint8_t packet[WIRE_BYTES], enum WireType type)
++{
++    memset(packet, 0, WIRE_BYTES);
++    put_word(packet, 0, WIRE_MAGIC);
++    put_word(packet, 1, type);
++}
++
++static int reserved_zero(const uint8_t packet[WIRE_BYTES], unsigned first)
++{
++    for (unsigned i = first; i < WIRE_WORDS; i++)
++        if (word(packet, i))
++            return 0;
++    return 1;
++}
++
++static int send_packet(FuramiRife *s, const uint8_t packet[WIRE_BYTES])
++{
++    ssize_t n = send(s->control, packet, WIRE_BYTES, MSG_DONTWAIT | MSG_NOSIGNAL);
++    if (n < 0)
++        return AVERROR(errno == EINTR ? EAGAIN : errno);
++    return n == WIRE_BYTES ? 0 : AVERROR(EPROTO);
++}
++
++static int read_packet(FuramiRife *s, uint8_t packet[WIRE_BYTES])
++{
++    struct iovec iov = { .iov_base = packet, .iov_len = WIRE_BYTES };
++    struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
++    ssize_t n = recvmsg(s->control, &msg, MSG_DONTWAIT);
++    if (n < 0)
++        return AVERROR(errno == EINTR ? EAGAIN : errno);
++    if (!n)
++        return AVERROR(EPIPE);
++    if (n != WIRE_BYTES || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
++        word(packet, 0) != WIRE_MAGIC)
++        return AVERROR(EPROTO);
++    if (word(packet, 1) == WIRE_ERROR) {
++        if (!reserved_zero(packet, 3))
++            return AVERROR(EPROTO);
++        switch (word(packet, 2)) {
++        case 2: return AVERROR(ENOSYS); /* unsupported GPU */
++        case 3: return AVERROR(ENOENT); /* model unavailable */
++        case 4: return AVERROR(EIO);    /* inference failed */
++        default: return AVERROR(EPROTO);
++        }
++    }
++    return 0;
++}
++
++void ff_furami_rife_disconnect(FuramiRife *s)
++{
++    if (s && s->control >= 0) {
++        close(s->control);
++        s->control = -1;
++    }
++}
++
++static int fault(FuramiRife *s, int error)
++{
++    if (s->state != FAILED) {
++        s->state = FAILED;
++        s->error = error;
++        ff_furami_rife_disconnect(s);
++    }
++    return s->error;
++}
++
++/* A source must never alias the other target. All temporary descriptors
++ * remain close-on-exec in the owner, including during concurrent spawns. */
++static int move_above_targets(int *fd)
++{
++    int high;
++    if (*fd > EXEC_FD)
++        return 0;
++    high = fcntl(*fd, F_DUPFD_CLOEXEC, EXEC_FD + 1);
++    if (high < 0)
++        return AVERROR(errno);
++    close(*fd);
++    *fd = high;
++    return 0;
++}
++
++void ff_furami_rife_assets_close(FuramiRifeAssets *assets)
++{
++    for (unsigned i = 0; i < FF_ARRAY_ELEMS(assets->fd); i++)
++        if (assets->fd[i] >= 0)
++            close(assets->fd[i]);
++    *assets = (FuramiRifeAssets){ { -1, -1, -1 } };
++}
++
++int ff_furami_rife_assets_dup(FuramiRifeAssets *dst, const FuramiRifeAssets *src)
++{
++    const int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
++    int error = AVERROR(EINVAL);
++
++    for (unsigned i = 0; i < FF_ARRAY_ELEMS(src->fd); i++) {
++        struct stat st;
++        int fd = fcntl(src->fd[i], F_DUPFD_CLOEXEC, EXEC_FD + 1);
++        int seals, flags;
++
++        if (fd < 0) {
++            error = AVERROR(errno);
++            goto fail;
++        }
++        dst->fd[i] = fd;
++        seals = fcntl(fd, F_GET_SEALS);
++        flags = fcntl(fd, F_GETFL);
++        if (seals < 0 || (seals & required) != required ||
++            flags < 0 || (flags & O_ACCMODE) != O_RDONLY ||
++            fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size <= 0)
++            goto fail;
++    }
++    return 0;
++
++fail:
++    ff_furami_rife_assets_close(dst);
++    return error;
++}
++
++static int spawn_helper(pid_t *pid_out, const int *fds)
++{
++    char *const argv[] = { "furami-rife-helper", NULL };
++    posix_spawn_file_actions_t actions;
++    posix_spawnattr_t attrs;
++    sigset_t empty;
++    pid_t pid;
++    int ret;
++
++    ret = posix_spawn_file_actions_init(&actions);
++    if (ret)
++        return AVERROR(ret);
++    for (int fd = 0; fd < CONTROL_FD && !ret; fd++)
++        ret = posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", O_RDWR, 0);
++    for (int fd = CONTROL_FD; fd <= EXEC_FD && !ret; fd++)
++        ret = posix_spawn_file_actions_adddup2(&actions, fds[fd - CONTROL_FD], fd);
++    if (!ret)
++        ret = posix_spawn_file_actions_addclosefrom_np(&actions, EXEC_FD + 1);
++    if (!ret) {
++        ret = posix_spawnattr_init(&attrs);
++        if (!ret) {
++            sigemptyset(&empty);
++            ret = posix_spawnattr_setsigmask(&attrs, &empty);
++            if (!ret)
++                ret = posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETSIGMASK);
++            if (!ret)
++                ret = posix_spawn(&pid, "/proc/self/fd/7", &actions, &attrs, argv, environ);
++            posix_spawnattr_destroy(&attrs);
++        }
++    }
++    posix_spawn_file_actions_destroy(&actions);
++    if (ret)
++        return AVERROR(ret);
++    *pid_out = pid;
++    return 0;
++}
++
++/* posix_spawn() blocks until the child has exec'd. Keep that wait off the
++ * frame-progression thread and publish the outcome for readiness polling. */
++static void *spawn_main(void *arg)
++{
++    FuramiRife *s = arg;
++    pid_t pid = 0;
++    int ret = spawn_helper(&pid, s->spawn_fds);
++
++    for (unsigned i = 0; i < FF_ARRAY_ELEMS(s->spawn_fds); i++)
++        close(s->spawn_fds[i]);
++    pthread_mutex_lock(&s->spawn.lock);
++    s->spawn.pid = pid;
++    s->spawn.error = ret;
++    s->spawn.done = 1;
++    pthread_mutex_unlock(&s->spawn.lock);
++    return NULL;
++}
++
++/* On success the thread owns all spawn descriptors and closes them. */
++static int start_helper(FuramiRife *s, const FuramiRifeAssets *assets,
++                        int *child_control, int *memfd)
++{
++    FuramiRifeAssets child_assets = { { -1, -1, -1 } };
++    int ret = pthread_mutex_init(&s->spawn.lock, NULL);
++
++    if (ret)
++        return AVERROR(ret);
++    s->mutex_initialized = 1;
++    ret = ff_furami_rife_assets_dup(&child_assets, assets);
++    if (ret < 0)
++        return ret;
++    s->spawn_fds[CONTROL_FD - CONTROL_FD] = *child_control;
++    s->spawn_fds[PIXEL_FD - CONTROL_FD] = *memfd;
++    memcpy(s->spawn_fds + PARAM_FD - CONTROL_FD, child_assets.fd, sizeof(child_assets.fd));
++    ret = pthread_create(&s->thread, NULL, spawn_main, s);
++    if (ret) {
++        ff_furami_rife_assets_close(&child_assets);
++        return AVERROR(ret);
++    }
++    s->thread_started = 1;
++    *child_control = *memfd = -1;
++    return 0;
++}
++
++/* 0 when the helper has started, EAGAIN while startup is pending, or the
++ * launch error. Joining here releases the thread as soon as it is observed. */
++static int spawn_poll(FuramiRife *s)
++{
++    int done, error;
++
++    if (!s->thread_started)
++        return 0;
++    pthread_mutex_lock(&s->spawn.lock);
++    done = s->spawn.done;
++    error = s->spawn.error;
++    pthread_mutex_unlock(&s->spawn.lock);
++    if (!done)
++        return AVERROR(EAGAIN);
++    pthread_join(s->thread, NULL);
++    s->thread_started = 0;
++    s->pid = s->spawn.pid;
++    return error;
++}
++
++int ff_furami_rife_open(FuramiRife **rife, const FuramiRifeAssets *assets,
++                       const char *device, unsigned multiplier,
++                       const AVFrame *frame, int64_t ready_deadline_us)
++{
++    const AVUUID nil = { 0 };
++    char canonical[37];
++    AVUUID uuid;
++    FuramiRife *s;
++    unsigned format = wire_format(frame->format);
++    int chroma_x, chroma_y;
++    int sock[2] = { -1, -1 }, memfd = -1, ret;
++    void *pixels;
++
++    if (!device || av_uuid_parse(device, uuid) < 0 || av_uuid_equal(uuid, nil) ||
++        (multiplier != 2 && multiplier != 4) ||
++        !ff_furami_rife_frame_supported(frame) ||
++        !ff_furami_rife_slot_bytes_admissible(frame) ||
++        !wire_chroma_location(frame, &chroma_x, &chroma_y))
++        return AVERROR(EINVAL);
++    av_uuid_unparse(uuid, canonical);
++    if (strcmp(device, canonical))
++        return AVERROR(EINVAL);
++    if (av_gettime_relative() >= ready_deadline_us)
++        return AVERROR(ETIMEDOUT);
++
++    s = av_mallocz(sizeof(*s));
++    if (!s)
++        return AVERROR(ENOMEM);
++    s->control = -1;
++    s->tuple = frame_tuple(frame);
++    s->multiplier = multiplier;
++    s->c_height = format == 1 ? frame->height / 2 : frame->height;
++    s->y_size = (size_t)frame->width * frame->height;
++    s->c_size = (size_t)(frame->width / 2) * s->c_height;
++    s->slot_size = s->y_size + 2 * s->c_size;
++    s->map_size = (1 + multiplier) * s->slot_size;
++    s->deadline_us = ready_deadline_us;
++    s->state = HELLO_PENDING;
++
++    init_packet(s->hello, WIRE_HELLO);
++    put_word(s->hello, 2, frame->width);
++    put_word(s->hello, 3, frame->height);
++    put_word(s->hello, 4, format);
++    put_word(s->hello, 5, multiplier);
++    memcpy(s->hello + 6 * 4, uuid, sizeof(uuid));
++    put_word(s->hello, 10, wire_matrix(frame));
++    put_word(s->hello, 11, wire_range(frame));
++    put_word(s->hello, 12, chroma_x);
++    put_word(s->hello, 13, chroma_y);
++
++    memfd = memfd_create("furami-rife-pixels", MFD_CLOEXEC | MFD_ALLOW_SEALING);
++    if (memfd < 0 || ftruncate(memfd, s->map_size) < 0 ||
++        fcntl(memfd, F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0) {
++        ret = AVERROR(errno);
++        goto fail;
++    }
++    pixels = mmap(NULL, s->map_size, PROT_READ | PROT_WRITE, MAP_SHARED, memfd, 0);
++    if (pixels == MAP_FAILED) {
++        ret = AVERROR(errno);
++        goto fail;
++    }
++    s->pixels = pixels;
++    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock) < 0) {
++        ret = AVERROR(errno);
++        goto fail;
++    }
++    s->control = sock[0];
++    ret = move_above_targets(&sock[1]);
++    if (ret >= 0)
++        ret = move_above_targets(&memfd);
++    if (ret >= 0)
++        ret = start_helper(s, assets, &sock[1], &memfd);
++    if (ret < 0)
++        goto fail;
++    *rife = s;
++    return 0;
++
++fail:
++    if (sock[1] >= 0)
++        close(sock[1]);
++    if (memfd >= 0)
++        close(memfd);
++    ff_furami_rife_free(&s);
++    return ret;
++}
++
++int ff_furami_rife_ready(FuramiRife *s)
++{
++    uint8_t packet[WIRE_BYTES];
++    int ret;
++
++    if (s->state == FAILED)
++        return s->error;
++    if (s->state == IN_FLIGHT)
++        return 0;
++    if (s->state == IDLE) {
++        /* Observe EOF or an unsolicited packet even if no motion follows. */
++        ret = read_packet(s, packet);
++        return ret == AVERROR(EAGAIN) ? 0 : fault(s, ret < 0 ? ret : AVERROR(EPROTO));
++    }
++    ret = spawn_poll(s);
++    if (ret == AVERROR(EAGAIN)) {
++        if (av_gettime_relative() >= s->deadline_us)
++            return fault(s, AVERROR(ETIMEDOUT));
++        return AVERROR(EAGAIN);
++    }
++    if (ret < 0)
++        return fault(s, ret);
++    if (av_gettime_relative() >= s->deadline_us)
++        return fault(s, AVERROR(ETIMEDOUT));
++    if (s->state == HELLO_PENDING) {
++        ret = send_packet(s, s->hello);
++        if (ret < 0)
++            return ret == AVERROR(EAGAIN) ? ret : fault(s, ret);
++        s->state = WAITING_READY;
++    }
++    ret = read_packet(s, packet);
++    if (ret < 0)
++        return ret == AVERROR(EAGAIN) ? ret : fault(s, ret);
++    if (word(packet, 1) != WIRE_READY || !reserved_zero(packet, 2))
++        return fault(s, AVERROR(EPROTO));
++    if (av_gettime_relative() >= s->deadline_us)
++        return fault(s, AVERROR(ETIMEDOUT));
++    s->state = IDLE;
++    return 0;
++}
++
++static int valid_plane(const AVFrame *f, int p, int bytes)
++{
++    return f->data[p] && (f->linesize[p] >= bytes || f->linesize[p] <= -bytes);
++}
++
++static int valid_pixels(const AVFrame *f)
++{
++    switch (f->format) {
++    case AV_PIX_FMT_YUYV422:
++        return valid_plane(f, 0, 2 * f->width);
++    case AV_PIX_FMT_NV12:
++        return valid_plane(f, 0, f->width) && valid_plane(f, 1, f->width);
++    default:
++        return valid_plane(f, 0, f->width) && valid_plane(f, 1, f->width / 2) &&
++               valid_plane(f, 2, f->width / 2);
++    }
++}
++
++static void copy_rows(uint8_t *dst, ptrdiff_t dst_stride,
++                      const uint8_t *src, ptrdiff_t src_stride, int bytes, int rows)
++{
++    if (dst_stride == bytes && src_stride == bytes) {
++        memcpy(dst, src, (size_t)bytes * rows);
++        return;
++    }
++    for (int row = 0; row < rows; row++)
++        memcpy(dst + row * dst_stride, src + row * src_stride, bytes);
++}
++
++static void pack_pixels(const FuramiRife *s, uint8_t *slot, const AVFrame *f)
++{
++    const int cw = s->tuple.width / 2;
++    uint8_t *y = slot, *u = y + s->y_size, *v = u + s->c_size;
++
++    if (f->format == AV_PIX_FMT_YUYV422) {
++        for (int row = 0; row < s->tuple.height; row++, y += 2 * cw, u += cw, v += cw) {
++            const uint8_t *src = f->data[0] + (ptrdiff_t)row * f->linesize[0];
++            for (int x = 0; x < cw; x++) {
++                y[2 * x]     = src[4 * x];
++                y[2 * x + 1] = src[4 * x + 2];
++                u[x]         = src[4 * x + 1];
++                v[x]         = src[4 * x + 3];
++            }
++        }
++        return;
++    }
++    copy_rows(y, 2 * cw, f->data[0], f->linesize[0], 2 * cw, s->tuple.height);
++    if (f->format == AV_PIX_FMT_NV12) {
++        for (int row = 0; row < s->c_height; row++, u += cw, v += cw) {
++            const uint8_t *src = f->data[1] + (ptrdiff_t)row * f->linesize[1];
++            for (int x = 0; x < cw; x++) {
++                u[x] = src[2 * x];
++                v[x] = src[2 * x + 1];
++            }
++        }
++        return;
++    }
++    copy_rows(u, cw, f->data[1], f->linesize[1], cw, s->c_height);
++    copy_rows(v, cw, f->data[2], f->linesize[2], cw, s->c_height);
++}
++
++static void unpack_pixels(const FuramiRife *s, AVFrame *f, const uint8_t *slot)
++{
++    const int cw = s->tuple.width / 2;
++    const uint8_t *y = slot, *u = y + s->y_size, *v = u + s->c_size;
++
++    if (f->format == AV_PIX_FMT_YUYV422) {
++        for (int row = 0; row < s->tuple.height; row++, y += 2 * cw, u += cw, v += cw) {
++            uint8_t *dst = f->data[0] + (ptrdiff_t)row * f->linesize[0];
++            for (int x = 0; x < cw; x++) {
++                dst[4 * x]     = y[2 * x];
++                dst[4 * x + 1] = u[x];
++                dst[4 * x + 2] = y[2 * x + 1];
++                dst[4 * x + 3] = v[x];
++            }
++        }
++        return;
++    }
++    copy_rows(f->data[0], f->linesize[0], y, 2 * cw, 2 * cw, s->tuple.height);
++    if (f->format == AV_PIX_FMT_NV12) {
++        for (int row = 0; row < s->c_height; row++, u += cw, v += cw) {
++            uint8_t *dst = f->data[1] + (ptrdiff_t)row * f->linesize[1];
++            for (int x = 0; x < cw; x++) {
++                dst[2 * x]     = u[x];
++                dst[2 * x + 1] = v[x];
++            }
++        }
++        return;
++    }
++    copy_rows(f->data[1], f->linesize[1], u, cw, cw, s->c_height);
++    copy_rows(f->data[2], f->linesize[2], v, cw, cw, s->c_height);
++}
++
++int ff_furami_rife_submit(FuramiRife *s, const AVFrame *a, const AVFrame *b,
++                         int64_t deadline_us)
++{
++    uint8_t packet[WIRE_BYTES];
++    uint64_t sequence;
++    int ret = ff_furami_rife_ready(s);
++    if (ret < 0)
++        return ret;
++    if (s->state != IDLE)
++        return AVERROR(EAGAIN);
++    if (av_gettime_relative() >= deadline_us)
++        return fault(s, AVERROR(ETIMEDOUT));
++    if (!matching_frame(s, a) || !matching_frame(s, b) || !valid_pixels(a) || !valid_pixels(b))
++        return fault(s, AVERROR(EINVAL));
++    if (s->sequence == UINT64_MAX)
++        return fault(s, AVERROR(EOVERFLOW));
++
++    sequence = s->sequence + 1;
++    init_packet(packet, WIRE_JOB);
++    put_word(packet, 2, (uint32_t)sequence);
++    put_word(packet, 3, sequence >> 32);
++    pack_pixels(s, s->pixels, a);
++    pack_pixels(s, s->pixels + s->slot_size, b);
++    if (av_gettime_relative() >= deadline_us)
++        return fault(s, AVERROR(ETIMEDOUT));
++    /* The helper accesses the inputs only after this complete packet. */
++    ret = send_packet(s, packet);
++    if (ret < 0)
++        return ret == AVERROR(EAGAIN) ? ret : fault(s, ret);
++    s->sequence = sequence;
++    s->deadline_us = deadline_us;
++    s->state = IN_FLIGHT;
++    return 0;
++}
++
++int ff_furami_rife_wait_readable(int control, int64_t deadline_us)
++{
++    struct pollfd fd = { .fd = control, .events = POLLIN };
++
++    for (;;) {
++        const int64_t remaining = deadline_us - av_gettime_relative();
++        struct timespec timeout;
++        int ret;
++
++        if (remaining <= 0)
++            return AVERROR(ETIMEDOUT);
++        timeout = (struct timespec){ .tv_sec = remaining / 1000000,
++                                     .tv_nsec = remaining % 1000000 * 1000 };
++        ret = ppoll(&fd, 1, &timeout, NULL);
++        if (ret > 0) /* Let recvmsg diagnose EOF and socket errors. */
++            return 0;
++        if (ret < 0 && errno != EINTR)
++            return AVERROR(errno);
++    }
++}
++
++static int receive_result(FuramiRife *s, const AVFrame *a,
++                          AVFrame *out[FURAMI_RIFE_MAX_OUTPUTS], int wait)
++{
++    const unsigned count = s->multiplier - 1;
++    uint8_t packet[WIRE_BYTES];
++    uint64_t sequence;
++    int ret;
++
++    if (out)
++        for (unsigned i = 0; i < FURAMI_RIFE_MAX_OUTPUTS; i++)
++            out[i] = NULL;
++    if (s->state == FAILED)
++        return s->error;
++    if (!!a != !!out)
++        return fault(s, AVERROR(EINVAL));
++    if (s->state != IN_FLIGHT)
++        return AVERROR(EAGAIN);
++
++    for (;;) {
++        if (av_gettime_relative() >= s->deadline_us)
++            return fault(s, AVERROR(ETIMEDOUT));
++        ret = read_packet(s, packet);
++        if (!wait || ret != AVERROR(EAGAIN))
++            break;
++        ret = ff_furami_rife_wait_readable(s->control, s->deadline_us);
++        if (ret < 0)
++            return fault(s, ret);
++    }
++    if (ret < 0)
++        return ret == AVERROR(EAGAIN) ? ret : fault(s, ret);
++    sequence = word(packet, 2) | ((uint64_t)word(packet, 3) << 32);
++    if (word(packet, 1) != WIRE_RESULT || sequence != s->sequence || !reserved_zero(packet, 4))
++        return fault(s, AVERROR(EPROTO));
++    if (av_gettime_relative() >= s->deadline_us)
++        return fault(s, AVERROR(ETIMEDOUT));
++    if (out) {
++        if (!matching_frame(s, a))
++            return fault(s, AVERROR(EINVAL));
++        for (unsigned i = 0; i < count; i++) {
++            AVFrame *f = out[i] = av_frame_alloc();
++            if (!f) {
++                ret = AVERROR(ENOMEM);
++                goto fail;
++            }
++            f->format = a->format;
++            f->width  = a->width;
++            f->height = a->height;
++            ret = av_frame_get_buffer(f, 0);
++            if (ret < 0)
++                goto fail;
++            ret = av_frame_copy_props(f, a);
++            if (ret < 0)
++                goto fail;
++            unpack_pixels(s, f, s->pixels + (2 + i) * s->slot_size);
++            if (av_gettime_relative() >= s->deadline_us) {
++                ret = AVERROR(ETIMEDOUT);
++                goto fail;
++            }
++        }
++    }
++    s->state = IDLE;
++    return count;
++
++fail:
++    for (unsigned i = 0; i < count; i++)
++        av_frame_free(&out[i]);
++    return fault(s, ret);
++}
++
++int ff_furami_rife_receive(FuramiRife *s, const AVFrame *a,
++                          AVFrame *out[FURAMI_RIFE_MAX_OUTPUTS])
++{
++    return receive_result(s, a, out, 0);
++}
++
++int ff_furami_rife_receive_at_ingress_cap(FuramiRife *s, const AVFrame *a,
++                                         AVFrame *out[FURAMI_RIFE_MAX_OUTPUTS])
++{
++    return receive_result(s, a, out, 1);
++}
++
++static void reap_helper(pid_t pid)
++{
++    const int64_t grace_end = av_gettime_relative() + 20000;
++    const struct timespec tick = { .tv_nsec = 1000000 };
++    pid_t ret;
++
++    /* EOF is normally enough. Reserve the grace interval for teardown, not
++     * filter activation. Do not report retirement before the real reap. */
++    do {
++        ret = waitpid(pid, NULL, WNOHANG);
++        if (ret == pid || (ret < 0 && errno != EINTR))
++            return;
++        if (av_gettime_relative() >= grace_end)
++            break;
++        nanosleep(&tick, NULL);
++    } while (1);
++
++    kill(pid, SIGKILL);
++    /* SIGKILL cannot interrupt an uninterruptible kernel operation. */
++    do {
++        ret = waitpid(pid, NULL, 0);
++    } while (ret < 0 && errno == EINTR);
++}
++
++void ff_furami_rife_free(FuramiRife **rife)
++{
++    FuramiRife *s = *rife;
++    if (!s)
++        return;
++    ff_furami_rife_disconnect(s);
++    if (s->pixels)
++        munmap(s->pixels, s->map_size);
++    /* No spawning thread may touch this instance, or publish a late child,
++     * after the join; any child it started is reaped below. */
++    if (s->thread_started) {
++        pthread_join(s->thread, NULL);
++        s->thread_started = 0;
++        s->pid = s->spawn.pid;
++    }
++    if (s->mutex_initialized)
++        pthread_mutex_destroy(&s->spawn.lock);
++    if (s->pid > 0)
++        reap_helper(s->pid);
++    av_freep(rife);
++}
+diff --git a/libavfilter/furami_framegen_rife.h b/libavfilter/furami_framegen_rife.h
+new file mode 100644
+index 0000000..4f23086
+--- /dev/null
++++ b/libavfilter/furami_framegen_rife.h
+@@ -0,0 +1,88 @@
++/*
++ * Furami RIFE frame generation channel
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with FFmpeg; if not, write to the Free Software Foundation, Inc.,
++ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef AVFILTER_FURAMI_FRAMEGEN_RIFE_H
++#define AVFILTER_FURAMI_FRAMEGEN_RIFE_H
++
++#include <stdint.h>
++
++#include "libavutil/frame.h"
++
++#define FURAMI_RIFE_MAX_OUTPUTS 3
++
++typedef struct FuramiRife FuramiRife;
++
++/* Software-frame admission check for the RIFE wire. */
++int ff_furami_rife_frame_supported(const AVFrame *frame);
++
++typedef struct FuramiRifeAssets {
++    /* Fixed inherited order: param, model BIN, executable. */
++    int fd[3];
++} FuramiRifeAssets;
++
++/* Destination starts empty (all -1); only the duplicates are owned. */
++int ff_furami_rife_assets_dup(FuramiRifeAssets *dst, const FuramiRifeAssets *src);
++void ff_furami_rife_assets_close(FuramiRifeAssets *assets);
++
++/* Single-owner API. Assets are borrowed only for this call. Device
++ * is a canonical lowercase Vulkan UUID. Deadlines are absolute
++ * av_gettime_relative() us. Success installs a fresh channel in *rife before
++ * the helper has necessarily started; ready() drives the launch and the
++ * handshake, returns EAGAIN while either is incomplete, and reports a launch
++ * failure. free() joins the launch before reaping so a late child is still
++ * owned. */
++int ff_furami_rife_open(FuramiRife **rife, const FuramiRifeAssets *assets,
++                       const char *device, unsigned multiplier,
++                       const AVFrame *frame, int64_t ready_deadline_us);
++int ff_furami_rife_ready(FuramiRife *rife);
++
++/* Frames admitted by ff_furami_rife_frame_supported must still pass this
++ * mapping-size invariant, or the shared 256 MiB envelope overflows. */
++int ff_furami_rife_slot_bytes_admissible(const AVFrame *frame);
++
++/* A and B are borrowed. A successful submit reserves the shared slots until
++ * receive() completes. EAGAIN means no submission took place. */
++int ff_furami_rife_submit(FuramiRife *rife, const AVFrame *a, const AVFrame *b,
++                         int64_t deadline_us);
++
++/* Use the A from the submitted job as the property template. The caller sets
++ * output PTS. Returns the number of owned outputs (1 or 3); on failure all
++ * output entries are NULL. To drain an invalidated job without touching its
++ * pixels, pass NULL for both a and out; success returns the same count.
++ * EAGAIN means no result yet. Any other error is terminal; ETIMEDOUT means
++ * the corresponding absolute deadline was reached. */
++int ff_furami_rife_receive(FuramiRife *rife, const AVFrame *a,
++                          AVFrame *out[FURAMI_RIFE_MAX_OUTPUTS]);
++
++/* Only for a live pending pair when upstream has filled the ingress window.
++ * Same result contract as receive(), but may wait out the existing deadline. */
++int ff_furami_rife_receive_at_ingress_cap(FuramiRife *rife, const AVFrame *a,
++                                         AVFrame *out[FURAMI_RIFE_MAX_OUTPUTS]);
++
++/* Wait for the next socket read event against an absolute monotonic deadline. */
++int ff_furami_rife_wait_readable(int control, int64_t deadline_us);
++
++/* Stop the channel without waiting for the launch thread or helper. */
++void ff_furami_rife_disconnect(FuramiRife *rife);
++
++/* Owner shutdown only: close the control channel, terminate and reap. */
++void ff_furami_rife_free(FuramiRife **rife);
++
++#endif /* AVFILTER_FURAMI_FRAMEGEN_RIFE_H */
+diff --git a/libavfilter/tests/furami_framegen.c b/libavfilter/tests/furami_framegen.c
+new file mode 100644
+index 0000000..8b684ce
+--- /dev/null
++++ b/libavfilter/tests/furami_framegen.c
+@@ -0,0 +1,672 @@
++#include <errno.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include "libavutil/common.h"
++#include "libavutil/buffer.h"
++#include "libavutil/dict.h"
++#include "libavutil/error.h"
++#include "libavutil/time.h"
++#include "libavfilter/furami_framegen_cadence.h"
++#include "libavfilter/furami_framegen_rife.h"
++
++#define CHECK(x) do { if (!(x)) { \
++    fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #x); abort(); \
++} } while (0)
++
++#define TB ((AVRational){ 1, 3000000 })
++#define SYNTH 9000
++
++typedef struct Test {
++    FuramiCadence *state;
++    AVRational tb;
++    unsigned live, peak;
++    int period;
++    const uint8_t *pixels[128];
++} Test;
++
++static void released(void *opaque, uint8_t *data)
++{
++    Test *t = opaque;
++    CHECK(!data && t->live);
++    t->live--;
++}
++
++static void init_multiplier(Test *t, AVRational rate, AVRational input_tb,
++                            AVRational output_tb, int period, unsigned multiplier)
++{
++    memset(t, 0, sizeof(*t));
++    t->state = ff_furami_cadence_alloc(rate, input_tb, multiplier, &t->tb);
++    CHECK(t->state && t->tb.num == output_tb.num && t->tb.den == output_tb.den);
++    t->period = period;
++}
++
++static void init(Test *t, AVRational rate, AVRational input_tb, AVRational output_tb, int period)
++{
++    init_multiplier(t, rate, input_tb, output_tb, period, 2);
++}
++
++static void finish(Test *t)
++{
++    ff_furami_cadence_free(&t->state);
++    CHECK(!t->live);
++    CHECK(t->peak <= 3);
++}
++
++static AVFrame *make_frame(Test *t, int id, int value, int64_t pts, int format, int invert)
++{
++    AVFrame *f = av_frame_alloc();
++    int packed = format == AV_PIX_FMT_YUYV422;
++    int nv12 = format == AV_PIX_FMT_NV12;
++    int subsample_y = nv12 || format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P;
++    int planes = packed ? 1 : nv12 ? 2 : 3;
++
++    CHECK(f);
++    f->width = 64;
++    f->height = 36;
++    f->format = format;
++    f->pts = pts;
++    f->duration = t->period;
++    f->sample_aspect_ratio = (AVRational){ 1, 1 };
++    f->color_range = AVCOL_RANGE_JPEG;
++    f->opaque = (void *)(intptr_t)id;
++    CHECK(av_frame_get_buffer(f, 256) == 0);
++    for (int p = 0; p < planes; p++) {
++        int bytes = p ? (nv12 ? f->width : f->width / 2) : f->width * (packed ? 2 : 1);
++        int rows = p && subsample_y ? f->height / 2 : f->height;
++
++        for (int y = 0; y < rows; y++) {
++            uint8_t *row = f->data[p] + y * f->linesize[p];
++            memset(row, id & 255, f->linesize[p]);
++            memset(row, p ? 128 : value, bytes);
++        }
++        if (invert) {
++            f->data[p] += (rows - 1) * f->linesize[p];
++            f->linesize[p] = -f->linesize[p];
++        }
++    }
++    if (id != SYNTH) {
++        CHECK((unsigned)id < FF_ARRAY_ELEMS(t->pixels));
++        t->pixels[id] = f->data[0];
++        f->opaque_ref = av_buffer_create(NULL, 0, released, t, 0);
++        CHECK(f->opaque_ref);
++        if (++t->live > t->peak)
++            t->peak = t->live;
++    }
++    return f;
++}
++
++static int id_of(const AVFrame *f)
++{
++    return (intptr_t)f->opaque;
++}
++
++static void push(Test *t, AVFrame *f)
++{
++    CHECK(ff_furami_cadence_push(t->state, &f, NULL) == 0 && !f);
++}
++
++static void boundary(Test *t, int status)
++{
++    AVFrame *out = NULL;
++    FuramiSynthesis job;
++    CHECK(ff_furami_cadence_poll(t->state, &out, &job) == status && !out);
++}
++
++static void emit(Test *t, int id, int64_t pts, int64_t duration)
++{
++    AVFrame *out = NULL;
++    FuramiSynthesis job;
++    CHECK(ff_furami_cadence_poll(t->state, &out, &job) == FURAMI_OUTPUT);
++    CHECK(out && id_of(out) == id && out->pts == pts && out->duration == duration);
++    if (id != SYNTH)
++        CHECK(out->data[0] == t->pixels[id]);
++    CHECK(out->time_base.num == t->tb.num && out->time_base.den == t->tb.den);
++    av_frame_free(&out);
++}
++
++static void resolve_slots(Test *t, int a, int b, unsigned multiplier, FuramiFrameStatus status)
++{
++    AVFrame *f = NULL;
++    AVFrame *slots[FURAMI_MAX_SLOTS] = { 0 };
++    FuramiSynthesis job;
++    CHECK(ff_furami_cadence_poll(t->state, &f, &job) == FURAMI_SYNTHESIZE && !f);
++    CHECK(id_of(job.a) == a && id_of(job.b) == b);
++    if (status == FURAMI_GENERATING) {
++        for (unsigned i = 0; i < multiplier - 1; i++)
++            slots[i] = make_frame(t, SYNTH, i + 1, AV_NOPTS_VALUE, job.a->format, 0);
++        ff_furami_cadence_resolve(t->state, slots);
++        for (unsigned i = 0; i < multiplier - 1; i++)
++            CHECK(!slots[i]);
++    } else {
++        ff_furami_cadence_fault(t->state, status);
++    }
++}
++
++static void resolve(Test *t, int a, int b, FuramiFrameStatus status)
++{
++    resolve_slots(t, a, b, 2, status);
++}
++
++static void counts(Test *t, uint64_t expected_originals, uint64_t expected_generated)
++{
++    uint64_t originals, generated;
++    ff_furami_cadence_counts(t->state, &originals, &generated);
++    CHECK(originals == expected_originals && generated == expected_generated);
++}
++
++static void rate30(int fractional, FuramiFrameStatus expected)
++{
++    Test t;
++    const int p = fractional ? 100100 : 100000;
++
++    init(&t, fractional ? (AVRational){ 30000, 1001 } : (AVRational){ 30, 1 }, TB, TB, p);
++    for (int i = 0; i < 13; i++) {
++        /* An offset outside the observation lattice must survive exactly. */
++        push(&t, make_frame(&t, i + 1, 32 + (i & 1), i * p + 7, AV_PIX_FMT_NV12, i & 1));
++        if (i == 12) {
++            resolve(&t, 12, 13, expected);
++            counts(&t, 11, 0);
++        }
++        if (i)
++            emit(&t, i, (i - 1) * p + 7, p);
++        if (i == 12) {
++            if (expected == FURAMI_GENERATING)
++                emit(&t, SYNTH, 11 * p + p / 2 + 7, p / 2);
++            else
++                emit(&t, 13, 12 * p + 7, p);
++            CHECK(ff_furami_cadence_status(t.state) == expected);
++        }
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    ff_furami_cadence_eof(t.state);
++    if (expected == FURAMI_GENERATING)
++        emit(&t, 13, 12 * p + 7, p);
++    boundary(&t, FURAMI_DRAINED);
++    counts(&t, 13, expected == FURAMI_GENERATING);
++    ff_furami_cadence_reset(t.state);
++    CHECK(ff_furami_cadence_status(t.state) == (expected == FURAMI_GENERATING ? FURAMI_WAITING : expected));
++    counts(&t, 13, expected == FURAMI_GENERATING);
++    finish(&t);
++}
++
++static void repeated60(int fractional, int offset, int format, int scenario)
++{
++    Test t;
++    const int p = fractional ? 50050 : 50000;
++    const int hold = 13 + offset;
++
++    init(&t, fractional ? (AVRational){ 60000, 1001 } : (AVRational){ 60, 1 }, TB, TB, p);
++    for (int i = 0; i <= hold + (scenario == 3 || scenario == 4 ? 0 : 1); i++) {
++        int64_t pts = i * p + (i == hold ? 17 : 3);
++        int value = 32 + (((i + offset) / 2) & 1);
++
++        if (i == hold + 1 && scenario == 5)
++            ff_furami_cadence_fault(t.state, FURAMI_UNSUPPORTED);
++        if (i == hold + 1 && scenario == 6)
++            pts += p;
++        push(&t, make_frame(&t, i + 1, value, pts, format, i & 1));
++        if (i == hold) {
++            boundary(&t, FURAMI_NEED_INPUT);
++            CHECK(t.live == 2);
++            continue;
++        }
++        if (i == hold + 1) {
++            if (scenario <= 2)
++                resolve(&t, hold, hold + 2, scenario == 1 ? FURAMI_FAILED :
++                        scenario == 2 ? FURAMI_OVERLOAD : FURAMI_GENERATING);
++            emit(&t, scenario ? hold + 1 : SYNTH, hold * p + 17, p);
++            CHECK(ff_furami_cadence_status(t.state) == (scenario == 1 ? FURAMI_FAILED :
++                  scenario == 2 ? FURAMI_OVERLOAD : scenario == 5 ? FURAMI_UNSUPPORTED :
++                  scenario == 6 ? FURAMI_WAITING : FURAMI_GENERATING));
++        }
++        emit(&t, i + 1, pts, p);
++        boundary(&t, FURAMI_NEED_INPUT);
++        CHECK(t.live <= 1);
++    }
++    if (scenario == 4) {
++        ff_furami_cadence_reset(t.state);
++        CHECK(!t.live);
++        push(&t, make_frame(&t, 100, 32, 7, format, 0));
++        emit(&t, 100, 7, p);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    ff_furami_cadence_eof(t.state);
++    if (scenario == 3)
++        emit(&t, hold + 1, hold * p + 17, p);
++    boundary(&t, FURAMI_DRAINED);
++    CHECK(!t.live);
++    counts(&t, hold + (scenario == 0 || scenario == 3 || scenario == 4 ? 1 : 2), !scenario);
++    finish(&t);
++}
++
++static void static_and_unique60(int chroma, unsigned multiplier)
++{
++    Test t;
++    init_multiplier(&t, (AVRational){ 60, 1 }, TB, TB, 50000, multiplier);
++    for (int i = 0; i < 48; i++) {
++        AVFrame *f = make_frame(&t, i + 1, 32, i * 50000, AV_PIX_FMT_YUV420P, i & 1);
++        /* First a static scene, then a true 60 whose only change is one byte
++         * of luma or chroma. Neither section may enter a replacement phase. */
++        if (i >= 24 && i & 1)
++            f->data[chroma][0]++;
++        push(&t, f);
++        emit(&t, i + 1, i * 50000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    counts(&t, 48, 0);
++    finish(&t);
++}
++
++static void new_byte_in_proven_slot(int chroma)
++{
++    Test t;
++    init(&t, (AVRational){ 60, 1 }, TB, TB, 50000);
++    for (int i = 0; i < 21; i++) {
++        AVFrame *f = make_frame(&t, i + 1, 32 + ((i / 2) & 1), i * 50000,
++                                AV_PIX_FMT_YUV420P, 0);
++
++        /* The first expected duplicate after proof has new content. Publish
++         * it, and do not replace the subsequent repeats on stale proof. */
++        if (i == 13)
++            f->data[chroma][0]++;
++        push(&t, f);
++        emit(&t, i + 1, i * 50000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    counts(&t, 21, 0);
++    finish(&t);
++}
++
++static void static_loses_phase_and_reacquires(void)
++{
++    Test t;
++    init(&t, (AVRational){ 60, 1 }, TB, TB, 50000);
++    for (int i = 0; i < 32; i++) {
++        int value = 32 + ((i / 2) & 1);
++        if (i >= 12 && i < 17)
++            value = 32;
++        push(&t, make_frame(&t, i + 1, value, i * 50000, AV_PIX_FMT_NV12, 0));
++        if (i == 13 || i == 29) {
++            boundary(&t, FURAMI_NEED_INPUT);
++            continue;
++        }
++        if (i == 14)
++            emit(&t, 14, 650000, 50000);
++        if (i == 30) {
++            resolve(&t, 29, 31, FURAMI_GENERATING);
++            emit(&t, SYNTH, 1450000, 50000);
++        }
++        if (i == 31) {
++            ff_furami_cadence_eof(t.state);
++            emit(&t, 32, 1550000, 50000);
++            boundary(&t, FURAMI_DRAINED);
++        } else {
++            emit(&t, i + 1, i * 50000, 50000);
++            boundary(&t, FURAMI_NEED_INPUT);
++        }
++    }
++    counts(&t, 31, 1);
++    finish(&t);
++}
++
++static void cuts_and_static30(void)
++{
++    Test t;
++    init(&t, (AVRational){ 30, 1 }, TB, TB, 100000);
++    for (int i = 0; i < 16; i++) {
++        AVFrame *f = make_frame(&t, i + 1, i < 13 ? 32 : i < 15 ? 48 : 49,
++                                i * 100000, AV_PIX_FMT_YUYV422, i & 1);
++        push(&t, f);
++        if (i == 15)
++            resolve(&t, 15, 16, FURAMI_GENERATING);
++        if (i)
++            emit(&t, i, (i - 1) * 100000, 100000);
++        if (i >= 12)
++            emit(&t, i == 15 ? SYNTH : i, i * 100000 - 50000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    counts(&t, 15, 1);
++    finish(&t);
++}
++
++static void spatial_cut30(int fractional)
++{
++    Test t;
++    init(&t, (AVRational){ 30, 1 }, TB, TB, 100000);
++    for (int i = 0; i < 13; i++) {
++        AVFrame *f = make_frame(&t, i + 1, 0, i * 100000, AV_PIX_FMT_NV12, i & 1);
++
++        /* The histograms are identical but every thumbnail cell changes. */
++        for (int y = 0; y < f->height; y++) {
++            uint8_t *row = f->data[0] + y * f->linesize[0];
++            memset(row, i < 12 ? 32 : 64, f->width / 2);
++            memset(row + f->width / 2, i < 12 ? 64 : 32, f->width / 2);
++            if (fractional)
++                for (int x = 1; x < f->width / 2; x += 2)
++                    row[x + (i < 12 ? 0 : f->width / 2)]++;
++        }
++        push(&t, f);
++        /* Means of 32.5 and 64 differ by 31.5, below the cut threshold. */
++        if (i == 12 && fractional)
++            resolve(&t, 12, 13, FURAMI_GENERATING);
++        if (i)
++            emit(&t, i, (i - 1) * 100000, 100000);
++        if (i == 12)
++            emit(&t, fractional ? SYNTH : 12, 1150000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    counts(&t, 12, fractional);
++    finish(&t);
++}
++
++static void lost_proof(int mode)
++{
++    Test t;
++    int64_t prior = AV_NOPTS_VALUE;
++
++    init(&t, (AVRational){ 30, 1 }, TB, TB, 100000);
++    for (int i = 0; i < 13; i++) {
++        push(&t, make_frame(&t, i + 1, 32, prior = i * 100000, AV_PIX_FMT_NV12, 0));
++        if (i)
++            emit(&t, i, (i - 1) * 100000, 100000);
++        if (i == 12)
++            emit(&t, 12, 1150000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    if (mode == 6) {
++        ff_furami_cadence_fault(t.state, FURAMI_UNSUPPORTED);
++    } else if (mode == 7) {
++        ff_furami_cadence_reset(t.state);
++        CHECK(!t.live);
++    }
++    for (int i = 13; i < 21; i++) {
++        int64_t pts = i * 100000;
++        AVFrame *f;
++
++        if (mode == 0)
++            pts += 100000;
++        else if (i == 13 && mode == 1)
++            pts = prior;
++        else if (i == 13 && mode == 2)
++            pts = prior - 1;
++        else if (i == 13 && mode == 3)
++            pts = AV_NOPTS_VALUE;
++        f = make_frame(&t, i + 1, 33, pts, mode == 5 ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_NV12, 0);
++        if (mode == 4)
++            CHECK(av_dict_set(&f->metadata, "test", "changed", 0) == 0);
++        push(&t, f);
++        if (i != 13 || mode != 7)
++            emit(&t, i, prior, 100000);
++        if (mode == 6) {
++            emit(&t, i + 1, pts, 100000);
++            boundary(&t, FURAMI_NEED_INPUT);
++            /* 12 published in warm-up, then the retained and new originals. */
++            counts(&t, 14, 0);
++            break;
++        }
++        prior = pts;
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    finish(&t);
++}
++
++static void timebase(void)
++{
++    Test t;
++    init(&t, (AVRational){ 60, 1 }, (AVRational){ 2, 180000 },
++         (AVRational){ 1, 180000 }, 1500);
++    push(&t, make_frame(&t, 1, 32, -40, AV_PIX_FMT_NV12, 0));
++    emit(&t, 1, -80, 3000);
++    finish(&t);
++
++    init(&t, (AVRational){ 30, 1 }, (AVRational){ 1, INT_MAX },
++         (AVRational){ 1, INT_MAX }, 100000);
++    CHECK(ff_furami_cadence_status(t.state) == FURAMI_UNSUPPORTED);
++    push(&t, make_frame(&t, 1, 32, 59, AV_PIX_FMT_NV12, 0));
++    emit(&t, 1, 59, 100000);
++    finish(&t);
++}
++
++static void metadata_order(int side_data)
++{
++    Test t;
++    init(&t, (AVRational){ 30, 1 }, TB, TB, 100000);
++    for (int i = 0; i < 15; i++) {
++        AVFrame *f = make_frame(&t, i + 1, 32 + (i & 1), i * 100000, AV_PIX_FMT_NV12, 0);
++        AVDictionary **dict = &f->metadata;
++        if (side_data) {
++            AVFrameSideData *side = av_frame_new_side_data(f, AV_FRAME_DATA_A53_CC, 1);
++            CHECK(side);
++            side->data[0] = 0;
++            dict = &side->metadata;
++        }
++        CHECK(av_dict_set(dict, i & 1 ? "b" : "a", "1", AV_DICT_MULTIKEY) == 0);
++        CHECK(av_dict_set(dict, i & 1 ? "a" : "b", "1", AV_DICT_MULTIKEY) == 0);
++        CHECK(av_dict_set(dict, "a", i < 13 ? "2" : "3", AV_DICT_MULTIKEY) == 0);
++        push(&t, f);
++        if (i == 12)
++            resolve(&t, 12, 13, FURAMI_GENERATING);
++        if (i)
++            emit(&t, i, (i - 1) * 100000, 100000);
++        if (i == 12)
++            emit(&t, SYNTH, 1150000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    counts(&t, 14, 1);
++    finish(&t);
++}
++
++static void drain_before_overflow(int rate)
++{
++    Test t;
++    int period = 90000 / rate;
++    int retained = rate == 30 ? 0 : 13;
++
++    init(&t, (AVRational){ rate, 1 }, (AVRational){ 2, 180000 },
++         (AVRational){ 1, 180000 }, period);
++    for (int i = 0; i <= retained; i++) {
++        push(&t, make_frame(&t, i + 1, 32 + ((i / 2) & 1), i * period, AV_PIX_FMT_NV12, 0));
++        if (i != retained)
++            emit(&t, i + 1, 2 * i * period, 2 * period);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    push(&t, make_frame(&t, retained + 2, 32, INT64_MAX, AV_PIX_FMT_NV12, 0));
++    emit(&t, retained + 1, 2 * retained * period, 2 * period);
++    boundary(&t, AVERROR(ERANGE));
++    counts(&t, retained + 1, 0);
++    CHECK(!t.live);
++    finish(&t);
++}
++
++static void emit_generated(Test *t, unsigned slot, int64_t pts, int64_t duration)
++{
++    AVFrame *out = NULL;
++    FuramiSynthesis job;
++
++    CHECK(ff_furami_cadence_poll(t->state, &out, &job) == FURAMI_OUTPUT);
++    CHECK(out && id_of(out) == SYNTH && out->data[0][0] == slot &&
++          out->pts == pts && out->duration == duration);
++    CHECK(out->time_base.num == t->tb.num && out->time_base.den == t->tb.den);
++    av_frame_free(&out);
++}
++
++static void quarter_slots(int repeated, int fractional, int fault, int offset)
++{
++    Test t;
++    int period = (fractional ? 100100 : 100000) / (repeated ? 2 : 1);
++    int64_t step = period / (repeated ? 2 : 4);
++    int b = repeated ? 14 + offset : 12;
++    int a = b - (repeated ? 2 : 1);
++    AVRational rate = fractional ? (AVRational){ repeated ? 60000 : 30000, 1001 } :
++                                   (AVRational){ repeated ? 60 : 30, 1 };
++
++    init_multiplier(&t, rate, TB, TB, period, 4);
++    for (int i = 0; i <= b; i++) {
++        int value = 32 + ((repeated ? (i + offset) / 2 : i) & 1);
++        int64_t pts = i * period + 7 + (repeated && i == b - 1 ? 17 : 0);
++
++        push(&t, make_frame(&t, i + 1, value, pts, AV_PIX_FMT_NV12, i & 1));
++        if (repeated && i == b - 1) {
++            boundary(&t, FURAMI_NEED_INPUT);
++            continue;
++        }
++        if (i == b)
++            resolve_slots(&t, a + 1, b + 1, 4, fault ? FURAMI_OVERLOAD : FURAMI_GENERATING);
++        if (!repeated && i)
++            emit(&t, i, (i - 1) * period + 7, period);
++        if (i == b) {
++            if (!fault)
++                for (unsigned j = 1; j <= 3; j++)
++                    emit_generated(&t, j, a * period + 7 + j * step +
++                                   (repeated && j == 2 ? 17 : 0), step);
++            else if (repeated)
++                emit(&t, b, (b - 1) * period + 24, period);
++        }
++        if (repeated || (i == b && fault))
++            emit(&t, i + 1, pts, period);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    ff_furami_cadence_eof(t.state);
++    if (!repeated && !fault)
++        emit(&t, b + 1, b * period + 7, period);
++    boundary(&t, FURAMI_DRAINED);
++    counts(&t, b + 1 - (repeated && !fault), fault ? 0 : 3);
++    finish(&t);
++}
++
++static void continuation_windows(void)
++{
++    Test t;
++
++    for (unsigned multiplier = 2; multiplier <= 4; multiplier += 2)
++        for (int repeated = 0; repeated <= 1; repeated++) {
++            AVRational rate = { repeated ? 60000 : 30000, 1001 };
++            int64_t budget;
++            unsigned arrivals;
++
++            init_multiplier(&t, rate, (AVRational){ 1, 1000 },
++                            (AVRational){ 1, multiplier == 4 ? 120000 : 60000 },
++                            0, multiplier);
++            arrivals = ff_furami_cadence_window(t.state, &budget);
++            CHECK(arrivals == (repeated ? multiplier : multiplier / 2));
++            CHECK(budget > 1001000 * multiplier / 60 &&
++                  budget <= 1001000 * multiplier / 60 + 2000 * arrivals);
++            finish(&t);
++        }
++}
++
++static void geometry_admission(void)
++{
++    AVFrame *f = av_frame_alloc();
++    CHECK(f);
++    f->format = AV_PIX_FMT_NV12;
++    f->width = 2560;
++    f->height = 1440;
++    CHECK(ff_furami_rife_frame_supported(f));
++    f->format = AV_PIX_FMT_YUYV422;
++    f->width = 3840;
++    f->height = 2160;
++    CHECK(ff_furami_rife_frame_supported(f));
++    f->width = 2;
++    f->height = 13421772; /* Highest pixels within the 26843545-pixel ceiling. */
++    CHECK(ff_furami_rife_frame_supported(f) &&
++          ff_furami_rife_slot_bytes_admissible(f));
++    f->height += 2;
++    CHECK(!ff_furami_rife_frame_supported(f)); /* 26843546 pixels exceed it. */
++    f->width = f->height = INT_MAX - 1;
++    CHECK(!ff_furami_rife_frame_supported(f));
++    CHECK(!ff_furami_rife_slot_bytes_admissible(f));
++    f->width = 2;
++    f->height = 13421774;
++    CHECK(!ff_furami_rife_frame_supported(f)); /* 26843548 pixels exceed it. */
++    f->format = AV_PIX_FMT_YUV422P;
++    CHECK(!ff_furami_rife_frame_supported(f));
++    f->format = AV_PIX_FMT_NV12;
++    f->width = 3841;
++    f->height = 2160;
++    CHECK(!ff_furami_rife_frame_supported(f));
++    av_frame_free(&f);
++}
++
++static void *send_result(void *arg)
++{
++    int fd = *(int *)arg;
++
++    av_usleep(10000);
++    CHECK(send(fd, "R", 1, 0) == 1);
++    return NULL;
++}
++
++static void ingress_wait_deadline(void)
++{
++    int control[2];
++    pthread_t sender;
++    int64_t deadline;
++    char result;
++
++    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, control) == 0);
++    CHECK(recv(control[0], &result, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
++    deadline = av_gettime_relative() + 2000;
++    CHECK(ff_furami_rife_wait_readable(control[0], deadline) == AVERROR(ETIMEDOUT));
++    CHECK(av_gettime_relative() >= deadline);
++
++    deadline = av_gettime_relative() + 1000000;
++    CHECK(pthread_create(&sender, NULL, send_result, &control[1]) == 0);
++    CHECK(ff_furami_rife_wait_readable(control[0], deadline) == 0);
++    CHECK(recv(control[0], &result, 1, MSG_DONTWAIT) == 1 && result == 'R');
++    CHECK(pthread_join(sender, NULL) == 0);
++
++    close(control[1]);
++    CHECK(ff_furami_rife_wait_readable(control[0], av_gettime_relative() + 1000000) == 0);
++    CHECK(recv(control[0], &result, 1, MSG_DONTWAIT) == 0);
++    close(control[0]);
++}
++
++int main(void)
++{
++    const int formats[] = { AV_PIX_FMT_NV12, AV_PIX_FMT_YUYV422, AV_PIX_FMT_YUV420P,
++                            AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P };
++    geometry_admission();
++    ingress_wait_deadline();
++    rate30(0, FURAMI_GENERATING);
++    rate30(1, FURAMI_GENERATING);
++    rate30(0, FURAMI_FAILED);
++    rate30(1, FURAMI_OVERLOAD);
++    continuation_windows();
++    for (int fractional = 0; fractional <= 1; fractional++)
++        for (int fault = 0; fault <= 1; fault++) {
++            quarter_slots(0, fractional, fault, 0);
++            quarter_slots(1, fractional, fault, 0);
++            quarter_slots(1, fractional, fault, 1);
++        }
++    for (unsigned i = 0; i < FF_ARRAY_ELEMS(formats); i++)
++        for (int f = 0; f < 2; f++)
++            for (int offset = 0; offset < 2; offset++)
++                repeated60(f, offset, formats[i], 0);
++    for (int scenario = 1; scenario <= 6; scenario++)
++        repeated60(0, 0, AV_PIX_FMT_NV12, scenario);
++    static_and_unique60(0, 2);
++    static_and_unique60(1, 2);
++    static_and_unique60(0, 4);
++    static_and_unique60(1, 4);
++    new_byte_in_proven_slot(0);
++    new_byte_in_proven_slot(1);
++    static_loses_phase_and_reacquires();
++    cuts_and_static30();
++    spatial_cut30(0);
++    spatial_cut30(1);
++    metadata_order(0);
++    metadata_order(1);
++    drain_before_overflow(30);
++    drain_before_overflow(60);
++    for (int mode = 0; mode < 8; mode++)
++        lost_proof(mode);
++    timebase();
++    return 0;
++}
+diff --git a/libavfilter/vf_furami_framegen.c b/libavfilter/vf_furami_framegen.c
+new file mode 100644
+index 0000000..e281809
+--- /dev/null
++++ b/libavfilter/vf_furami_framegen.c
+@@ -0,0 +1,497 @@
++/*
++ * Furami preview frame generation
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or
++ * (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public License
++ * along with FFmpeg; if not, write to the Free Software Foundation, Inc.,
++ * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <inttypes.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "libavutil/dict.h"
++#include "libavutil/internal.h"
++#include "libavutil/mathematics.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/time.h"
++#include "avfilter.h"
++#include "filters.h"
++#include "formats.h"
++#include "furami_framegen_cadence.h"
++#include "furami_framegen_rife.h"
++#include "video.h"
++
++/* At most four arrivals of continuation; leave the last one on the input
++ * link until the prior pair is settled and its output drained. */
++enum { MAX_AHEAD = 3, READY_TIMEOUT_US = 1500000 };
++
++typedef struct FuramiFramegenContext {
++    const AVClass *class;
++    int multiplier;
++    char *device;
++    int helper_fd, param_fd, model_fd;
++    FuramiRifeAssets assets;
++    int asset_error, assets_initialized;
++    int rate_num, rate_den;
++    FuramiCadence *cadence;
++    FuramiRife *rife;
++    int ready, inflight, canceled;
++    unsigned ahead_count, ingress_limit;
++    AVFrame *ahead[MAX_AHEAD];
++    int64_t budget_us, deadline_us;
++    int input_status;
++    int64_t status_pts;
++    int trace_enabled, trace_pair_seen;
++    int64_t trace_start_us, trace_last_us;
++    int64_t trace_submit_us, trace_last_job_us, trace_max_job_us;
++    uint64_t trace_eligible, trace_submitted, trace_late, trace_other, trace_gaps;
++    uint64_t trace_ingress_waits, trace_ingress_wait_late;
++} FuramiFramegenContext;
++
++#define OFFSET(x) offsetof(FuramiFramegenContext, x)
++#define FLAGS (AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_FILTERING_PARAM)
++static const AVOption furami_framegen_options[] = {
++    { "multiplier", "RIFE cadence multiplier (2 or 4)", OFFSET(multiplier), AV_OPT_TYPE_INT, { .i64 = 2 }, 2, 4, FLAGS },
++    { "device", "Vulkan device UUID", OFFSET(device), AV_OPT_TYPE_STRING, { .str = NULL }, .flags = FLAGS },
++    { "helper_fd", "Sealed RIFE helper executable descriptor", OFFSET(helper_fd), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, FLAGS },
++    { "param_fd", "Sealed RIFE model parameters descriptor", OFFSET(param_fd), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, FLAGS },
++    { "model_fd", "Sealed RIFE model weights descriptor", OFFSET(model_fd), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, INT_MAX, FLAGS },
++    { "rate_num", "input cadence numerator",   OFFSET(rate_num), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, FLAGS },
++    { "rate_den", "input cadence denominator", OFFSET(rate_den), AV_OPT_TYPE_INT, { .i64 = 1 }, 1, INT_MAX, FLAGS },
++    { NULL }
++};
++
++AVFILTER_DEFINE_CLASS(furami_framegen);
++
++static void clear_ahead(FuramiFramegenContext *s)
++{
++    while (s->ahead_count)
++        av_frame_free(&s->ahead[--s->ahead_count]);
++}
++
++static void trace_sample(FuramiFramegenContext *s, int final)
++{
++    int64_t now = av_gettime_relative();
++    uint64_t originals = 0, generated = 0;
++
++    if (!final && now - s->trace_last_us < INT64_C(1000000))
++        return;
++    s->trace_last_us = now;
++    if (s->cadence)
++        ff_furami_cadence_counts(s->cadence, &originals, &generated);
++    fprintf(stderr, "furami_rife_live_trace v=1 graph=%" PRId64
++            " event=%s elapsed_us=%" PRId64 " ready=%d eligible=%" PRIu64
++            " submitted=%" PRIu64 " generated=%" PRIu64 " late=%" PRIu64
++            " other_failure=%" PRIu64 " cadence_gaps=%" PRIu64
++            " last_job_us=%" PRId64 " max_job_us=%" PRId64
++            " ingress_waits=%" PRIu64 " ingress_wait_late=%" PRIu64 "\n",
++            s->trace_start_us, final ? "final" : "periodic", now - s->trace_start_us,
++            s->ready, s->trace_eligible, s->trace_submitted, generated,
++            s->trace_late, s->trace_other, s->trace_gaps,
++            s->trace_last_job_us, s->trace_max_job_us,
++            s->trace_ingress_waits, s->trace_ingress_wait_late);
++}
++
++static av_cold int init(AVFilterContext *ctx)
++{
++    FuramiFramegenContext *s = ctx->priv;
++    const FuramiRifeAssets supplied = { { s->param_fd, s->model_fd, s->helper_fd } };
++    const char *trace = getenv("FURAMI_RIFE_LIVE_TRACE");
++
++    s->trace_enabled = trace && !strcmp(trace, "1");
++    if (s->trace_enabled)
++        s->trace_start_us = s->trace_last_us = av_gettime_relative();
++    s->assets = (FuramiRifeAssets){ { -1, -1, -1 } };
++    s->assets_initialized = 1;
++    s->asset_error = ff_furami_rife_assets_dup(&s->assets, &supplied);
++    /* An inadmissible effect still reports its failure on native output. */
++    return 0;
++}
++
++static av_cold void uninit(AVFilterContext *ctx)
++{
++    FuramiFramegenContext *s = ctx->priv;
++
++    if (s->trace_enabled)
++        trace_sample(s, 1);
++    clear_ahead(s);
++    ff_furami_cadence_free(&s->cadence);
++    ff_furami_rife_free(&s->rife);
++    if (s->assets_initialized)
++        ff_furami_rife_assets_close(&s->assets);
++}
++
++static int query_formats(const AVFilterContext *ctx,
++                         AVFilterFormatsConfig **cfg_in,
++                         AVFilterFormatsConfig **cfg_out)
++{
++    /* Even unsupported software layouts must pass through without conversion. */
++    return ff_set_common_formats2(ctx, cfg_in, cfg_out,
++                                  ff_formats_pixdesc_filter(0, AV_PIX_FMT_FLAG_HWACCEL));
++}
++
++static int config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx = outlink->src;
++    AVFilterLink *inlink = ctx->inputs[0];
++    FuramiFramegenContext *s = ctx->priv;
++    AVRational rate = { s->rate_num, s->rate_den };
++
++    s->cadence = ff_furami_cadence_alloc(rate, inlink->time_base, s->multiplier,
++                                        &outlink->time_base);
++    if (!s->cadence)
++        return AVERROR(ENOMEM);
++    outlink->w = inlink->w;
++    outlink->h = inlink->h;
++    outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
++    if (ff_furami_cadence_status(s->cadence) == FURAMI_UNSUPPORTED) {
++        if (s->trace_enabled)
++            s->trace_other++;
++        rate = ff_filter_link(inlink)->frame_rate;
++    } else {
++        s->ingress_limit = ff_furami_cadence_window(s->cadence, &s->budget_us);
++        if (av_cmp_q(rate, (AVRational){ 30, 1 }) == 0 ||
++            av_cmp_q(rate, (AVRational){ 30000, 1001 }) == 0)
++            rate = av_mul_q(rate, (AVRational){ s->multiplier, 1 });
++        /* A 60 Hz transport may remain genuine 60 without replacement. */
++    }
++    ff_filter_link(outlink)->frame_rate = rate;
++    return 0;
++}
++
++static int send_frame(FuramiCadence *cadence, AVFilterLink *outlink, AVFrame *frame)
++{
++    static const char *const names[] = {
++        [FURAMI_CONFIGURED]  = "configured",
++        [FURAMI_WAITING]     = "waiting",
++        [FURAMI_GENERATING]  = "generating",
++        [FURAMI_UNSUPPORTED] = "unsupported",
++        [FURAMI_OVERLOAD]    = "overload",
++        [FURAMI_FAILED]      = "failed",
++    };
++    uint64_t originals, generated;
++    char metadata[64];
++    int ret;
++
++    ff_furami_cadence_counts(cadence, &originals, &generated);
++    snprintf(metadata, sizeof(metadata), "v1:%s:%" PRIu64 ":%" PRIu64,
++             names[ff_furami_cadence_status(cadence)], originals, generated);
++    ret = av_dict_set(&frame->metadata, "furami.framegen", metadata, 0);
++    if (ret < 0) {
++        av_frame_free(&frame);
++        return ret;
++    }
++    return ff_filter_frame(outlink, frame);
++}
++
++static void fault(AVFilterContext *ctx, FuramiFrameStatus status, int error)
++{
++    FuramiFramegenContext *s = ctx->priv;
++
++    if (s->trace_enabled) {
++        if (status == FURAMI_OVERLOAD)
++            s->trace_late++;
++        else
++            s->trace_other++;
++    }
++    ff_furami_rife_disconnect(s->rife);
++    ff_furami_rife_assets_close(&s->assets);
++    av_log(ctx, AV_LOG_WARNING, "RIFE frame generation unavailable: %s\n", av_err2str(error));
++    ff_furami_cadence_fault(s->cadence, status);
++}
++
++static int open_channel(FuramiFramegenContext *s, const AVFrame *frame)
++{
++    int ret;
++
++    if (s->asset_error < 0)
++        return s->asset_error;
++    ret = ff_furami_rife_open(&s->rife, &s->assets, s->device, s->multiplier,
++                              frame, av_gettime_relative() + READY_TIMEOUT_US);
++    ff_furami_rife_assets_close(&s->assets);
++    return ret;
++}
++
++static int input_draining(const FuramiFramegenContext *s, AVFilterLink *inlink)
++{
++    /* This input is also the upstream filter's output. Its posted status is
++     * visible even when the FIFO is too full to acknowledge it. */
++    return s->input_status || ff_outlink_get_status(inlink);
++}
++
++static void admit_frame(AVFilterContext *ctx, const AVFrame *frame)
++{
++    FuramiFramegenContext *s = ctx->priv;
++    AVFilterLink *inlink = ctx->inputs[0];
++    int ret;
++
++    if (ff_furami_cadence_status(s->cadence) >= FURAMI_UNSUPPORTED ||
++        input_draining(s, inlink))
++        return;
++    if (frame->width != inlink->w || frame->height != inlink->h ||
++        frame->format != inlink->format || !ff_furami_rife_frame_supported(frame)) {
++        fault(ctx, FURAMI_UNSUPPORTED, AVERROR(ENOSYS));
++        return;
++    }
++    if (!s->rife) {
++        ret = open_channel(s, frame);
++        if (ret < 0) {
++            fault(ctx, ret == AVERROR(EINVAL) || ret == AVERROR(ENOSYS) ?
++                       FURAMI_UNSUPPORTED : FURAMI_FAILED, ret);
++            return;
++        }
++    }
++    if (!s->ready) {
++        ret = ff_furami_rife_ready(s->rife);
++        if (ret == AVERROR(EAGAIN))
++            return;
++        if (ret < 0) {
++            fault(ctx, ret == AVERROR(ENOSYS) ? FURAMI_UNSUPPORTED : FURAMI_FAILED, ret);
++            return;
++        }
++        s->ready = 1;
++    }
++    if (s->canceled) {
++        ret = ff_furami_rife_receive(s->rife, NULL, NULL);
++        if (ret == AVERROR(EAGAIN))
++            return;
++        s->canceled = s->inflight = 0;
++        if (ret < 0)
++            fault(ctx, ret == AVERROR(ETIMEDOUT) ? FURAMI_OVERLOAD : FURAMI_FAILED, ret);
++    }
++}
++
++static void acknowledge_input(FuramiFramegenContext *s, AVFilterLink *inlink)
++{
++    if (!s->input_status)
++        ff_inlink_acknowledge_status(inlink, &s->input_status, &s->status_pts);
++}
++
++/* 0 means the pair has been settled; EAGAIN means upstream must satisfy the
++ * outstanding request before the graph considers this pair again. */
++static int settle_pair(AVFilterContext *ctx, FuramiSynthesis job)
++{
++    FuramiFramegenContext *s = ctx->priv;
++    AVFilterLink *inlink = ctx->inputs[0];
++    AVFrame *frames[FURAMI_RIFE_MAX_OUTPUTS] = { 0 };
++    int draining, waited_at_ingress_cap = 0, ret;
++
++    acknowledge_input(s, inlink);
++    draining = input_draining(s, inlink);
++    if (!s->inflight) {
++        if (draining || !s->ready) {
++            ff_furami_cadence_skip(s->cadence);
++            return 0;
++        }
++        /* Include CPU input packing and output unpacking in the budget. */
++        s->trace_submit_us = av_gettime_relative();
++        s->deadline_us = s->trace_submit_us + s->budget_us;
++        ret = ff_furami_rife_submit(s->rife, job.a, job.b, s->deadline_us);
++        if (ret < 0) {
++            fault(ctx, ret == AVERROR(ETIMEDOUT) || ret == AVERROR(EAGAIN) ? FURAMI_OVERLOAD :
++                       ret == AVERROR(ENOSYS) ? FURAMI_UNSUPPORTED : FURAMI_FAILED, ret);
++            return 0;
++        }
++        if (s->trace_enabled)
++            s->trace_submitted++;
++        s->inflight = 1;
++    } else if (s->canceled) {
++        ff_furami_cadence_skip(s->cadence);
++        return 0;
++    }
++
++    ret = ff_furami_rife_receive(s->rife, job.a, frames);
++    if (ret == AVERROR(EAGAIN) && !draining) {
++        if (!ff_inlink_queued_frames(inlink)) {
++            ff_inlink_request_frame(inlink);
++            return AVERROR(EAGAIN);
++        }
++        if (s->ahead_count + 1 < s->ingress_limit) {
++            ret = ff_inlink_consume_frame(inlink, &s->ahead[s->ahead_count]);
++            if (ret < 0)
++                return ret;
++            if (!ret) {
++                ff_inlink_request_frame(inlink);
++                return AVERROR(EAGAIN);
++            }
++            s->ahead_count++;
++            /* Real input was consumed. The caller may now request the
++             * next one, but never self-ready just to poll the socket. */
++            return 0;
++        }
++        /* There is no room to consume another frame, and the queued frame
++         * cannot wake us again. Settle the job against its original budget. */
++        waited_at_ingress_cap = 1;
++        if (s->trace_enabled)
++            s->trace_ingress_waits++;
++        ret = ff_furami_rife_receive_at_ingress_cap(s->rife, job.a, frames);
++    } else if (ret == AVERROR(EAGAIN)) {
++        /* EOF is a native drain boundary, not a helper failure. */
++        s->canceled = 1;
++        ff_furami_cadence_skip(s->cadence);
++        return 0;
++    }
++
++    s->inflight = 0;
++    if (s->trace_enabled) {
++        int64_t job_us = av_gettime_relative() - s->trace_submit_us;
++        s->trace_last_job_us = job_us;
++        if (job_us > s->trace_max_job_us)
++            s->trace_max_job_us = job_us;
++    }
++    if (ret > 0 && av_gettime_relative() > s->deadline_us)
++        ret = AVERROR(ETIMEDOUT);
++    if (s->trace_enabled && waited_at_ingress_cap && ret == AVERROR(ETIMEDOUT))
++        s->trace_ingress_wait_late++;
++    if (ret == s->multiplier - 1) {
++        ff_furami_cadence_resolve(s->cadence, frames);
++    } else {
++        for (unsigned i = 0; i < FURAMI_RIFE_MAX_OUTPUTS; i++)
++            av_frame_free(&frames[i]);
++        fault(ctx, ret == AVERROR(ETIMEDOUT) ? FURAMI_OVERLOAD : FURAMI_FAILED,
++              ret < 0 ? ret : AVERROR_INVALIDDATA);
++    }
++    return 0;
++}
++
++static int consume_input(FuramiFramegenContext *s, AVFilterLink *inlink, AVFrame **frame)
++{
++    if (s->ahead_count) {
++        *frame = s->ahead[0];
++        for (unsigned i = 1; i < s->ahead_count; i++)
++            s->ahead[i - 1] = s->ahead[i];
++        s->ahead[--s->ahead_count] = NULL;
++        return 1;
++    }
++    return ff_inlink_consume_frame(inlink, frame);
++}
++
++static int activate(AVFilterContext *ctx)
++{
++    FuramiFramegenContext *s = ctx->priv;
++    AVFilterLink *inlink = ctx->inputs[0];
++    AVFilterLink *outlink = ctx->outputs[0];
++
++    FF_FILTER_FORWARD_STATUS_BACK(outlink, inlink);
++    if (!ff_outlink_frame_wanted(outlink))
++        return FFERROR_NOT_READY;
++    if (s->trace_enabled)
++        trace_sample(s, 0);
++
++    for (;;) {
++        AVFrame *frame = NULL;
++        FuramiSynthesis job;
++        int ret = ff_furami_cadence_poll(s->cadence, &frame, &job);
++        if (ret < 0)
++            return ret;
++
++        switch (ret) {
++        case FURAMI_OUTPUT:
++            s->trace_pair_seen = 0;
++            return send_frame(s->cadence, outlink, frame);
++        case FURAMI_SYNTHESIZE:
++            if (s->trace_enabled && !s->trace_pair_seen) {
++                s->trace_pair_seen = 1;
++                s->trace_eligible++;
++            }
++            ret = settle_pair(ctx, job);
++            if (ret == AVERROR(EAGAIN))
++                return 0;
++            if (ret < 0)
++                return ret;
++            break;
++        case FURAMI_NEED_INPUT:
++            s->trace_pair_seen = 0;
++            ret = consume_input(s, inlink, &frame);
++            if (ret < 0)
++                return ret;
++            if (ret > 0) {
++                int track_fault;
++
++                admit_frame(ctx, frame);
++                track_fault = s->trace_enabled && ff_furami_cadence_status(s->cadence) < FURAMI_UNSUPPORTED;
++                ret = ff_furami_cadence_push(s->cadence, &frame,
++                                             s->trace_enabled ? &s->trace_gaps : NULL);
++                av_frame_free(&frame);
++                if (ff_furami_cadence_status(s->cadence) >= FURAMI_UNSUPPORTED) {
++                    if (track_fault)
++                        s->trace_other++;
++                    ff_furami_rife_disconnect(s->rife);
++                }
++                if (ret < 0)
++                    return ret;
++                break;
++            }
++            acknowledge_input(s, inlink);
++            if (s->input_status) {
++                ff_furami_cadence_eof(s->cadence);
++                break;
++            }
++            ff_inlink_request_frame(inlink);
++            return 0;
++        case FURAMI_DRAINED:
++            ff_outlink_set_status(outlink, s->input_status,
++                                  s->status_pts == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
++                                  av_rescale_q(s->status_pts, inlink->time_base, outlink->time_base));
++            return 0;
++        default:
++            return AVERROR_BUG;
++        }
++    }
++}
++
++static int process_command(AVFilterContext *ctx, const char *cmd, const char *arg,
++                           char *res, int res_len, int flags)
++{
++    FuramiFramegenContext *s = ctx->priv;
++
++    if (strcmp(cmd, "reset"))
++        return AVERROR(ENOSYS);
++    ff_furami_cadence_reset(s->cadence);
++    s->trace_pair_seen = 0;
++    clear_ahead(s);
++    s->canceled = s->inflight;
++    if (s->input_status)
++        ff_furami_cadence_eof(s->cadence);
++    return 0;
++}
++
++static const AVFilterPad furami_framegen_outputs[] = {
++    {
++        .name = "default",
++        .type = AVMEDIA_TYPE_VIDEO,
++        .config_props = config_output,
++    },
++};
++
++const FFFilter ff_vf_furami_framegen = {
++    .p.name          = "furami_framegen",
++    .p.description   = NULL_IF_CONFIG_SMALL("Generate optional Furami preview frames."),
++    .p.priv_class    = &furami_framegen_class,
++    .priv_size       = sizeof(FuramiFramegenContext),
++    .init            = init,
++    .uninit          = uninit,
++    .activate        = activate,
++    .process_command = process_command,
++    FILTER_INPUTS(ff_video_default_filterpad),
++    FILTER_OUTPUTS(furami_framegen_outputs),
++    FILTER_QUERY_FUNC2(query_formats),
++    .flags_internal  = FF_FILTER_FLAG_DYNAMIC_FRAME_PARAMS,
++};

@@ -1359,6 +1359,12 @@ fn native_geometry_is_finite_and_never_accepts_free_text_commands_or_object_name
     );
     logging::native_event(
         &harness.handle,
+        "ui_control",
+        4,
+        r#"{"object_name":"frameGenerationSelector_row_2x","text":"private-user-marker"}"#,
+    );
+    logging::native_event(
+        &harness.handle,
         "qt_geometry",
         4,
         r#"{"object_name":"private-user-marker","x":3,"message":"private-user-marker"}"#,
@@ -1375,6 +1381,7 @@ fn native_geometry_is_finite_and_never_accepts_free_text_commands_or_object_name
     for output in [text, console] {
         assert!(!output.contains("private-user-marker"));
         assert!(output.contains("menuOpenLogs"));
+        assert!(output.contains("frameGenerationSelector_row_2x"));
         for line in output.lines() {
             let _: Value = serde_json::from_str(line).unwrap();
         }

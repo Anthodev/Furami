@@ -671,6 +671,7 @@ mod tests {
                 oversized_reports: "0".into(),
                 folder_state: "Idle",
             },
+            frame_generation: super::super::frame_generation::test_projection(),
             intent_error: None,
         }
     }

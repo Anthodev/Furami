@@ -4,6 +4,7 @@ use crate::media::{
         Generation, MediaError, OwnerEndpoint, PlaybackIntent, ReadinessFacts, Snapshot,
         SubmitStatus, SurfaceToken,
     },
+    frame_generation::{FrameGenerationPlan, FrameGenerationStatus, FrameGenerationUnavailable},
     qualification::QualificationVideo,
     render_catalog::CompiledRendererSettings,
     session::ObservedFacts,
@@ -22,6 +23,7 @@ pub(crate) struct QualificationUpdate {
     pub paused: bool,
     pub observations: Option<ObservedFacts>,
     pub diagnostics: Option<crate::media::controller::RuntimeMediaObservation>,
+    pub frame_generation: Option<FrameGenerationStatus>,
     pub terminal_failure: Option<MediaError>,
     pub quit: bool,
 }
@@ -39,6 +41,9 @@ pub(crate) struct QualificationGate {
     paused: bool,
     observations: Option<ObservedFacts>,
     diagnostics: Option<crate::media::controller::RuntimeMediaObservation>,
+    frame_generation: Option<FrameGenerationStatus>,
+    /// Only an admitted plan owns a frame-generation effect to project.
+    frame_generation_planned: bool,
     failure: Option<MediaError>,
 }
 impl QualificationGate {
@@ -57,6 +62,8 @@ impl QualificationGate {
             paused: false,
             observations: None,
             diagnostics: None,
+            frame_generation: None,
+            frame_generation_planned: false,
             failure: None,
         }
     }
@@ -65,6 +72,7 @@ impl QualificationGate {
         prefix: String,
         video: QualificationVideo,
         renderer: CompiledRendererSettings,
+        frame_generation: Option<FrameGenerationPlan>,
     ) -> Result<(), MediaError> {
         if self.phase != GatePhase::Idle {
             return Err(MediaError::new(
@@ -72,11 +80,13 @@ impl QualificationGate {
                 "qualification already started",
             ));
         }
+        self.frame_generation_planned = frame_generation.is_some();
         self.endpoint = Some(OwnerEndpoint::spawn_qualification(
             Generation::new(1).expect("fixed generation"),
             prefix,
             video,
             renderer,
+            frame_generation,
         )?);
         self.phase = GatePhase::WaitingSurface;
         self.create_native = true;
@@ -150,8 +160,23 @@ impl QualificationGate {
     fn fail(&mut self, error: MediaError) {
         if self.failure.is_none() {
             self.failure = Some(error);
+            self.invalidate_frame_generation();
         }
         self.request_close();
+    }
+    /// Terminal lifetime never leaves a positive effect state standing: the
+    /// planned engine becomes `Unavailable`, keeping a specific reason the
+    /// owner already reported but never substituting another engine.
+    fn invalidate_frame_generation(&mut self) {
+        if !self.frame_generation_planned {
+            return;
+        }
+        self.frame_generation = Some(match self.frame_generation {
+            Some(FrameGenerationStatus::Unavailable(reason)) => {
+                FrameGenerationStatus::Unavailable(reason)
+            }
+            _ => FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::NativeProofLost),
+        });
     }
     fn fail_owner_ack(&mut self, error: MediaError) {
         self.owner_ack_failed = true;
@@ -178,16 +203,19 @@ impl QualificationGate {
     }
     fn observe(&mut self, snapshot: Snapshot) {
         if let Some(error) = snapshot.failure {
+            self.record_frame_generation(snapshot.frame_generation);
             self.fail(error);
             return;
         }
         if snapshot.stream_ended.is_some() {
+            self.record_frame_generation(snapshot.frame_generation);
             self.fail(MediaError::new(
                 "qualification_eof",
                 "unexpected qualification EOF",
             ));
             return;
         }
+        self.record_frame_generation(snapshot.frame_generation);
         self.diagnostics = snapshot.diagnostics;
         if let Some(ReadinessFacts::QualificationVideo(facts)) = snapshot.session {
             self.observations = Some(facts);
@@ -211,6 +239,11 @@ impl QualificationGate {
             } else {
                 self.paused = pause.paused;
             }
+        }
+    }
+    fn record_frame_generation(&mut self, status: FrameGenerationStatus) {
+        if self.frame_generation_planned {
+            self.frame_generation = Some(status);
         }
     }
     pub(crate) fn toggle_pause(&mut self, attempt: AttemptId) -> SubmitStatus {
@@ -307,6 +340,7 @@ impl QualificationGate {
             paused: self.paused,
             observations: self.observations.clone(),
             diagnostics: self.diagnostics.clone(),
+            frame_generation: self.frame_generation,
             terminal_failure: self.failure.clone(),
             quit: self.phase == GatePhase::QuitReady,
         }
@@ -316,10 +350,14 @@ impl QualificationGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::capture::FrameSize;
+    use crate::app::ports::OpenReadiness;
+    use crate::domain::{
+        capture::{AudioAvailability, FrameSize},
+        state::InitialPlayback,
+    };
     use crate::media::{
         controller::{
-            BackendCommand, BackendEvent, PauseObservation, X11WindowId,
+            BackendCommand, BackendEvent, PauseObservation, Snapshot, X11WindowId,
             test_support::{Config, Driver},
         },
         session::{Observation, Source},
@@ -630,6 +668,92 @@ mod tests {
         assert!(gate.wait_for_owner_ack(attempt(1)).is_err());
         gate.native_released(attempt(1));
         assert!(!gate.poll().quit);
+    }
+
+    fn terminal_snapshot(
+        failure: Option<MediaError>,
+        frame_generation: FrameGenerationStatus,
+    ) -> Snapshot {
+        Snapshot {
+            generation: Generation::new(1).unwrap(),
+            initialized: true,
+            file_loaded: true,
+            playback_started: true,
+            session: None,
+            pause: None,
+            pause_pending: false,
+            stream_ended: None,
+            failure,
+            audio: AudioAvailability::Disabled,
+            readiness: Some(OpenReadiness::Live),
+            load_complete: true,
+            playback: InitialPlayback::Live,
+            audio_detached: None,
+            audio_epoch: None,
+            treatments: None,
+            treatment_fault: None,
+            diagnostics: None,
+            frame_generation,
+        }
+    }
+
+    #[test]
+    fn frame_generation_terminal_snapshot_never_leaves_a_positive_state() {
+        let (mut gate, _driver) = fixture(Config::default());
+        gate.frame_generation_planned = true;
+        gate.frame_generation = Some(FrameGenerationStatus::Generating);
+        gate.observe(terminal_snapshot(
+            Some(MediaError::new("playback", "mpv END_FILE reason=2 error=0")),
+            FrameGenerationStatus::Starting,
+        ));
+        assert!(gate.failure.is_some());
+        assert_eq!(
+            gate.frame_generation,
+            Some(FrameGenerationStatus::Unavailable(
+                FrameGenerationUnavailable::NativeProofLost
+            ))
+        );
+    }
+
+    #[test]
+    fn frame_generation_terminal_snapshot_preserves_owner_reason_without_substitution() {
+        let (mut gate, _driver) = fixture(Config::default());
+        gate.frame_generation_planned = true;
+        gate.frame_generation = Some(FrameGenerationStatus::Generating);
+        gate.observe(terminal_snapshot(
+            Some(MediaError::new("playback", "mpv END_FILE reason=2 error=0")),
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Overload),
+        ));
+        assert_eq!(
+            gate.frame_generation,
+            Some(FrameGenerationStatus::Unavailable(
+                FrameGenerationUnavailable::Overload
+            ))
+        );
+    }
+
+    #[test]
+    fn frame_generation_local_terminal_failure_invalidates_planned_effect() {
+        let (mut gate, _driver) = fixture(Config::default());
+        gate.frame_generation_planned = true;
+        gate.frame_generation = Some(FrameGenerationStatus::Generating);
+        gate.surface_lost(attempt(1));
+        assert_eq!(
+            gate.frame_generation,
+            Some(FrameGenerationStatus::Unavailable(
+                FrameGenerationUnavailable::NativeProofLost
+            ))
+        );
+    }
+
+    #[test]
+    fn frame_generation_without_plan_projects_no_effect_state() {
+        let (mut gate, _driver) = fixture(Config::default());
+        gate.observe(terminal_snapshot(
+            Some(MediaError::new("playback", "mpv END_FILE reason=2 error=0")),
+            FrameGenerationStatus::Generating,
+        ));
+        assert_eq!(gate.frame_generation, None);
     }
 
     #[test]

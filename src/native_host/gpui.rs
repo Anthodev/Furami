@@ -6,6 +6,7 @@ mod companion_view;
 mod controls;
 mod decisions;
 mod device_settings;
+mod frame_generation;
 mod hyprland_blur;
 mod idle_inhibitor;
 mod log_folder;

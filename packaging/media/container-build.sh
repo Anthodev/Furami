@@ -26,8 +26,7 @@ Components: main universe
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
 apt-get update -o APT::Update::Error-Mode=any
-# Preserve the signed APT closure byte-for-byte, including tools no longer
-# used by the recipe. The direct package list also feeds the AppImage build.
+# The signed package closure and direct package list also feed the AppImage build.
 packages=(
   ca-certificates curl build-essential binutils nasm python3-py7zr lld cmake ninja-build meson pkg-config python3 python3-jinja2
   git libvulkan-dev glslang-dev libgl-dev libegl-dev libx11-dev libxext-dev libxrandr-dev
@@ -47,6 +46,7 @@ find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -type f -print0 |
 apt-get install --yes --no-install-recommends "${packages[@]}"
 dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > /out/apt-installed.tsv
 apt-cache policy libvulkan-dev glslang-dev libxss-dev libxpresent-dev > /out/apt-policy.txt
+
 for pc in x11 xscrnsaver xext xpresent xrandr; do
   pkg-config --exists --print-errors "$pc" || { echo "required X11 pkg-config dependency missing: $pc" >&2; exit 1; }
   printf '%s\t%s\t%s\n' "$pc" "$(pkg-config --modversion "$pc")" "$(pkg-config --variable=pcfiledir "$pc")" >> /out/x11-pkg-config.tsv
@@ -91,18 +91,23 @@ require_private_pc() {
   fi
 }
 
-# FFmpeg components required by live V4L2/Pulse input and the typed filter catalog.
-# GPL is required for eq/hqdn3d; no --enable-nonfree or static output.
+# FFmpeg owns live input, the typed filter catalog and RIFE cadence. The optional
+# RIFE helper owns inference. GPL is required for eq/hqdn3d.
 cd "$WORK/ffmpeg"
 record ./configure --prefix="$PREFIX" --enable-shared --disable-static --disable-debug \
   --disable-doc --disable-ffplay --disable-autodetect --enable-gpl --enable-avdevice \
   --enable-indev=v4l2 --enable-libpulse --enable-indev=pulse \
   --enable-decoder=mjpeg --enable-avfilter --enable-filter=eq \
-  --enable-filter=unsharp --enable-filter=hqdn3d --enable-filter=bwdif
+  --enable-filter=unsharp --enable-filter=hqdn3d --enable-filter=bwdif \
+  --disable-vulkan --enable-filter=furami_framegen
 record make -j"$JOBS"
 record make install
 cp ffbuild/config.mak /out/ffmpeg-config.mak
 cp config.h /out/ffmpeg-config.h
+# Component macros live in config_components.h, not config.h (configure:8676-8688).
+cp config_components.h /out/ffmpeg-config-components.h
+grep -Fqx '#define CONFIG_FURAMI_FRAMEGEN_FILTER 1' /out/ffmpeg-config-components.h ||
+  { echo 'FFmpeg build lacks the Furami RIFE bridge' >&2; exit 1; }
 require_private_pc libavcodec 63.24.100
 
 # libplacebo's v7.360.1 gitlink pins Vulkan-Headers 1.4; Noble headers alone
@@ -147,7 +152,7 @@ grep -Fqx '#define MPV_CLIENT_API_VERSION MPV_MAKE_VERSION(2, 5)' "$PREFIX/inclu
 grep -Eq '^[[:space:]]*gpu-next([[:space:]]|$)' /out/mpv-vo.txt
 grep -Eq '^[[:space:]]*x11vk([[:space:]]|$)' /out/mpv-context.txt
 "$PREFIX/bin/ffmpeg" -hide_banner -filters > /out/ffmpeg-filters.txt
-for filter in eq unsharp hqdn3d bwdif; do
+for filter in eq unsharp hqdn3d bwdif furami_framegen; do
   grep -Eq "^[[:space:]]*[.A-Z|]+[[:space:]]+$filter[[:space:]]" /out/ffmpeg-filters.txt || { echo "FFmpeg filter missing: $filter" >&2; exit 1; }
 done
 "$PREFIX/bin/ffmpeg" -hide_banner -devices > /out/ffmpeg-devices.txt

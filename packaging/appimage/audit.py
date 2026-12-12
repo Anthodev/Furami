@@ -3,11 +3,13 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -79,6 +81,64 @@ def media_evidence(media, owners):
                                 'evidence': ffmpeg if component == 'ffmpeg' else basis}]
 
 
+# The RIFE helper trust values are printed by the staged application itself;
+# auditing must not trust literals merely embedded in an executable.
+RIFE_HELPER_TRUST_TIMEOUT = 30
+RIFE_HELPER_TRUST_MAX_OUTPUT = 65536
+RIFE_HELPER_TRUST_KEYS = ('url', 'bytes', 'sha256')
+
+
+def _single_value_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f'duplicate key: {key}')
+        value[key] = item
+    return value
+
+
+def rife_helper_trust(root):
+    executable = root / 'AppRun'
+    environment = {'PATH': os.defpath, 'LC_ALL': 'C'}
+    try:
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                [str(executable), '--print-rife-helper-trust'],
+                cwd=root, env=environment, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.DEVNULL,
+                timeout=RIFE_HELPER_TRUST_TIMEOUT, check=False)
+            if result.returncode != 0:
+                raise ValueError(f'AppImage RIFE helper trust probe exited {result.returncode}')
+            output.seek(0)
+            raw = output.read(RIFE_HELPER_TRUST_MAX_OUTPUT + 1)
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(
+            f'AppImage RIFE helper trust probe timed out after {RIFE_HELPER_TRUST_TIMEOUT}s') from error
+    except OSError as error:
+        raise ValueError(f'AppImage RIFE helper trust probe failed to start: {error}') from error
+    if len(raw) > RIFE_HELPER_TRUST_MAX_OUTPUT:
+        raise ValueError('AppImage RIFE helper trust probe returned malformed output')
+    try:
+        trust = json.loads(raw.decode('utf-8'),
+                           object_pairs_hook=_single_value_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError('AppImage RIFE helper trust probe returned malformed output') from error
+    if (not isinstance(trust, dict) or set(trust) != set(RIFE_HELPER_TRUST_KEYS)
+            or not isinstance(trust['url'], str)
+            or type(trust['bytes']) is not int
+            or not isinstance(trust['sha256'], str)):
+        raise ValueError('AppImage RIFE helper trust probe returned malformed trust values')
+    return trust
+
+
+def verify_rife_helper_trust(root, expected):
+    observed = rife_helper_trust(root)
+    differences = [key for key in RIFE_HELPER_TRUST_KEYS if observed[key] != expected[key]]
+    if differences:
+        raise ValueError('AppImage RIFE helper trust differs from build receipt: '
+                         + ', '.join(differences))
+
+
 def verify_executables(root, relatives):
     for relative in relatives:
         executable = root / relative
@@ -148,6 +208,13 @@ def audit(image, provenance, output):
     if actual != receipt['appdir']['artifacts']:
         raise ValueError('actual image file/mode/symlink manifest differs from staging receipt')
     verify_executables(root, REQUIRED_EXECUTABLES)
+    rife_helper = provenance.get('rife_helper')
+    if rife_helper:
+        trust = rife_helper['trust']
+        if any(Path(path).name == 'furami-rife-helper' or entry.get('sha256') == trust['sha256']
+               for path, entry in actual.items()):
+            raise ValueError('external RIFE helper must not be shipped in the AppImage')
+        verify_rife_helper_trust(root, trust)
     files, symlinks = inventory.walk_tree(str(root))
     if any('error' in item for item in files):
         raise ValueError('unreadable final image file')
@@ -233,6 +300,9 @@ def audit(image, provenance, output):
               'component_registry': registry,
               'limits': ['Static graph does not prove runtime plugin/dlopen loads or host GPU driver namespace compatibility. Real launch evidence required.',
                          'Static archive input ownership established conservatively; all contributor source/notices required, no retained-function claim.']}
+    if rife_helper:
+        manifest['external_rife_helper'] = {**rife_helper['trust'],
+                                            'materials_sha256': rife_helper['materials_sha256']}
     dump(output / 'manifest.json', manifest)
     dump(output / 'audit.json', result)
     dump(output / 'components.json', {'schema': 1, 'files': owners, 'components': registry,

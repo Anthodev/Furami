@@ -33,6 +33,12 @@ printf '%s  %s\n' "$APT_CLOSURE_SHA256" /workspace/packaging/media/build-apt-clo
 printf '%s  %s\n' "$APT_INSTALLED_SHA256" /build/evidence/apt-installed.tsv | sha256sum --check --status
 printf '%s  %s\n' "$APT_DEBS_SHA256" /build/evidence/apt-debs.sha256 | sha256sum --check --status
 
+if [[ "${1:-}" == rife-helper ]]; then
+  export CURL_CA_BUNDLE=/tmp/noble-ca/bundle.pem
+  mkdir -p /build/rife
+  exec bash /workspace/packaging/rife/build.sh /build/rife/provider /rife-sources "${FURAMI_BUILD_JOBS:-2}"
+fi
+
 # Official component installers supply rustc, cargo, std, and corresponding
 # standard-library sources; never use Fedora's cargo/rustc.
 toolchain=$(python3 - <<'PY'

@@ -41,7 +41,15 @@ def read_json(path):
         raise CandidatePublicationError(f'{path.name}: {error}') from error
 
 
-def verify_candidate(candidate: Path, version: str, *, require_reproducibility: bool) -> list[Path]:
+def rife_asset_module():
+    spec = importlib.util.spec_from_file_location('furami_rife_asset', REPO / 'packaging/appimage/rife_asset.py')
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
+
+
+def verify_candidate(candidate: Path, version: str, *, require_reproducibility: bool,
+                     require_rife_helper: bool = False) -> list[Path]:
     candidate = candidate.absolute()
     if candidate.is_symlink() or not candidate.is_dir():
         raise CandidatePublicationError('candidate must be a real directory')
@@ -52,6 +60,9 @@ def verify_candidate(candidate: Path, version: str, *, require_reproducibility: 
     image_name = f'Furami-v{version}-Linux-x64.AppImage'
     allowed = {image_name, 'SHA256SUMS', 'release-ready.json', 'audit.json', 'manifest.json',
                'components.json', 'sources-index.json', 'NOTICE.txt', 'RELINKING.md', 'reproducibility.json'}
+    helper_name = f'Furami-v{version}-Linux-x64-rife-helper'
+    helper_materials = 'rife-helper-sources.tar'
+    allowed.update((helper_name, helper_materials))
     if any(name not in allowed and not re.fullmatch(r'source-materials-[0-9]{3}\.tar', name)
            for name in names):
         raise CandidatePublicationError('unexpected public candidate asset')
@@ -77,6 +88,20 @@ def verify_candidate(candidate: Path, version: str, *, require_reproducibility: 
                         ('sources_index_sha256', 'sources-index.json')):
         if ready.get(field) != checksums[name]:
             raise CandidatePublicationError(f'release readiness hash mismatch: {field}')
+    if require_rife_helper or 'rife_helper' in ready or names & {helper_name, helper_materials}:
+        if not {helper_name, helper_materials} <= names:
+            raise CandidatePublicationError('release requires the external RIFE ELF and its source materials')
+        helper = rife_asset_module()
+        try:
+            trust = helper.identity(candidate / helper_name, version)
+            record = {**trust, 'materials_sha256': checksums[helper_materials]}
+            manifest = read_json(candidate / 'manifest.json')
+            if (ready.get('rife_helper') != record or manifest.get('external_rife_helper') != record
+                    or manifest.get('image', {}).get('sha256') != checksums[image_name]):
+                raise ValueError('RIFE readiness does not bind the exact helper and materials bytes')
+            helper.verify_materials(candidate / helper_materials)
+        except (OSError, ValueError, tarfile.TarError) as error:
+            raise CandidatePublicationError('RIFE assets refused: ' + str(error)) from error
     actual_sources = {name: value for name, value in checksums.items()
                       if re.fullmatch(r'source-materials-.*\.tar', name)}
     source_index = read_json(candidate / 'sources-index.json')
@@ -180,9 +205,10 @@ def prepare_public_assets(verified_assets: list[Path], version: str, output: Pat
         internal[match[2]] = match[1]
     if set(internal) != set(by_name) - {'SHA256SUMS'}:
         raise CandidatePublicationError('internal SHA256SUMS does not cover exactly the verified assets')
+    helper_name = f'Furami-v{version}-Linux-x64-rife-helper'
     members = sorted(
         (path for path in verified_assets
-         if path.name not in {image_name, 'manifest.json'}
+         if path.name not in {image_name, helper_name, 'manifest.json'}
          and re.fullmatch(r'source-materials-[0-9]{3}\.tar', path.name) is None),
         key=lambda path: path.name)
     archive_path = output / f'Furami-v{version}-Linux-x64-materials.tar'
@@ -205,10 +231,13 @@ def prepare_public_assets(verified_assets: list[Path], version: str, output: Pat
         raise CandidatePublicationError(f'public materials archive must be under 2 GiB: {size} bytes')
     public = {image_name: internal[image_name], 'manifest.json': internal['manifest.json'],
               archive_path.name: digest(archive_path)}
+    uploads = [by_name[image_name], by_name['manifest.json'], archive_path]
+    if helper_name in by_name:
+        public[helper_name] = internal[helper_name]
+        uploads.append(by_name[helper_name])
     sums_path = output / 'SHA256SUMS'
     sums_path.write_text(''.join(f'{public[name]}  {name}\n' for name in sorted(public)))
-    return sorted([by_name[image_name], by_name['manifest.json'], archive_path, sums_path],
-                  key=lambda path: path.name)
+    return sorted([*uploads, sums_path], key=lambda path: path.name)
 
 
 def release_channel(tag: str, version: str, event_name: str) -> str:
@@ -221,7 +250,11 @@ def release_channel(tag: str, version: str, event_name: str) -> str:
 def publish_candidate(*, tag: str, version: str, event_name: str, repository: str,
                       require_reproducibility: bool, notes: Path, candidate: Path) -> None:
     channel = release_channel(tag, version, event_name)
-    assets = verify_candidate(candidate, version, require_reproducibility=require_reproducibility)
+    assets = verify_candidate(candidate, version, require_reproducibility=require_reproducibility,
+                              require_rife_helper=(REPO / 'packaging/rife/sources.lock').is_file())
+    if any(path.name == f'Furami-v{version}-Linux-x64-rife-helper' for path in assets):
+        if repository.casefold() != rife_asset_module().REPOSITORY.casefold():
+            raise CandidatePublicationError('release repository differs from the embedded RIFE download origin')
     if not notes.is_file() or not notes.read_text().strip():
         raise CandidatePublicationError('nonempty release notes required')
     channel_flags = ['--prerelease', '--latest=false'] if channel == 'prerelease' else ['--latest=true']
@@ -241,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--notes', type=Path)
     parser.add_argument('--check-only', action='store_true')
     parser.add_argument('--require-reproducibility', action='store_true')
+    parser.add_argument('--require-rife-helper', action='store_true', help='require release-mode RIFE assets in check-only verification')
     args = parser.parse_args(argv)
     try:
         version = tomllib.loads((REPO / 'Cargo.toml').read_text())['package']['version']
@@ -248,9 +282,11 @@ def main(argv: list[str] | None = None) -> int:
         app = [entry for entry in packages if entry['name'] == 'furami']
         if len(app) != 1 or app[0]['version'] != version:
             raise CandidatePublicationError('Cargo lock version mismatch')
-        release_channel(args.tag, version, args.event_name)
+        if not (args.check_only and args.event_name == 'workflow_dispatch' and args.tag == f'v{version}'):
+            release_channel(args.tag, version, args.event_name)
         if args.check_only:
-            assets = verify_candidate(args.candidate, version, require_reproducibility=args.require_reproducibility)
+            assets = verify_candidate(args.candidate, version, require_reproducibility=args.require_reproducibility,
+                                      require_rife_helper=args.require_rife_helper)
             print(json.dumps({'verified_assets': [p.name for p in assets], 'version': version}))
         else:
             if not args.repository or args.notes is None:

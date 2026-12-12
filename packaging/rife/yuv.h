@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace furami {
+
+struct Size {
+    int width;
+    int height;
+
+    bool operator==(const Size& other) const {
+        return width == other.width && height == other.height;
+    }
+    std::size_t pixels() const { return static_cast<std::size_t>(width) * height; }
+};
+
+// The wire is always planar: FFmpeg unpacks NV12/YUYV before sharing a slot.
+struct Layout {
+    Size size;
+    int chroma_rows; // luma rows per chroma sample: 2 for 420, 1 for 422
+    bool bt709;
+    bool full_range;
+    int chroma_x; // 1/256 luma sample
+    int chroma_y;
+
+    std::size_t bytes() const { return size.pixels() + size.pixels() / chroma_rows; }
+};
+
+class YuvRgb {
+public:
+    explicit YuvRgb(Layout wire);
+    Size inference_size() const { return small_.size; }
+    void input(const uint8_t* source, uint8_t* rgb);
+    void output(const uint8_t* rgb, uint8_t* destination);
+
+private:
+    struct Tap {
+        int lo;
+        int hi;
+        uint16_t w0;
+        uint16_t w1;
+    };
+
+    Layout wire_;
+    Layout small_;
+    std::vector<uint8_t> scratch_;
+    std::vector<Tap> x_taps_;
+    std::vector<uint16_t> row0_;
+    std::vector<uint16_t> row1_;
+    std::vector<int16_t> u_line_;
+    std::vector<int16_t> v_line_;
+};
+
+} // namespace furami

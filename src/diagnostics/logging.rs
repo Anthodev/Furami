@@ -505,6 +505,14 @@ mod startup_option_tests {
         assert!(!SafeField::token("phase", "/private/fixture.y4m").permitted());
         assert!(!SafeField::token("snapshot", "private data").permitted());
         assert!(!SafeField::token("backend", "arbitrary backend name").permitted());
+        assert_eq!(
+            known_code("qualification_frame_generation_unavailable"),
+            Some("qualification_frame_generation_unavailable")
+        );
+        assert!(SafeField::token("frame_generation", "generating").permitted());
+        assert!(SafeField::token("frame_generation_reason", "native_proof_lost").permitted());
+        assert!(!SafeField::token("frame_generation", "/private/fixture.y4m").permitted());
+        assert!(!SafeField::token("frame_generation_reason", "private GPU name").permitted());
     }
 }
 fn token_name(name: &str) -> bool {
@@ -532,10 +540,37 @@ fn token_name(name: &str) -> bool {
             | "format_policy"
             | "fourcc"
             | "failure_code"
+            | "frame_generation"
+            | "frame_generation_reason"
     )
 }
 fn token_allowed(name: &str, value: &str) -> bool {
     match name {
+        "frame_generation" => matches!(
+            value,
+            "off"
+                | "starting"
+                | "waiting_for_repeated_frames"
+                | "waiting_for_motion"
+                | "generating"
+                | "unavailable"
+        ),
+        "frame_generation_reason" => matches!(
+            value,
+            "missing_loader"
+                | "probe_failed"
+                | "missing_gpu"
+                | "ambiguous_gpu"
+                | "stale_probe"
+                | "incompatible_capture"
+                | "missing_install"
+                | "invalid_install"
+                | "unsupported"
+                | "overload"
+                | "failed"
+                | "unattested"
+                | "native_proof_lost"
+        ),
         "control" | "object_name" => known_control(value),
         "cleanup" => matches!(value, "Complete" | "Draining" | "Blocked"),
         "phase" => matches!(
@@ -1016,6 +1051,7 @@ fn known_code(code: &str) -> Option<&'static str> {
         "qualification_invalid_utf8",
         "qualification_line_oversized",
         "qualification_state",
+        "qualification_frame_generation_unavailable",
         "qualification_backend",
         "qualification_volume",
         "qualification_mute",
@@ -2270,6 +2306,7 @@ fn known_control(value: &str) -> bool {
         "menuBack",
         "menuIntentError",
         "settingsCaptureEntry",
+        "settingsFrameGenerationEntry",
         "settingsAudioEntry",
         "settingsPreferencesEntry",
         "contextIntentError",
@@ -2280,6 +2317,14 @@ fn known_control(value: &str) -> bool {
         "sourceRefresh",
         "captureFormatSelector",
         "captureRefresh",
+        "frameGenerationSelector",
+        "frameGenerationStatus",
+        "frameGenerationGpu",
+        "frameGenerationProbing",
+        "frameGenerationNote",
+        "frameGenerationFourTimesNote",
+        "frameGenerationInstall",
+        "frameGenerationInstallStatus",
         "audioCaptureEnabled",
         "audioInputSelector",
         "audioMute",
@@ -2314,6 +2359,12 @@ fn known_control(value: &str) -> bool {
         "sizeRow_",
         "rateRow_",
         "captureFormatSelector_row_",
+        "frameGenerationSelector_row_off",
+        "frameGenerationSelector_row_2x",
+        "frameGenerationSelector_row_4x",
+        "frameGenerationFourTimesNote",
+        "frameGenerationInstall",
+        "frameGenerationInstallStatus",
         "audioInputSelector_row_",
         "audioOutputSelector_row_",
     ];

@@ -208,3 +208,4 @@ class ComparisonTests(unittest.TestCase):
             for invocation in runs.call_args_list:
                 command = invocation.args[0]
                 self.assertEqual(command[command.index('--runtime-source-cache') + 1], str(args.runtime_source_cache))
+                self.assertNotIn('--release-tag', command)

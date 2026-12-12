@@ -36,7 +36,16 @@ use crate::{
             InitialPlayback, PlaybackState, ProductModel, ProductPhase, StateIdentity,
         },
     },
-    media::{controller::SurfaceToken, gate::GateRunner, output_catalog::OutputCatalogWatch},
+    media::{
+        controller::SurfaceToken,
+        frame_generation::{
+            self, FrameGenerationMode, FrameGenerationPlan, FrameGenerationUnavailable,
+            GpuInventory,
+        },
+        gate::GateRunner,
+        output_catalog::OutputCatalogWatch,
+        rife_install::{self, VerifiedRifeInstall},
+    },
     settings::ProfileBinding,
 };
 
@@ -141,8 +150,289 @@ struct PendingSelection {
     origin: SelectionOrigin,
     profile_seed: Option<ProfileSeed>,
 }
+#[derive(Default)]
+struct FrameGenerationProbe {
+    generation: u64,
+    worker: Option<std::thread::JoinHandle<Result<GpuInventory, FrameGenerationUnavailable>>>,
+    result: Option<Result<GpuInventory, FrameGenerationUnavailable>>,
+}
+impl FrameGenerationProbe {
+    /// At most one Vulkan enumeration runs concurrently. Its result has no
+    /// ownership of UI/owner state and is consumed on the ordinary UI poll.
+    fn request(&mut self) -> bool {
+        if self.worker.is_some() {
+            return false;
+        }
+        let Some(generation) = self.generation.checked_add(1) else {
+            self.result = Some(Err(FrameGenerationUnavailable::StaleProbe));
+            return true;
+        };
+        self.generation = generation;
+        self.result = None;
+        match std::thread::Builder::new()
+            .name("furami-vulkan-probe".into())
+            .spawn(frame_generation::probe)
+        {
+            Ok(worker) => self.worker = Some(worker),
+            Err(_) => self.result = Some(Err(FrameGenerationUnavailable::ProbeFailed)),
+        }
+        true
+    }
+
+    fn poll(&mut self) -> bool {
+        if let Some(worker) = self.worker.take_if(|worker| worker.is_finished()) {
+            self.result = Some(
+                worker
+                    .join()
+                    .unwrap_or(Err(FrameGenerationUnavailable::ProbeFailed)),
+            );
+            return true;
+        }
+        false
+    }
+
+    fn inventory(&self) -> Result<&GpuInventory, FrameGenerationUnavailable> {
+        self.result
+            .as_ref()
+            .ok_or(FrameGenerationUnavailable::StaleProbe)?
+            .as_ref()
+            .map_err(|reason| *reason)
+    }
+
+    fn check_generation(&self, token: &str) -> Result<(), FrameGenerationUnavailable> {
+        if capture_catalog::decimal(token) != Some(self.generation) {
+            return Err(FrameGenerationUnavailable::StaleProbe);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RifeInstallState {
+    worker: Option<RifeInstallWorker>,
+    snapshot: Option<RifeInstallSnapshot>,
+}
+
+struct RifeInstallWorker {
+    installing: bool,
+    /// Join only when the worker reports finished; a hung install must not
+    /// block the UI thread or the close path.
+    result: std::thread::JoinHandle<RifeInstallSnapshot>,
+}
+
+struct RifeInstallSnapshot {
+    downloadable: bool,
+    install: Result<Option<VerifiedRifeInstall>, RifeInstallFailure>,
+}
+
+#[derive(Debug)]
+enum RifeInstallFailure {
+    /// The existing cache cannot be used and an install attempt would repeat
+    /// the same verification failure. The message carries manual recovery.
+    Cache(String),
+    /// A transient check or download failure that may be retried explicitly.
+    Other(String),
+}
+
+impl RifeInstallFailure {
+    fn message(&self) -> &str {
+        match self {
+            Self::Cache(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+fn rife_cache_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".cache"))
+        })
+        .map(|home| home.join("furami-rife"))
+}
+
+fn rife_load_failure(error: &rife_install::RifeInstallError) -> RifeInstallFailure {
+    let message = match error {
+        rife_install::RifeInstallError::NoCacheHome => format!(
+            "{error}. Set HOME or XDG_CACHE_HOME to an absolute path and reopen the Frame generation page to check again."
+        ),
+        rife_install::RifeInstallError::Integrity(_)
+        | rife_install::RifeInstallError::UnsafeCache => match rife_cache_path() {
+            Some(path) => format!(
+                "{error}. Remove the RIFE cache at {} and reopen the Frame generation page to check again.",
+                path.display()
+            ),
+            None => format!(
+                "{error}. Remove the Furami RIFE cache directory and reopen the Frame generation page to check again."
+            ),
+        },
+        rife_install::RifeInstallError::Io(_) => match rife_cache_path() {
+            Some(path) => format!(
+                "{error}. Check or remove the RIFE cache at {} and reopen the Frame generation page to check again.",
+                path.display()
+            ),
+            None => format!(
+                "{error}. Check or remove the Furami RIFE cache directory and reopen the Frame generation page to check again."
+            ),
+        },
+        _ => error.to_string(),
+    };
+    RifeInstallFailure::Cache(message)
+}
+
+fn rife_install_failure(error: rife_install::RifeInstallError) -> RifeInstallFailure {
+    match &error {
+        rife_install::RifeInstallError::Integrity(_)
+        | rife_install::RifeInstallError::UnsafeCache
+        | rife_install::RifeInstallError::NoCacheHome => rife_load_failure(&error),
+        _ => RifeInstallFailure::Other(error.to_string()),
+    }
+}
+
+impl RifeInstallState {
+    fn busy(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    fn request_check(&mut self) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let worker = std::thread::Builder::new()
+            .name("furami-rife-check".into())
+            .spawn(|| RifeInstallSnapshot {
+                downloadable: rife_install::download_available(),
+                install: rife_install::load().map_err(|error| rife_load_failure(&error)),
+            });
+        match worker {
+            Ok(result) => {
+                self.worker = Some(RifeInstallWorker {
+                    installing: false,
+                    result,
+                })
+            }
+            Err(_) => {
+                self.snapshot = Some(RifeInstallSnapshot {
+                    downloadable: false,
+                    install: Err(RifeInstallFailure::Other(
+                        "Could not check the RIFE 4.6 installation.".into(),
+                    )),
+                });
+            }
+        }
+        true
+    }
+
+    fn request_install(&mut self) -> bool {
+        if !self.can_install() {
+            return false;
+        }
+        let worker = std::thread::Builder::new()
+            .name("furami-rife-install".into())
+            .spawn(|| RifeInstallSnapshot {
+                downloadable: true,
+                install: rife_install::install()
+                    .map(Some)
+                    .map_err(rife_install_failure),
+            });
+        match worker {
+            Ok(result) => {
+                self.worker = Some(RifeInstallWorker {
+                    installing: true,
+                    result,
+                })
+            }
+            Err(_) => {
+                self.snapshot = Some(RifeInstallSnapshot {
+                    downloadable: true,
+                    install: Err(RifeInstallFailure::Other(
+                        "Could not start the RIFE 4.6 installation.".into(),
+                    )),
+                });
+            }
+        }
+        true
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(worker) = self.worker.take_if(|worker| worker.result.is_finished()) else {
+            return false;
+        };
+        self.snapshot = Some(worker.result.join().unwrap_or_else(|_| {
+            RifeInstallSnapshot {
+                downloadable: self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.downloadable),
+                install: Err(RifeInstallFailure::Other(
+                    "The RIFE 4.6 installation check stopped unexpectedly.".into(),
+                )),
+            }
+        }));
+        true
+    }
+
+    fn can_install(&self) -> bool {
+        self.worker.is_none()
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.downloadable
+                    && match &snapshot.install {
+                        Ok(None) | Err(RifeInstallFailure::Other(_)) => true,
+                        Ok(Some(_)) | Err(RifeInstallFailure::Cache(_)) => false,
+                    }
+            })
+    }
+
+    fn verified_install(&self) -> Result<&VerifiedRifeInstall, FrameGenerationUnavailable> {
+        if self.busy() {
+            return Err(FrameGenerationUnavailable::StaleProbe);
+        }
+        self.snapshot
+            .as_ref()
+            .ok_or(FrameGenerationUnavailable::StaleProbe)?
+            .install
+            .as_ref()
+            .map_err(|_| FrameGenerationUnavailable::InvalidInstall)?
+            .as_ref()
+            .ok_or(FrameGenerationUnavailable::MissingInstall)
+    }
+
+    fn projection(&self, mutations_open: bool) -> projection::RifeInstall {
+        use projection::RifeInstall;
+        if let Some(worker) = &self.worker {
+            return if worker.installing {
+                RifeInstall::Installing
+            } else {
+                RifeInstall::Checking
+            };
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return RifeInstall::Checking;
+        };
+        if matches!(&snapshot.install, Ok(Some(_))) {
+            return RifeInstall::Installed;
+        }
+        let error = snapshot
+            .install
+            .as_ref()
+            .err()
+            .map(|failure| failure.message().to_owned());
+        if mutations_open && self.can_install() {
+            RifeInstall::Available { error }
+        } else {
+            RifeInstall::Unavailable { error }
+        }
+    }
+}
+
 struct ProductUi {
     catalog: capture_catalog::Model,
+    frame_generation_probe: FrameGenerationProbe,
+    rife_install: RifeInstallState,
     bootstrap_runner: Option<GateRunner>,
     partial: Option<PartialDraft>,
     selected: Option<capture_catalog::Physical>,
@@ -173,6 +463,8 @@ impl Default for ProductUi {
     fn default() -> Self {
         Self {
             catalog: capture_catalog::Model::default(),
+            frame_generation_probe: FrameGenerationProbe::default(),
+            rife_install: RifeInstallState::default(),
             bootstrap_runner: None,
             partial: None,
             selected: None,
@@ -1123,6 +1415,10 @@ impl CaptureRuntime {
             self.report_cache.provenance.selection_seed = source_profile;
         }
         self.ui.selected = partial.source;
+        if source_context.is_some() {
+            self.ui.frame_generation_probe = FrameGenerationProbe::default();
+            self.ui.rife_install = RifeInstallState::default();
+        }
         if let Some((binding, _)) = source_context {
             self.ui.selected_binding = Some((
                 self.engine
@@ -1444,6 +1740,59 @@ impl CaptureRuntime {
         };
         self.selection_projection(&partial, Some(settings))
     }
+    fn frame_generation_projection(&self, state_token: &str) -> projection::FrameGeneration {
+        let engine = self.engine.as_ref();
+        let capture = engine
+            .filter(|_| {
+                self.persistence.mutations_open()
+                    && !self.ui.exhausted
+                    && self.ui.resolving.is_none()
+            })
+            .and_then(|engine| engine.effect_capture(engine.model().state_identity()).ok())
+            .and_then(|applied| applied.settings().video.resolved_mode());
+        let probe = &self.ui.frame_generation_probe;
+        let rife = &self.ui.rife_install;
+        let gpu = probe.inventory().and_then(GpuInventory::unique_device);
+        let availability = rife.verified_install().and_then(|_| {
+            gpu?;
+            if capture.is_some_and(|capture| !frame_generation::capture_admitted(capture)) {
+                return Err(FrameGenerationUnavailable::IncompatibleCapture);
+            }
+            Ok(())
+        });
+        let pending = rife.busy() || probe.worker.is_some();
+        let unavailable = availability.err();
+        let (requested, status) = engine.map(Engine::frame_generation).unwrap_or_default();
+        let rows = FrameGenerationMode::ALL
+            .into_iter()
+            .map(|mode| {
+                if mode == FrameGenerationMode::Off {
+                    return projection::FrameGenerationRow {
+                        mode,
+                        enabled: capture.is_some(),
+                        gpu_name: None,
+                        unavailable: None,
+                    };
+                }
+                projection::FrameGenerationRow {
+                    mode,
+                    enabled: capture.is_some() && !pending && unavailable.is_none(),
+                    gpu_name: gpu.ok().map(|gpu| gpu.name().to_owned()),
+                    unavailable: if pending { None } else { unavailable },
+                }
+            })
+            .collect();
+        projection::FrameGeneration {
+            state_token: state_token.to_owned(),
+            probe_generation: probe.generation.to_string(),
+            probing: probe.worker.is_some(),
+            requested,
+            status,
+            rows,
+            install: rife.projection(self.persistence.mutations_open()),
+        }
+    }
+
     fn product_snapshot(
         &mut self,
         update: &UiUpdate,
@@ -1550,10 +1899,12 @@ impl CaptureRuntime {
                 })
                 .unwrap_or_default(),
         };
+        let state_token = format!("state:{}", self.ui.state_sequence);
+        let frame_generation = self.frame_generation_projection(&state_token);
         projection::Snapshot {
             schema: 2,
             session_kind: projection::SessionKind::Capture,
-            state_token: format!("state:{}", self.ui.state_sequence),
+            state_token,
             generation: update.restart_generation.to_string(),
             product_phase: model
                 .map(|model| phase_name(model.phase()).into())
@@ -1620,6 +1971,7 @@ impl CaptureRuntime {
                 close_dialog: self.persistence.close_dialog().into(),
                 reset_token: self.persistence.reset_token().to_string(),
             },
+            frame_generation,
             diagnostics: self.diagnostics_projection(),
             intent_error: self.ui.error.clone(),
         }
@@ -1933,6 +2285,128 @@ impl CaptureRuntime {
         self.dirty = true;
         self.poll()
     }
+    pub(crate) fn request_frame_generation_probe(&mut self) -> UiUpdate {
+        if self.persistence.mutations_open() {
+            self.dirty |= self.ui.frame_generation_probe.request();
+            self.dirty |= self.ui.rife_install.request_check();
+        }
+        self.poll()
+    }
+
+    pub(crate) fn install_rife(&mut self, state_token: &str, probe_generation: &str) -> UiUpdate {
+        let rejection = self.frame_generation_intent_guard(state_token, probe_generation);
+        match rejection {
+            Ok(()) if self.ui.rife_install.request_install() => {
+                self.ui.error = None;
+                self.dirty = true;
+            }
+            Ok(()) => self.ui_reject(
+                "unavailable",
+                "installRife",
+                "frameGeneration",
+                "RIFE 4.6 installation is not available.",
+            ),
+            Err((code, message)) => self.ui_reject(code, "installRife", "frameGeneration", message),
+        }
+        self.poll()
+    }
+
+    fn frame_generation_intent_guard(
+        &self,
+        state_token: &str,
+        probe_generation: &str,
+    ) -> Result<(), (&'static str, String)> {
+        if !self.persistence.mutations_open() {
+            return Err(("closing", "The application is closing.".into()));
+        }
+        if self.ui.exhausted
+            || state_token
+                .strip_prefix("state:")
+                .and_then(capture_catalog::decimal)
+                != Some(self.ui.state_sequence)
+        {
+            return Err(("stale_state", CommandRejection::StaleState.to_string()));
+        }
+        self.ui
+            .frame_generation_probe
+            .check_generation(probe_generation)
+            .map_err(|reason| ("stale_probe", reason.label().into()))
+    }
+
+    pub(crate) fn set_frame_generation(
+        &mut self,
+        state_token: &str,
+        probe_generation: &str,
+        mode: FrameGenerationMode,
+    ) -> UiUpdate {
+        match self.admit_frame_generation(state_token, probe_generation, mode) {
+            Ok(()) => {
+                self.ui.error = None;
+                self.dirty = true;
+            }
+            Err(error) => self.ui_reject(error.code, error.action, error.field, error.message),
+        }
+        self.poll()
+    }
+
+    fn admit_frame_generation(
+        &mut self,
+        state_token: &str,
+        probe_generation: &str,
+        mode: FrameGenerationMode,
+    ) -> Result<(), projection::IntentError> {
+        let error = |code, message: String| projection::IntentError {
+            code,
+            action: "setFrameGeneration",
+            field: "frameGeneration",
+            message,
+        };
+        self.frame_generation_intent_guard(state_token, probe_generation)
+            .map_err(|(code, message)| error(code, message))?;
+        let probe = &self.ui.frame_generation_probe;
+        if self.ui.resolving.is_some() {
+            return Err(error("busy", CommandRejection::ApplyInProgress.to_string()));
+        }
+        let engine = self.engine.as_mut().ok_or_else(|| {
+            error(
+                "unavailable",
+                CommandRejection::PlaybackUnavailable.to_string(),
+            )
+        })?;
+        let expected = engine.model().state_identity();
+        if self.ui.state_identity != Some(expected) {
+            return Err(error(
+                "stale_state",
+                CommandRejection::StaleState.to_string(),
+            ));
+        }
+        let capture = engine
+            .effect_capture(expected)
+            .map_err(|rejection| error("unavailable", rejection.to_string()))?
+            .settings()
+            .video
+            .resolved_mode()
+            .ok_or_else(|| {
+                error(
+                    "unavailable",
+                    FrameGenerationUnavailable::IncompatibleCapture
+                        .label()
+                        .into(),
+                )
+            })?;
+        let plan: Option<FrameGenerationPlan> = if mode == FrameGenerationMode::Off {
+            None
+        } else {
+            let plan = self.ui.rife_install.verified_install().and_then(|install| {
+                frame_generation::plan_for_capture(mode, probe.inventory()?, capture, install)
+            });
+            Some(plan.map_err(|reason| error("unavailable", reason.label().into()))?)
+        };
+        engine
+            .set_frame_generation(expected, plan)
+            .map_err(|rejection| error("unavailable", rejection.to_string()))
+    }
+
     pub(crate) fn set_logging_enabled(&mut self, enabled: bool) -> UiUpdate {
         if !self.persistence.mutations_open() {
             return self.poll();
@@ -2310,13 +2784,33 @@ impl CaptureRuntime {
                 observed = true;
             }
         }
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.effect_audio_frozen())
+        {
+            // The catalogue can keep advancing while the replacement owns a
+            // frozen route. Leave the desired revision pending for the next poll.
+            self.dirty |= observed;
+            return;
+        }
         if observed || self.fed_plan_revision != Some(self.output.revision()) {
             let plan = self.output.plan().clone();
             if let Some(engine) = &mut self.engine {
                 match engine.set_output_plan(plan.clone()) {
                     Ok(SubmitStatus::Accepted) => {}
-                    Ok(status) => self.rejection(format!("output plan submission {status:?}")),
-                    Err(error) => self.rejection(error),
+                    Ok(SubmitStatus::Closing | SubmitStatus::NotReady) => {
+                        self.dirty |= observed;
+                        return;
+                    }
+                    Ok(status) => {
+                        self.rejection(format!("output plan submission {status:?}"));
+                        return;
+                    }
+                    Err(error) => {
+                        self.rejection(error);
+                        return;
+                    }
                 }
             }
             if let Some(target) = plan.target()
@@ -2797,7 +3291,7 @@ impl CaptureRuntime {
                 Command::Resume(attempt) => {
                     let state = engine.model().state_identity();
                     engine
-                        .resume(state, attempt)
+                        .resume_frame_generation(state, attempt)
                         .map_err(|error| error.to_string())?;
                 }
                 Command::Snapshot => {}
@@ -2849,6 +3343,8 @@ impl CaptureRuntime {
     }
 
     pub(crate) fn poll(&mut self) -> UiUpdate {
+        self.dirty |= self.ui.frame_generation_probe.poll();
+        self.dirty |= self.ui.rife_install.poll();
         let diagnostics_environment_changed = self.poll_diagnostic_environment();
         self.dirty |= diagnostics_environment_changed;
         let folder_dispatch = self
@@ -2868,7 +3364,9 @@ impl CaptureRuntime {
                 self.persistence.observe_opening(key);
                 self.report_cache.provenance.observe_opening(key);
             }
+            let previous_frame_generation = engine.frame_generation();
             engine.poll();
+            self.dirty |= previous_frame_generation != engine.frame_generation();
             if let Some(apply) = self.persistence.authorized_apply()
                 && !engine.has_user_apply_result_or_pending(apply)
             {
@@ -6122,6 +6620,183 @@ mod tests {
         }
     }
 
+    fn frame_generation_snapshot(runtime: &mut CaptureRuntime) -> serde_json::Value {
+        runtime.dirty = true;
+        let update = runtime.poll();
+        let snapshot = update
+            .ui_snapshot
+            .as_deref()
+            .or(runtime.ui.snapshot.as_deref())
+            .expect("frame generation projection published");
+        serde_json::to_value(&snapshot.frame_generation).unwrap()
+    }
+
+    #[test]
+    fn frame_generation_projection_gates_selection_on_install_and_gpu() {
+        let (mut runtime, drivers) = product_runtime();
+        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
+        let _driver = complete_profile_source(&mut runtime, &drivers, initial, None);
+
+        // No check has run yet: rows stay neutral while the state is pending.
+        let snapshot = frame_generation_snapshot(&mut runtime);
+        let install = &snapshot["install"];
+        assert!(matches!(
+            install["state"].as_str().unwrap_or_default(),
+            "checking" | "available" | "installed"
+        ));
+        for row in snapshot["rows"].as_array().unwrap() {
+            assert_eq!(row["gpuName"], serde_json::Value::Null);
+        }
+
+        // A deterministic test install with a missing GPU disables both
+        // multipliers with the GPU's typed reason; Off stays actionable.
+        runtime.ui.rife_install.snapshot = Some(RifeInstallSnapshot {
+            downloadable: true,
+            install: Ok(Some(rife_install::fixture_install())),
+        });
+        runtime.ui.frame_generation_probe.result =
+            Some(Err(FrameGenerationUnavailable::MissingGpu));
+        let snapshot = frame_generation_snapshot(&mut runtime);
+        for row in snapshot["rows"].as_array().unwrap() {
+            if row["mode"] == "off" {
+                assert!(row["enabled"].as_bool().unwrap());
+                continue;
+            }
+            assert_eq!(row["unavailable"], "missing_gpu", "{row}");
+            assert!(!row["enabled"].as_bool().unwrap());
+        }
+
+        // A missing install disables both multipliers with the same typed
+        // reason, independently of any GPU state.
+        runtime.ui.rife_install.snapshot = Some(RifeInstallSnapshot {
+            downloadable: true,
+            install: Ok(None),
+        });
+        let snapshot = frame_generation_snapshot(&mut runtime);
+        for row in snapshot["rows"].as_array().unwrap() {
+            if row["mode"] == "off" {
+                assert!(row["enabled"].as_bool().unwrap());
+                continue;
+            }
+            assert_eq!(row["unavailable"], "missing_install", "{row}");
+            assert!(!row["enabled"].as_bool().unwrap());
+        }
+
+        // While the RIFE check is pending, both multipliers stay disabled and
+        // neutral without a reason, while Off remains actionable.
+        runtime.ui.rife_install.snapshot = Some(RifeInstallSnapshot {
+            downloadable: true,
+            install: Ok(Some(rife_install::fixture_install())),
+        });
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        runtime.ui.rife_install.worker = Some(RifeInstallWorker {
+            installing: false,
+            result: std::thread::spawn(move || {
+                let _ = blocked.recv();
+                RifeInstallSnapshot {
+                    downloadable: true,
+                    install: Ok(None),
+                }
+            }),
+        });
+        let snapshot = frame_generation_snapshot(&mut runtime);
+        assert_eq!(snapshot["install"]["state"], "checking");
+        for row in snapshot["rows"].as_array().unwrap() {
+            if row["mode"] == "off" {
+                assert!(row["enabled"].as_bool().unwrap());
+                continue;
+            }
+            assert_eq!(row["unavailable"], serde_json::Value::Null, "{row}");
+            assert!(!row["enabled"].as_bool().unwrap(), "{row}");
+        }
+        release.send(()).unwrap();
+        runtime
+            .ui
+            .rife_install
+            .worker
+            .take()
+            .unwrap()
+            .result
+            .join()
+            .unwrap();
+
+        // The same neutral disabled state holds while the GPU probe is
+        // pending, even if a previous result was retained.
+        runtime.ui.rife_install.snapshot = Some(RifeInstallSnapshot {
+            downloadable: true,
+            install: Ok(Some(rife_install::fixture_install())),
+        });
+        runtime.ui.frame_generation_probe.result =
+            Some(Err(FrameGenerationUnavailable::AmbiguousGpu));
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        runtime.ui.frame_generation_probe.worker = Some(std::thread::spawn(
+            move || -> Result<GpuInventory, FrameGenerationUnavailable> {
+                let _ = blocked.recv();
+                Ok(GpuInventory::default())
+            },
+        ));
+        let snapshot = frame_generation_snapshot(&mut runtime);
+        assert_eq!(snapshot["probing"], true);
+        for row in snapshot["rows"].as_array().unwrap() {
+            if row["mode"] == "off" {
+                assert!(row["enabled"].as_bool().unwrap());
+                continue;
+            }
+            assert_eq!(row["unavailable"], serde_json::Value::Null, "{row}");
+            assert!(!row["enabled"].as_bool().unwrap(), "{row}");
+        }
+        release.send(()).unwrap();
+        runtime
+            .ui
+            .frame_generation_probe
+            .worker
+            .take()
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+
+        cleanup(&mut runtime);
+    }
+
+    #[test]
+    fn frame_generation_corrupt_rife_cache_is_unavailable_with_recovery() {
+        let (mut runtime, drivers) = product_runtime();
+        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
+        let _driver = complete_profile_source(&mut runtime, &drivers, initial, None);
+        runtime.ui.rife_install.snapshot = Some(RifeInstallSnapshot {
+            downloadable: true,
+            install: Err(rife_load_failure(
+                &rife_install::RifeInstallError::Integrity("flownet.bin"),
+            )),
+        });
+        assert!(!runtime.ui.rife_install.can_install());
+        let snapshot = frame_generation_snapshot(&mut runtime);
+        let install = &snapshot["install"];
+        assert_eq!(install["state"], "unavailable");
+        let error = install["error"]
+            .as_str()
+            .expect("recovery message projected");
+        assert!(
+            error.contains("RIFE integrity verification failed: flownet.bin"),
+            "{error}"
+        );
+        assert!(error.contains("Remove the RIFE cache"), "{error}");
+        assert!(
+            error.contains("reopen the Frame generation page"),
+            "{error}"
+        );
+        for row in snapshot["rows"].as_array().unwrap() {
+            if row["mode"] == "off" {
+                assert!(row["enabled"].as_bool().unwrap());
+                continue;
+            }
+            assert_eq!(row["unavailable"], "invalid_install", "{row}");
+            assert!(!row["enabled"].as_bool().unwrap());
+        }
+        cleanup(&mut runtime);
+    }
+
     fn observed_sink(
         name: &str,
         serial: u64,
@@ -6180,6 +6855,71 @@ mod tests {
             runtime.persistence.preferences().output,
             PersistentOutputChoice::Auto
         );
+    }
+
+    #[test]
+    fn frame_generation_reopen_defers_catalogue_route_without_losing_it() {
+        let (mut runtime, drivers) = product_runtime();
+        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
+        let first = complete_profile_source(&mut runtime, &drivers, initial, None);
+        let engine = runtime.engine.as_mut().unwrap();
+        let frozen_output = engine.output_plan().clone();
+        let active = engine.model().active().unwrap();
+        let plan = crate::media::frame_generation::fixture_plan(
+            crate::media::frame_generation::FrameGenerationMode::Twice,
+            active
+                .applied()
+                .settings()
+                .video
+                .resolved_mode()
+                .unwrap()
+                .rate,
+        );
+        engine
+            .set_frame_generation(engine.model().state_identity(), Some(plan))
+            .unwrap();
+
+        let speakers = observed_sink("speakers", 5, 1);
+        runtime.output.observe(
+            Ok(crate::domain::output::SinkCatalog {
+                revision: 3,
+                default_sink: Some(speakers.target.identity.clone()),
+                sinks: vec![speakers],
+            }),
+            false,
+        );
+        let wanted = runtime.output.plan().clone();
+        runtime.pump_output();
+        let deferred_revision = runtime.fed_plan_revision;
+        let deferred_output = runtime.engine.as_ref().unwrap().output_plan().clone();
+
+        let update = runtime.poll();
+        let second = complete_profile_source(&mut runtime, &drivers, update, Some(first));
+        runtime.pump_output();
+        let applied_revision = runtime.fed_plan_revision;
+        let applied_output = runtime.engine.as_ref().unwrap().output_plan().clone();
+
+        // Keep the fake receivers alive until the release barrier has joined
+        // the replacement owner, even when a route assertion fails.
+        cleanup(&mut runtime);
+        second
+            .destroyed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("replacement owner must complete backend shutdown");
+        assert_eq!(
+            second.destroyed.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        );
+        assert!(
+            drivers.try_recv().is_err(),
+            "close must not open another owner"
+        );
+
+        assert_ne!(wanted, frozen_output);
+        assert_ne!(deferred_revision, Some(wanted.revision()));
+        assert_eq!(deferred_output, frozen_output);
+        assert_eq!(applied_revision, Some(wanted.revision()));
+        assert_eq!(applied_output, wanted);
     }
 
     #[test]

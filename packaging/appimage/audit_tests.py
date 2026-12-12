@@ -349,5 +349,77 @@ class MediaProgramClosureTests(unittest.TestCase):
         self.assertTrue(any('library search path absent' in warning for warning in warnings))
 
 
+class RifeHelperTrustTests(unittest.TestCase):
+    TRUST = {'url': 'https://example.test/furami-rife-helper',
+             'bytes': 4608,
+             'sha256': '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / 'squashfs-root'
+        self.root.mkdir()
+
+    def apprun(self, body):
+        script = self.root / 'AppRun'
+        script.write_text('#!/bin/sh\n' + body)
+        script.chmod(0o755)
+        return script
+
+    def test_probe_reads_numeric_trust_from_headless_executable_without_embedded_literal(self):
+        script = self.apprun(
+            'if [ -n "${FURAMI_PARENT_SECRET:-}" ] || [ -n "${HOME:-}" ] || [ -n "${LD_PRELOAD:-}" ]; then\n'
+            '    printf "UNRELATED-STDOUT-MARKER"\n'
+            '    exit 9\n'
+            'fi\n'
+            'bytes=$((4096 + 512))\n'
+            'printf \'{"url":"%s","bytes":%s,"sha256":"%s"}\\n\' "'
+            + self.TRUST['url'] + '" "$bytes" "' + self.TRUST['sha256'] + '"\n')
+        self.assertNotIn(str(self.TRUST['bytes']).encode('ascii'), script.read_bytes())
+        with patch.dict('os.environ', {'FURAMI_PARENT_SECRET': 'parent-marker',
+                                       'LD_PRELOAD': '/nonexistent/loader.so'}, clear=True):
+            audit.verify_rife_helper_trust(self.root, self.TRUST)
+
+    def test_probe_rejects_altered_size_or_sha(self):
+        for key in ('bytes', 'sha256'):
+            value = self.TRUST[key]
+            altered = value + 1 if key == 'bytes' else value[:-1] + '0'
+            with self.subTest(key=key):
+                altered_bytes = str(altered) if key == 'bytes' else self.TRUST['bytes']
+                altered_sha = self.TRUST['sha256'] if key == 'bytes' else altered
+                self.apprun(
+                    'printf \'{"url":"%s","bytes":%s,"sha256":"%s"}\\n\' "'
+                    + self.TRUST['url'] + '" "' + str(altered_bytes) + '" "' + altered_sha + '"\n')
+                with self.assertRaisesRegex(ValueError, 'trust differs from build receipt: ' + key):
+                    audit.verify_rife_helper_trust(self.root, self.TRUST)
+
+    def test_probe_reports_nonzero_status_without_unrelated_stdout(self):
+        self.apprun('printf "UNRELATED-STDOUT-MARKER"\nexit 7\n')
+        with self.assertRaisesRegex(ValueError, 'probe exited 7') as raised:
+            audit.rife_helper_trust(self.root)
+        self.assertNotIn('UNRELATED-STDOUT-MARKER', str(raised.exception))
+
+    def test_probe_rejects_missing_or_malformed_output_without_echoing_stdout(self):
+        cases = (
+            ('', 'malformed output'),
+            ('printf "UNRELATED-STDOUT-MARKER"; exit 0\n', 'malformed output'),
+            ('printf \'{"url":"%s","bytes":true,"sha256":"%s"}\\n\' "' + self.TRUST['url'] + '" "'
+             + self.TRUST['sha256'] + '"\n', 'malformed trust values'),
+            ('printf \'{"url":"%s","bytes":"%s","sha256":"%s"}\\n\' "' + self.TRUST['url'] + '" "'
+             + str(self.TRUST['bytes']) + '" "' + self.TRUST['sha256'] + '"\n', 'malformed trust values'),
+            ('printf \'{"url":"%s","bytes":%s,"sha256":"%s","extra":1}\\n\' "' + self.TRUST['url'] + '" "'
+             + str(self.TRUST['bytes']) + '" "' + self.TRUST['sha256'] + '"\n', 'malformed trust values'),
+            ('printf \'{"url":"%s","url":"%s","bytes":%s,"sha256":"%s"}\\n\' "' + self.TRUST['url'] + '" "'
+             + self.TRUST['url'] + '" "' + str(self.TRUST['bytes']) + '" "' + self.TRUST['sha256'] + '"\n',
+             'malformed output'),
+        )
+        for body, message in cases:
+            with self.subTest(body=body):
+                self.apprun(body)
+                with self.assertRaisesRegex(ValueError, message) as raised:
+                    audit.rife_helper_trust(self.root)
+                self.assertNotIn('UNRELATED-STDOUT-MARKER', str(raised.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -48,7 +48,7 @@ def collect_evidence(out, destination, commit):
     if destination.is_symlink() or (destination.exists() and any(destination.iterdir())):
         raise ValueError('evidence upload root must be empty and not a symlink')
     paths = ('provenance.json', 'app/build-inputs.json', 'app/first/evidence/container-command.json',
-             'reproducibility.json', 'release/release-ready.json', 'audit/audit.json')
+             'rife/trust.json', 'reproducibility.json', 'release/release-ready.json', 'audit/audit.json')
     log_paths = ('app/first/build.log',)
     logs = []
     selected = []
@@ -104,6 +104,15 @@ def build(args):
     version = tomllib.loads((REPO / 'Cargo.toml').read_text())['package']['version']
     if args.version and args.version != version:
         raise ValueError(f'version {args.version} differs from Cargo version {version}')
+    release_tag = args.release_tag
+    if release_tag:
+        if release_tag != f'v{version}':
+            raise ValueError('RIFE helper requires the exact Cargo release tag')
+        if subprocess.check_output(['git', 'status', '--porcelain', '--', 'packaging/rife'], cwd=REPO):
+            raise ValueError('RIFE release helper recipe differs from the checked-out commit')
+        if subprocess.check_output(['git', 'rev-list', '-n1', f'refs/tags/{release_tag}'], cwd=REPO) != \
+                subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO):
+            raise ValueError('RIFE release tag does not point to this checkout')
     if not 1 <= args.jobs <= 4:
         raise ValueError('jobs must be 1..4')
     for tool in ('podman', 'readelf'):
@@ -151,13 +160,31 @@ def build(args):
         entry = stack['sources'][name]
         sources_recipe.obtain(entry, caches['media'], True)
     app = out / 'app'
-    subprocess.run([sys.executable, str(HERE / 'build-app.py'), '--media-output', str(media), '--output', str(app), '--source-cache', str(caches['app'])], check=True)
+    app_command = [sys.executable, str(HERE / 'build-app.py'), '--media-output', str(media),
+                   '--output', str(app), '--source-cache', str(caches['app'])]
+    helper = None
+    if release_tag:
+        rife = module(HERE / 'rife_asset.py', 'furami_rife_asset')
+        rife_cache = caches['app'] / 'rife'
+        provider = app_recipe.build_rife_helper(media, out / 'rife', caches['app'], rife_cache, stack)
+        binary = provider / 'furami-rife-helper'
+        trust = rife.identity(binary, version)
+        materials = out / 'rife' / rife.MATERIALS
+        rife.create_materials(materials, provider, rife_cache, stack['source_date_epoch'])
+        trust_path = out / 'rife' / 'trust.json'
+        sources_recipe.dump(trust_path, trust)
+        helper = {'binary': str(binary), 'materials': str(materials), 'trust': trust,
+                  'materials_sha256': stage_recipe.digest(materials)}
+        app_command += ['--rife-helper-trust', str(trust_path)]
+    subprocess.run(app_command, check=True)
     stage = out / 'stage'
     provenance = {'schema': 1, 'media': str(media), 'app': str(app), 'runtime': str(runtime), 'stage': str(stage),
                   'version': version, 'source_caches': {key: str(value) for key, value in caches.items()},
                   'recipe_sha256': {str(path.relative_to(REPO)): stage_recipe.digest(path)
                                     for path in sorted(HERE.iterdir())
                                     if path.is_file() and path.suffix in ('.py', '.json', '.sh')}}
+    if helper:
+        provenance['rife_helper'] = helper
     sources_recipe.dump(out / 'provenance.json', provenance)
     subprocess.run([sys.executable, str(HERE / 'stage.py'), '--media-output', str(media), '--app-build', str(app),
                     '--runtime-build', str(runtime), '--media-source-cache', str(caches['media']), '--output', str(stage),
@@ -199,6 +226,20 @@ def finalize(out, provenance, audited_result, image, caches, acquire_sources):
              'material_policy': sources['material_policy'],
              'reasons': sorted(set(reasons)), 'source_acquisition_requested': acquire_sources,
              'scope': 'source/license completeness gate, not legal opinion or GUI portability certification'}
+    if 'rife_helper' in provenance:
+        rife = module(HERE / 'rife_asset.py', 'furami_finalization_rife_asset')
+        helper = provenance['rife_helper']
+        binary, materials = Path(helper['binary']), Path(helper['materials'])
+        version = provenance['version']
+        trust = rife.identity(binary, version)
+        app_manifest = json.loads((Path(provenance['app']) / 'manifest.json').read_text())
+        if (trust != helper['trust'] or trust != app_manifest.get('rife_helper')
+                or stage_recipe.digest(materials) != helper['materials_sha256']):
+            raise ValueError('RIFE helper or materials changed since application build')
+        rife.verify_materials(materials)
+        shutil.copyfile(binary, release / rife.name(version))
+        shutil.copyfile(materials, release / rife.MATERIALS)
+        ready['rife_helper'] = {**trust, 'materials_sha256': helper['materials_sha256']}
     sources_recipe.dump(release / 'release-ready.json', ready)
     sums = ''.join(f'{stage_recipe.digest(path)}  {path.name}\n' for path in sorted(release.iterdir()) if path.is_file())
     (release / 'SHA256SUMS').write_text(sums)
@@ -384,6 +425,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--version')
+    parser.add_argument('--release-tag', help='exact checked-out release tag; builds and pins its external RIFE asset')
     parser.add_argument('--media-output', type=Path)
     parser.add_argument('--runtime-build', type=Path)
     parser.add_argument('--source-cache', type=Path)
@@ -397,6 +439,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     try:
         if args.reassemble_from:
+            if args.release_tag:
+                parser.error('--release-tag is only valid for a fresh build')
             reassemble(args.reassemble_from, args.output, args.acquire_sources)
         else:
             build(args)

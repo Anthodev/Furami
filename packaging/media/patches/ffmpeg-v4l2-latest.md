@@ -1,6 +1,7 @@
 # Private FFmpeg V4L2 "latest frame" patch
 
-`ffmpeg-v4l2-latest.patch` modifies FFmpeg's `libavdevice/v4l2.c` to prefer recent completed frames. The bundled recipe currently targets FFmpeg 8.1.4. Read this note before updating that recipe or porting the patch.
+`ffmpeg-v4l2-latest.patch` modifies FFmpeg's `libavdevice/v4l2.c` to prefer recent completed frames. The bundled recipe currently targets FFmpeg 9.1. Read this note before updating that recipe or porting the patch.
+
 
 ## What it is (and is not)
 
@@ -49,4 +50,4 @@ Before removing the private option and patch, verify that the pinned upstream im
 
 ## Proof boundary
 
-The actual-library probes use a synthetic kernel adapter and do not open a physical V4L2 device, display or audio route. Native AppImage smoke separately exercises rendering, pause/resume and shutdown. The user previously reported successful tests of the 8.1.2-based patch on both the affected laptop and the local desktop. That is qualitative acceptance of the earlier build, not qualification of 8.1.4.
+The actual-library probes use a synthetic kernel adapter and do not open a physical V4L2 device, display or audio route. Native AppImage smoke separately exercises rendering, pause/resume and shutdown. The user previously reported successful tests of the 8.1.2-based patch on both the affected laptop and the local desktop. That is qualitative acceptance of the earlier build, not qualification of the current 9.1 recipe.

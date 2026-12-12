@@ -130,8 +130,9 @@ class CandidateTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         repo = root / 'recipe'
+        # The default fixture models the historical candidate without an external helper.
         shutil.copytree(ORIGINAL_REPO / 'packaging', repo / 'packaging',
-                        ignore=shutil.ignore_patterns('__pycache__'))
+                        ignore=shutil.ignore_patterns('__pycache__', 'rife'))
         shutil.copytree(ORIGINAL_REPO / 'scripts', repo / 'scripts',
                         ignore=shutil.ignore_patterns('__pycache__'))
         (repo / 'Cargo.toml').write_text('[package]\nname="furami"\nversion="0.1.0-rc.1"\n')
@@ -152,6 +153,74 @@ class CandidateTests(unittest.TestCase):
         patcher = patch.object(publisher, 'REPO', repo)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    @unittest.skipUnless(
+        os.environ.get('FURAMI_RUN_RIFE_TESTS') == '1',
+        'manual-only RIFE helper publication test; set FURAMI_RUN_RIFE_TESTS=1',
+    )
+    def test_tagged_helper_is_a_separate_checksummed_upload_with_verified_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            root = parent / 'candidate'
+            version = '0.1.0-rc.1'
+            fixture(root, version=version)
+            recipe = publisher.REPO / 'packaging/rife'
+            recipe.mkdir()
+            (publisher.REPO / 'LICENSE').write_text('test Furami license')
+            cache = parent / 'cache'
+            cache.mkdir()
+            provider = parent / 'provider'
+            licenses = provider / 'licenses'
+            licenses.mkdir(parents=True)
+            entries = {'rife/LICENSE': b'RIFE license'}
+            for label in ('glslang', 'ncnn'):
+                buffer = io.BytesIO()
+                content = f'{label} license'.encode()
+                (licenses / f'{label}.txt').write_bytes(content)
+                with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+                    info = tarfile.TarInfo(f'{label}-commit/LICENSE.txt')
+                    info.size = len(content)
+                    archive.addfile(info, io.BytesIO(content))
+                entries[f'{label}.tar.gz'] = buffer.getvalue()
+            (licenses / 'furami.txt').write_bytes((publisher.REPO / 'LICENSE').read_bytes())
+            (licenses / 'rife-ncnn-vulkan.txt').write_bytes(entries['rife/LICENSE'])
+            lock = []
+            for path, content in entries.items():
+                digest = hashlib.sha256(content).hexdigest()
+                (cache / digest).write_bytes(content)
+                lock.append(f'{digest} {path} https://example.invalid/{path}\n')
+            for directory in (recipe, provider):
+                (directory / 'sources.lock').write_text(''.join(lock))
+            helper = publisher.rife_asset_module()
+            for filename in helper.RECIPE_FILES:
+                if filename != 'sources.lock':
+                    (recipe / filename).write_text(f'fixture source: {filename}\n')
+            elf = root / helper.name(version)
+            # Minimal synthetic ELF header; never executed.
+            elf.write_bytes(b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\0\x3e\0' + bytes(44))
+            materials = root / helper.MATERIALS
+            helper.create_materials(materials, provider, cache, 1)
+            trust = {**helper.identity(elf, version), 'materials_sha256': publisher.digest(materials)}
+            ready = root / 'release-ready.json'
+            ready.write_text(json.dumps({**json.loads(ready.read_text()), 'rife_helper': trust}))
+            image = root / f'Furami-v{version}-Linux-x64.AppImage'
+            (root / 'manifest.json').write_text(json.dumps({
+                'external_rife_helper': trust, 'image': {'sha256': publisher.digest(image)}}))
+            sums(root)
+            output = parent / 'public'
+            output.mkdir()
+            verified = publisher.verify_candidate(root, version, require_reproducibility=True,
+                                                  require_rife_helper=True)
+            assets = publisher.prepare_public_assets(verified, version, output)
+            self.assertIn(elf, assets)
+            self.assertIn(f'{publisher.digest(elf)}  {elf.name}', (output / 'SHA256SUMS').read_text())
+            members = inspect_materials_tar(next(path for path in assets if path.name.endswith('-materials.tar')))
+            self.assertIn(helper.MATERIALS, members)
+            self.assertNotIn(elf.name, members)
+            elf.write_bytes(elf.read_bytes() + b'changed')
+            sums(root)
+            with self.assertRaisesRegex(publisher.CandidatePublicationError, 'does not bind'):
+                publisher.verify_candidate(root, version, require_reproducibility=True, require_rife_helper=True)
 
     def test_both_successful_receipt_statuses(self):
         for variance in (False, True):

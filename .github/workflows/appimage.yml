@@ -90,7 +90,7 @@ jobs:
           extra=()
           if [ "${{ inputs.verify_reproducibility }}" = "true" ]; then extra+=(--require-reproducibility); fi
           python3 scripts/publish_candidate.py --check-only "${extra[@]}" \
-            --event-name push --tag "v$APP_VERSION" --candidate "$RUNNER_TEMP/appimage-out/release"
+            --event-name "$GITHUB_EVENT_NAME" --tag "v$APP_VERSION" --candidate "$RUNNER_TEMP/appimage-out/release"
 
       - name: Collect candidate build evidence
         if: always()
@@ -206,11 +206,12 @@ jobs:
           python3 -m unittest discover -s packaging/media -p build_tests.py
           python3 -m unittest discover -s packaging/appimage-runtime -p build_tests.py
 
-      - name: Build release AppImage (single build)
+      - name: Build helper and release AppImage (single build)
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: >
           python3 packaging/appimage/build.py
+          --release-tag "$RELEASE_TAG"
           --version "${RELEASE_TAG#v}"
           --output "$RUNNER_TEMP/appimage-out"
           --acquire-sources
@@ -219,7 +220,7 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python3 scripts/publish_candidate.py --check-only \
+          python3 scripts/publish_candidate.py --check-only --require-rife-helper \
             --event-name push --tag "$RELEASE_TAG" --candidate "$RUNNER_TEMP/appimage-out/release"
 
       - name: Summarize failure blockers

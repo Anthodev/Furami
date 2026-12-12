@@ -12,6 +12,7 @@ use crate::domain::{
         TreatmentConfirmation, TreatmentPass, ValidationKey, ValidationRequest,
     },
 };
+use crate::media::frame_generation::{FrameGenerationPlan, FrameGenerationStatus};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SubmitFailure {
@@ -101,6 +102,15 @@ pub enum SubmitStatus {
     CapacityExceeded,
 }
 
+/// Frozen playback state and options for one opening owner attempt.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionOpenOptions {
+    pub gain: PlaybackGain,
+    pub playback: InitialPlayback,
+    pub output: OutputPlan,
+    pub frame_generation: Option<FrameGenerationPlan>,
+}
+
 pub trait SessionRunner {
     type Prepared;
     type PreparedTreatments;
@@ -114,9 +124,7 @@ pub trait SessionRunner {
         key: AttemptKey,
         prepared: Self::Prepared,
         treatments: Self::PreparedTreatments,
-        gain: PlaybackGain,
-        playback: InitialPlayback,
-        output: OutputPlan,
+        options: SessionOpenOptions,
     ) -> Result<(), StartFailure>;
     fn stop(&mut self, attempt: AttemptId, reason: StopReason) -> StopSubmission;
     /// Terminal acknowledgement/failure must precede coalesced readiness.
@@ -212,6 +220,10 @@ pub enum SessionEvent {
     TreatmentFault {
         key: TreatmentAttemptKey,
         failure: Box<TreatmentFailure>,
+    },
+    FrameGeneration {
+        key: TreatmentAttemptKey,
+        status: FrameGenerationStatus,
     },
     OpenVerified {
         key: AttemptKey,

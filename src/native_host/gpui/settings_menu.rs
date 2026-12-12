@@ -15,6 +15,7 @@ use super::{
     companion_view::CompanionView,
     controls::{self, Activate, Activation, HitRegions, LabelVariant},
     device_settings::{self, DeviceSettings, Page as DevicePage},
+    frame_generation::{self, FrameGenerationPage},
     playback_menu::{self, MenuInputs, PlaybackMenu},
     preferences_page::{self, PreferencesPage},
     top_chrome::FocusTarget,
@@ -25,6 +26,7 @@ pub(super) enum Section {
     Root,
     Index,
     Capture,
+    FrameGeneration,
     Audio,
     Preferences,
 }
@@ -35,6 +37,7 @@ impl Section {
             Self::Root => "menu",
             Self::Index => "menu-settings",
             Self::Capture => "menu-capture",
+            Self::FrameGeneration => "menu-framegen",
             Self::Audio => "menu-audio",
             Self::Preferences => "menu-preferences",
         }
@@ -45,6 +48,7 @@ impl Section {
             "menu" => Self::Root,
             "menu-settings" => Self::Index,
             "menu-capture" => Self::Capture,
+            "menu-framegen" => Self::FrameGeneration,
             "menu-audio" => Self::Audio,
             "menu-preferences" => Self::Preferences,
             _ => return None,
@@ -71,6 +75,7 @@ impl Section {
             Self::Root => "Capture",
             Self::Index => "Settings",
             Self::Capture => "Capture — format",
+            Self::FrameGeneration => "Frame generation",
             Self::Audio => "Audio",
             Self::Preferences => "Preferences",
         }
@@ -82,9 +87,10 @@ pub(super) type Navigate = Rc<dyn Fn(Section, Activation, &mut Window, &mut App)
 pub(super) struct SettingsMenu {
     popup: Option<Popup>,
     back: FocusHandle,
-    entries: [FocusHandle; 3],
+    entries: [FocusHandle; 4],
     playback: PlaybackMenu,
     devices: DeviceSettings,
+    frame_generation: FrameGenerationPage,
     preferences: PreferencesPage,
 }
 
@@ -96,6 +102,7 @@ impl SettingsMenu {
             entries: std::array::from_fn(|_| cx.focus_handle()),
             playback: PlaybackMenu::new(cx),
             devices: DeviceSettings::new(cx),
+            frame_generation: FrameGenerationPage::new(cx),
             preferences: PreferencesPage::new(cx),
         }
     }
@@ -118,6 +125,13 @@ impl SettingsMenu {
                 device_page(section),
                 cx,
             )),
+            Section::FrameGeneration => {
+                targets.extend(frame_generation::focus_targets(
+                    &self.frame_generation,
+                    state,
+                    cx,
+                ));
+            }
             Section::Preferences => targets.extend(self.preferences.focus_targets(state)),
             Section::Root => unreachable!(),
         }
@@ -128,6 +142,7 @@ impl SettingsMenu {
         if self.popup != popup {
             self.popup = popup;
             self.devices.close_open_choice();
+            self.frame_generation.close_choice();
             self.preferences.reset_disclosure();
         }
     }
@@ -155,6 +170,11 @@ impl SettingsMenu {
             .into_any_element();
         }
         let snapshot = state.borrow().view.snapshot.clone();
+        if section != Section::FrameGeneration {
+            self.frame_generation.close_choice();
+        } else {
+            self.devices.close_open_choice();
+        }
         let body = match section {
             Section::Index => self.index(snapshot.as_deref(), regions, navigate),
             Section::Capture | Section::Audio => device_settings::paint(
@@ -165,6 +185,13 @@ impl SettingsMenu {
                 regions,
                 cx,
             ),
+            Section::FrameGeneration => div().child(frame_generation::paint(
+                &self.frame_generation,
+                state,
+                popup,
+                regions,
+                cx,
+            )),
             Section::Preferences => div().child(preferences_page::paint(
                 &self.preferences,
                 state,
@@ -220,6 +247,9 @@ impl SettingsMenu {
             });
         let preferences =
             snapshot.map_or("—", |snapshot| nonempty(&snapshot.settings.status, "—"));
+        let frame_generation = snapshot.map_or("—", |snapshot| {
+            snapshot.frame_generation.requested.label()
+        });
         let rows = [
             (
                 Section::Capture,
@@ -228,6 +258,14 @@ impl SettingsMenu {
                 "Capture settings",
                 "camera",
                 capture,
+            ),
+            (
+                Section::FrameGeneration,
+                "settingsFrameGenerationEntry",
+                "Frame generation",
+                "Frame generation settings",
+                "device-desktop",
+                frame_generation,
             ),
             (
                 Section::Audio,
@@ -320,14 +358,20 @@ impl HostState {
         self.chrome.open_popup(section.invoker(), now);
         self.redraw = true;
         self.settings_refresh_due = None;
-        if matches!(section, Section::Capture | Section::Audio)
-            && self
-                .chrome
-                .popup()
-                .is_some_and(|popup| popup.invoker == section.invoker())
-        {
+        let opened = self
+            .chrome
+            .popup()
+            .is_some_and(|popup| popup.invoker == section.invoker());
+        if !opened {
+            return;
+        }
+        if matches!(section, Section::Capture | Section::Audio) {
             self.settings_refresh_due = Some(now + std::time::Duration::from_secs(2));
             let update = self.runtime.refresh_catalogs();
+            self.consume(update);
+        } else if section == Section::FrameGeneration {
+            // The runtime checks Vulkan and the local install off-thread.
+            let update = self.runtime.request_frame_generation_probe();
             self.consume(update);
         }
     }
@@ -356,4 +400,62 @@ pub(super) fn to_section(navigate: &Navigate, section: Section) -> Activate {
 
 fn nonempty<'a>(text: &'a str, fallback: &'a str) -> &'a str {
     if text.is_empty() { fallback } else { text }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECTIONS: [Section; 6] = [
+        Section::Root,
+        Section::Index,
+        Section::Capture,
+        Section::FrameGeneration,
+        Section::Audio,
+        Section::Preferences,
+    ];
+
+    #[test]
+    fn frame_generation_section_navigates_from_between_capture_and_audio() {
+        let section = Section::FrameGeneration;
+        assert_eq!(
+            Section::from_popup(Popup {
+                epoch: 3,
+                invoker: section.invoker(),
+            }),
+            Some(section)
+        );
+        assert_eq!(section.back(), Section::Index);
+        assert_eq!(section.title(), "Frame generation");
+        // Settings pages share the wider body; only Root and Index are narrow.
+        assert_eq!(section.width(), Section::Capture.width());
+        assert_eq!(SECTIONS[2], Section::Capture);
+        assert_eq!(SECTIONS[3], Section::FrameGeneration);
+        assert_eq!(SECTIONS[4], Section::Audio);
+    }
+
+    #[test]
+    fn every_settings_section_keeps_a_distinct_invoker() {
+        for (index, section) in SECTIONS.iter().enumerate() {
+            assert_eq!(
+                Section::from_popup(Popup {
+                    epoch: 1,
+                    invoker: section.invoker(),
+                }),
+                Some(*section)
+            );
+            assert!(
+                SECTIONS[..index]
+                    .iter()
+                    .all(|other| other.invoker() != section.invoker())
+            );
+        }
+        assert_eq!(
+            Section::from_popup(Popup {
+                epoch: 1,
+                invoker: "menu-unknown",
+            }),
+            None
+        );
+    }
 }

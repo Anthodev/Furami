@@ -2,18 +2,22 @@
 
 use crate::domain::{
     capture::{
-        AudioAvailability, AudioEpoch, AudioSelection, AudioSilence, LossEvidence, PlaybackGain,
-        RecoveryObservation, RecoveryWatchTarget, SelectionToken, SourcePresence, WatchStamp,
+        AudioAvailability, AudioEpoch, AudioSelection, AudioSilence, CaptureMode, DeviceIdentity,
+        LossEvidence, PlaybackGain, RecoveryObservation, RecoveryWatchTarget, SelectionToken,
+        SourcePresence, WatchStamp,
     },
     failure::{ApplyFailure, Cause, FailureCategory, LifecycleFailure, Stage, ValidationLayer},
     output::{OutputPlan, OutputRevision, OutputSilence},
     state::{
         AppliedSettings, ApplyAdmission, ApplyId, AttemptId, AttemptKey, AttemptPurpose,
-        CleanupStatus, CommandRejection, DraftRevision, DraftSettings, InitialPlayback,
-        ModelEffect, PlaybackState, ProductModel, ProductPhase, ReconnectAdmission, StateIdentity,
-        StopIntent, TreatmentAttemptKey, TreatmentConfirmation, TreatmentPass,
-        TreatmentRestoreRoute, ValidationRequest,
+        CleanupStatus, CommandRejection, DraftRevision, DraftSettings, EffectReopen,
+        InitialPlayback, ModelEffect, PlaybackState, ProductModel, ProductPhase,
+        ReconnectAdmission, StateIdentity, StopIntent, TreatmentAttemptKey, TreatmentConfirmation,
+        TreatmentPass, TreatmentRestoreRoute, ValidationKey, ValidationRequest,
     },
+};
+use crate::media::frame_generation::{
+    FrameGenerationMode, FrameGenerationPlan, FrameGenerationStatus, FrameGenerationUnavailable,
 };
 
 use super::diagnostic::{
@@ -21,8 +25,8 @@ use super::diagnostic::{
 };
 use super::ports::{
     AudioOutcome, DraftValidator, ImmediateIntent, OpenReadiness, OpenReceipt, SessionEvent,
-    SessionRunner, StartFailure, StopReason, StopSubmission, SubmitFailure, SubmitStatus,
-    ValidationOutcome,
+    SessionOpenOptions, SessionRunner, StartFailure, StopReason, StopSubmission, SubmitFailure,
+    SubmitStatus, ValidationOutcome,
 };
 
 // The model remains the sole transition authority. Each observed call runs once;
@@ -67,6 +71,10 @@ struct Lease {
     blocked: bool,
     watch: WatchStamp,
     playback: InitialPlayback,
+    frame_generation: Option<FrameGenerationPlan>,
+    frame_generation_status: FrameGenerationStatus,
+    frame_generation_fallback_attempted: bool,
+    starts_with_frozen_audio: bool,
     audio_epoch: Option<AudioEpoch>,
     last_audio_epoch: u64,
     audio_stamp: Option<WatchStamp>,
@@ -75,6 +83,39 @@ struct Lease {
     audio_attempted: Option<WatchStamp>,
     audio_terminal: bool,
     choice: Option<SelectionToken>,
+}
+
+/// Session binding for one resolved capture tuple and its exact physical route.
+struct FrameGenerationSource {
+    identity: DeviceIdentity,
+    node: (std::path::PathBuf, std::path::PathBuf),
+    tuple: CaptureMode,
+}
+impl FrameGenerationSource {
+    fn from_applied(applied: &AppliedSettings) -> Option<Self> {
+        let (node, usb) = applied.physical_node()?;
+        let video = &applied.settings().video;
+        Some(Self {
+            identity: video.identity.clone(),
+            node: (node.to_owned(), usb.to_owned()),
+            tuple: video.resolved_mode()?,
+        })
+    }
+
+    fn same_source(&self, request: &ValidationRequest) -> bool {
+        request.settings.video.identity == self.identity
+            && request.pinned_node.as_ref() == Some(&self.node)
+    }
+
+    fn matches(&self, request: &ValidationRequest) -> bool {
+        self.same_source(request) && request.settings.video.resolved_mode() == Some(self.tuple)
+    }
+}
+
+struct FrameGenerationOpening {
+    key: ValidationKey,
+    selected: Option<(FrameGenerationSource, FrameGenerationPlan)>,
+    frozen_audio: Option<(PlaybackGain, OutputPlan)>,
 }
 
 struct PreparedTreatmentApply<F> {
@@ -98,6 +139,9 @@ where
     validation: Option<ValidationRequest>,
     prepared: Option<(ValidationRequest, V::Prepared, R::PreparedTreatments)>,
     lease: Option<Lease>,
+    frame_generation_opening: Option<FrameGenerationOpening>,
+    retired_frame_generation: Option<FrameGenerationSource>,
+    frame_generation_notice: Option<FrameGenerationUnavailable>,
     audio: Option<AudioAvailability>,
     validator_shutdown: bool,
     installed_watch: Option<RecoveryWatchTarget>,
@@ -132,6 +176,9 @@ where
             validation: None,
             prepared: None,
             lease: None,
+            frame_generation_opening: None,
+            retired_frame_generation: None,
+            frame_generation_notice: None,
             audio: None,
             validator_shutdown: false,
             installed_watch: None,
@@ -181,6 +228,9 @@ where
                 .is_some_and(|lease| lease.stopping || lease.owner_stopped || lease.blocked)
         {
             return Ok(SubmitStatus::Closing);
+        }
+        if self.effect_audio_frozen() {
+            return Ok(SubmitStatus::NotReady);
         }
         if self.output_initialized
             && (plan.revision().get() < self.output.revision().get()
@@ -460,12 +510,177 @@ where
     }
     pub fn restart(&mut self, expected_state: StateIdentity) -> Result<ApplyId, CommandRejection> {
         self.check_drain()?;
+        let carry = self.carried_frame_generation();
         let (id, effect) = diagnostic_model!(self, Mutation::Admission, restart(expected_state))?;
+        if let Some(selected) = carry {
+            self.frame_generation_opening = Some(FrameGenerationOpening {
+                key: ValidationKey {
+                    apply: id,
+                    purpose: AttemptPurpose::Candidate,
+                },
+                selected: Some(selected),
+                frozen_audio: None,
+            });
+        }
         self.verified_applied = None;
         self.admitted_apply = None;
         self.drive(Some(effect))?;
         Ok(id)
     }
+    pub(crate) fn effect_capture(
+        &self,
+        expected: StateIdentity,
+    ) -> Result<&AppliedSettings, CommandRejection> {
+        self.check_drain()?;
+        let applied = self.model.effect_capture(expected)?;
+        let verified = self.lease.as_ref().is_some_and(|lease| {
+            Some(lease.key.attempt) == expected.attempt()
+                && lease.verified
+                && !lease.stopping
+                && !lease.owner_stopped
+                && !lease.blocked
+        });
+        if !verified {
+            return Err(CommandRejection::PlaybackUnavailable);
+        }
+        Ok(applied)
+    }
+
+    pub(crate) fn frame_generation(&self) -> (FrameGenerationMode, FrameGenerationStatus) {
+        if let Some(opening) = &self.frame_generation_opening
+            && self.model.pending_open_key() == Some(opening.key)
+        {
+            if let Some((_, plan)) = &opening.selected {
+                return (plan.mode(), FrameGenerationStatus::Starting);
+            }
+            return (
+                FrameGenerationMode::Off,
+                self.frame_generation_notice.map_or(
+                    FrameGenerationStatus::Off,
+                    FrameGenerationStatus::Unavailable,
+                ),
+            );
+        }
+        if let Some(lease) = &self.lease
+            && !lease.stopping
+            && !lease.owner_stopped
+            && !lease.blocked
+            && let Some(plan) = &lease.frame_generation
+        {
+            return (plan.mode(), lease.frame_generation_status);
+        }
+        if let Some(lease) = &self.lease
+            && lease.verified
+            && !lease.stopping
+            && !lease.owner_stopped
+            && !lease.blocked
+            && lease.frame_generation.is_some()
+        {
+            return (FrameGenerationMode::Off, FrameGenerationStatus::Off);
+        }
+        (
+            FrameGenerationMode::Off,
+            self.frame_generation_notice.map_or(
+                FrameGenerationStatus::Off,
+                FrameGenerationStatus::Unavailable,
+            ),
+        )
+    }
+
+    fn carried_frame_generation(&self) -> Option<(FrameGenerationSource, FrameGenerationPlan)> {
+        let applied = self.effect_capture(self.model.state_identity()).ok()?;
+        let lease = self.lease.as_ref()?;
+        if lease.frame_generation_status.reason().is_some() {
+            return None;
+        }
+        let plan = lease.frame_generation.as_ref()?;
+        Some((FrameGenerationSource::from_applied(applied)?, plan.clone()))
+    }
+
+    pub(crate) fn set_frame_generation(
+        &mut self,
+        expected: StateIdentity,
+        plan: Option<FrameGenerationPlan>,
+    ) -> Result<(), CommandRejection> {
+        let applied = self.effect_capture(expected)?;
+        let source = FrameGenerationSource::from_applied(applied)
+            .ok_or(CommandRejection::PlaybackUnavailable)?;
+        if plan
+            .as_ref()
+            .is_some_and(|plan| plan.input_rate() != source.tuple.rate)
+        {
+            return Err(CommandRejection::PlaybackUnavailable);
+        }
+        if self
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.frame_generation.as_ref())
+            == plan.as_ref()
+        {
+            if plan.is_none() {
+                self.frame_generation_notice = None;
+            }
+            return Ok(());
+        }
+        let reopen = if plan.is_some() {
+            EffectReopen::Enable
+        } else {
+            EffectReopen::Disable
+        };
+        self.reopen_frame_generation(expected, reopen, plan.map(|plan| (source, plan)), None)
+    }
+
+    fn reopen_frame_generation(
+        &mut self,
+        expected: StateIdentity,
+        reopen: EffectReopen,
+        selected: Option<(FrameGenerationSource, FrameGenerationPlan)>,
+        notice: Option<FrameGenerationUnavailable>,
+    ) -> Result<(), CommandRejection> {
+        let (id, effect) =
+            diagnostic_model!(self, Mutation::Admission, reopen_effect(expected, reopen))?;
+        let purpose = if reopen == EffectReopen::Enable {
+            AttemptPurpose::Candidate
+        } else {
+            AttemptPurpose::Restore
+        };
+        self.frame_generation_opening = Some(FrameGenerationOpening {
+            key: ValidationKey { apply: id, purpose },
+            selected,
+            frozen_audio: Some((self.gain, self.output.clone())),
+        });
+        self.frame_generation_notice = notice;
+        self.verified_applied = None;
+        self.admitted_apply = None;
+        self.drive(Some(effect))
+    }
+
+    fn restore_without_frame_generation(&mut self) {
+        let expected = self.model.state_identity();
+        if self.check_drain().is_err() || self.model.fault_effect_capture(expected).is_err() {
+            return;
+        }
+        let Some(lease) = self.lease.as_mut().filter(|lease| {
+            Some(lease.key.attempt) == expected.attempt()
+                && lease.verified
+                && !lease.stopping
+                && !lease.owner_stopped
+                && !lease.blocked
+                && !lease.frame_generation_fallback_attempted
+        }) else {
+            return;
+        };
+        let Some(reason) = lease.frame_generation_status.reason() else {
+            return;
+        };
+        if reason == FrameGenerationUnavailable::NativeProofLost {
+            return;
+        }
+        lease.frame_generation_fallback_attempted = true;
+        let _ =
+            self.reopen_frame_generation(expected, EffectReopen::FaultFallback, None, Some(reason));
+    }
+
     pub fn reconnect(
         &mut self,
         expected_state: StateIdentity,
@@ -504,13 +719,22 @@ where
             .active()
             .is_some_and(|active| active.playback() == PlaybackState::Paused)
         {
-            self.resume(self.model.state_identity(), attempt)?;
+            self.resume_frame_generation(self.model.state_identity(), attempt)?;
             return Ok(SubmitStatus::Accepted);
         }
         self.pause(attempt)
     }
     /// Explicit pause never resumes a Paused incumbent. Share the same typed
     /// guards and prepare → admit → observed transaction with the toggle route.
+    /// Resume a frozen frame-generation session with the same verified source.
+    pub(crate) fn resume_frame_generation(
+        &mut self,
+        expected_state: StateIdentity,
+        attempt: AttemptId,
+    ) -> Result<(), CommandRejection> {
+        self.resume(expected_state, attempt).map(|_| ())
+    }
+
     pub(crate) fn pause(&mut self, attempt: AttemptId) -> Result<SubmitStatus, CommandRejection> {
         self.check_playback()?;
         let request = self.model.prepare_pause(attempt)?;
@@ -534,8 +758,31 @@ where
         attempt: AttemptId,
     ) -> Result<ApplyId, CommandRejection> {
         self.check_playback()?;
-        let (id, effect) =
-            diagnostic_model!(self, Mutation::Admission, resume(expected_state, attempt))?;
+        let carry = self.carried_frame_generation();
+        if carry.is_none()
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.frame_generation.is_some())
+        {
+            self.frame_generation_notice = Some(FrameGenerationUnavailable::IncompatibleCapture);
+        }
+        let frozen = carry.is_some();
+        let (id, effect) = diagnostic_model!(
+            self,
+            Mutation::Admission,
+            resume_capture(expected_state, attempt, frozen)
+        )?;
+        if let Some(selected) = carry {
+            self.frame_generation_opening = Some(FrameGenerationOpening {
+                key: ValidationKey {
+                    apply: id,
+                    purpose: AttemptPurpose::Resume,
+                },
+                selected: Some(selected),
+                frozen_audio: None,
+            });
+        }
         self.verified_applied = None;
         self.admitted_apply = None;
         self.drive(Some(effect))?;
@@ -572,6 +819,9 @@ where
         self.admitted_apply = None;
         self.pending_validation = None;
         self.deferred_ready = None;
+        self.frame_generation_opening = None;
+        self.retired_frame_generation = None;
+        self.frame_generation_notice = None;
         if let Some(request) = &self.validation {
             self.validator.cancel_validation(request.key);
         }
@@ -984,6 +1234,7 @@ where
             "stream_ended",
             format!("capture stream ended: reason={reason}, error={error}"),
         );
+        self.note_frame_generation_open_failure(attempt);
         self.verified_applied = None;
         let effect = if let Some(transition) = self.model.treating().filter(|transition| {
             treatment_terminal || transition.key().pass == TreatmentPass::Restore
@@ -1137,6 +1388,7 @@ where
         {
             let (open, settings) = self.model.opening().expect("matched opening");
             let failure = Self::treatment_failure(settings.clone(), failure);
+            self.note_frame_generation_open_failure(open.attempt);
             diagnostic_failure!(
                 self,
                 Mutation::Open(open),
@@ -1364,6 +1616,32 @@ where
                         );
                         continue;
                     };
+                    let staged = self
+                        .frame_generation_opening
+                        .take_if(|stage| stage.key == request.key);
+                    let retired = self.retired_frame_generation.take();
+                    let incompatible = retired.is_some_and(|source| {
+                        source.same_source(&request) && !source.matches(&request)
+                    });
+                    let (frame_generation, selection_mismatch, frozen_audio) = match staged {
+                        Some(stage) => match stage.selected {
+                            Some((source, plan)) if source.matches(&request) => {
+                                (Some(plan), false, stage.frozen_audio)
+                            }
+                            Some(_) => (None, true, stage.frozen_audio),
+                            None => (None, false, stage.frozen_audio),
+                        },
+                        None => (None, false, None),
+                    };
+                    if incompatible || selection_mismatch {
+                        self.frame_generation_notice =
+                            Some(FrameGenerationUnavailable::IncompatibleCapture);
+                    } else if key.purpose != AttemptPurpose::Restore {
+                        self.frame_generation_notice = None;
+                    }
+                    let starts_with_frozen_audio = frozen_audio.is_some();
+                    let (gain, output) =
+                        frozen_audio.unwrap_or_else(|| (self.gain, self.output.clone()));
                     self.audio = None;
                     self.lease = Some(Lease {
                         key,
@@ -1374,6 +1652,14 @@ where
                         blocked: false,
                         watch: request.watch,
                         playback: request.playback,
+                        frame_generation: frame_generation.clone(),
+                        frame_generation_fallback_attempted: false,
+                        starts_with_frozen_audio,
+                        frame_generation_status: if frame_generation.is_some() {
+                            FrameGenerationStatus::Starting
+                        } else {
+                            FrameGenerationStatus::Off
+                        },
                         audio_epoch: None,
                         last_audio_epoch: 0,
                         audio_stamp: None,
@@ -1387,12 +1673,16 @@ where
                         key,
                         prepared,
                         treatments,
-                        self.gain,
-                        request.playback,
-                        self.output.clone(),
+                        SessionOpenOptions {
+                            gain,
+                            playback: request.playback,
+                            output,
+                            frame_generation,
+                        },
                     ) {
                         Ok(()) => {}
                         Err(StartFailure::NoResourcesCreated(failure)) => {
+                            self.note_frame_generation_open_failure(key.attempt);
                             let _ = diagnostic_failure!(
                                 self,
                                 Mutation::Open(key),
@@ -1408,6 +1698,7 @@ where
                             );
                         }
                         Err(StartFailure::ResourcesCreated(failure)) => {
+                            self.note_frame_generation_open_failure(key.attempt);
                             effect = diagnostic_failure!(
                                 self,
                                 Mutation::Open(key),
@@ -1504,6 +1795,24 @@ where
             .as_ref()
             .is_some_and(|lease| lease.key.attempt == attempt)
     }
+    fn note_frame_generation_open_failure(&mut self, attempt: AttemptId) {
+        if let Some((key, _)) = self.model.opening()
+            && key.attempt == attempt
+            && let Some(lease) = self.lease.as_ref().filter(|lease| {
+                lease.key == key && !lease.verified && lease.frame_generation.is_some()
+            })
+        {
+            // The matching effect open did not establish native proof; this
+            // does not attribute the startup failure to the filter.
+            self.frame_generation_notice = Some(
+                lease
+                    .frame_generation_status
+                    .reason()
+                    .unwrap_or(FrameGenerationUnavailable::NativeProofLost),
+            );
+        }
+    }
+
     fn handle_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::TreatmentResult {
@@ -1521,11 +1830,27 @@ where
             } => {
                 self.commit_treatment_confirmation(key, confirmation);
             }
+            SessionEvent::FrameGeneration { key, status } => {
+                if key.pass == TreatmentPass::Open
+                    && let Some(lease) = self.lease.as_mut().filter(|lease| {
+                        lease.key.apply == key.apply
+                            && lease.key.attempt == key.attempt
+                            && lease.frame_generation.is_some()
+                            && lease.frame_generation_status.reason().is_none()
+                            && !lease.stopping
+                            && !lease.owner_stopped
+                            && !lease.blocked
+                    })
+                {
+                    lease.frame_generation_status = status;
+                }
+            }
             SessionEvent::OpenVerified { key, receipt } => self.commit_receipt(key, *receipt),
             SessionEvent::OpenFailed { key, mut failure } => {
                 if !self.known_key(key) {
                     return;
                 }
+                self.note_frame_generation_open_failure(key.attempt);
                 if let Some(treatment_key) = failure
                     .treatment
                     .as_ref()
@@ -1554,6 +1879,7 @@ where
                 if !self.known_attempt(attempt) {
                     return;
                 }
+                self.note_frame_generation_open_failure(attempt);
                 self.verified_applied = None;
                 if let Some(treatment_key) = failure
                     .treatment
@@ -1634,6 +1960,7 @@ where
                         "owner_stopped",
                         "owner stopped before product requested cleanup",
                     );
+                    self.note_frame_generation_open_failure(attempt);
                     self.verified_applied = None;
                     if let Some(transition) = self.model.treating() {
                         let key = transition.key();
@@ -1676,6 +2003,17 @@ where
                     .is_some_and(|lease| lease.key.attempt == attempt && lease.owner_stopped)
                 {
                     return;
+                }
+                if self.model.pending_open_key().is_some()
+                    && self
+                        .lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.verified && lease.frame_generation.is_some())
+                {
+                    self.retired_frame_generation = self
+                        .model
+                        .last_valid()
+                        .and_then(FrameGenerationSource::from_applied);
                 }
                 self.retire_lease_selection();
                 self.lease = None;
@@ -1843,15 +2181,16 @@ where
             match (request.playback, receipt.readiness) {
                 (InitialPlayback::Live, OpenReadiness::Live) => true,
                 (InitialPlayback::Paused, OpenReadiness::PausedPrepared) => {
-                    matches!(
+                    (matches!(
                         key.purpose,
                         AttemptPurpose::Recovery
                             | AttemptPurpose::Reconnect
                             | AttemptPurpose::Restore
-                    ) && self
-                        .model
-                        .last_valid()
-                        .is_some_and(|prior| prior.settings() == settings)
+                    ) || self.model.opening_frame_effect_candidate(key))
+                        && self
+                            .model
+                            .last_valid()
+                            .is_some_and(|prior| prior.settings() == settings)
                 }
                 _ => false,
             }
@@ -1894,8 +2233,10 @@ where
             || !audio_matches
             || !startup_audio_matches
         {
+            let settings = settings.clone();
+            self.note_frame_generation_open_failure(key.attempt);
             let failure = Self::protocol_failure(
-                settings.clone(),
+                settings,
                 "open_receipt",
                 if startup_audio_matches {
                     "receipt settings, renderer proof or requested audio outcome mismatch"
@@ -2000,6 +2341,7 @@ where
                 Some(
                     SessionEvent::TreatmentResult { .. }
                         | SessionEvent::TreatmentFault { .. }
+                        | SessionEvent::FrameGeneration { .. }
                         | SessionEvent::OpenVerified { .. }
                         | SessionEvent::NativeReleased { .. }
                         | SessionEvent::OpenFailed { .. }
@@ -2299,8 +2641,19 @@ where
             let effect = diagnostic_model!(self, Mutation::ContinueRecovery, continue_recovery());
             let _ = self.drive(effect);
         }
+        self.restore_without_frame_generation();
         self.reconcile_audio();
         self.finish_drain();
+        if self
+            .frame_generation_opening
+            .as_ref()
+            .is_some_and(|stage| self.model.pending_open_key() != Some(stage.key))
+        {
+            self.frame_generation_opening = None;
+        }
+        if self.model.pending_open_key().is_none() {
+            self.retired_frame_generation = None;
+        }
     }
     fn finish_drain(&mut self) {
         self.retire_startup_restore_guard();
@@ -2332,9 +2685,24 @@ where
             drain_complete(validation_drained, retired)
         );
     }
+    pub(crate) fn effect_audio_frozen(&self) -> bool {
+        self.frame_generation_opening.as_ref().is_some_and(|stage| {
+            stage.frozen_audio.is_some() && self.model.pending_open_key() == Some(stage.key)
+        }) || self.lease.as_ref().is_some_and(|lease| {
+            // Commit the new owner's readiness against the same route
+            // passed at startup before admitting a newer desired route.
+            lease.starts_with_frozen_audio
+                && !lease.verified
+                && self.model.opening().map(|(key, _)| key) == Some(lease.key)
+        })
+    }
+
     /// Retain an admitted application preference, including owner-free replacement
     /// gaps. A healthy Opening/Ready owner must admit it before it is retained.
     pub fn set_gain(&mut self, gain: PlaybackGain) -> SubmitStatus {
+        if self.effect_audio_frozen() {
+            return SubmitStatus::NotReady;
+        }
         if !self.gain_admission_open() {
             return SubmitStatus::Closing;
         }
@@ -2352,10 +2720,11 @@ where
         self.gain = gain;
         SubmitStatus::Accepted
     }
-    /// Shared known Closing gates for preference admission and presentation.
+    /// Shared availability gates for preference admission and presentation.
     /// A healthy owner's port may still reject a submission independently.
     pub(crate) fn gain_admission_open(&self) -> bool {
         self.check_drain().is_ok()
+            && !self.effect_audio_frozen()
             && !matches!(
                 self.model.phase(),
                 ProductPhase::Stopping | ProductPhase::ShutdownReady
@@ -2686,6 +3055,7 @@ mod tests {
         stop_failure: Option<StopSubmission>,
         playback: Vec<InitialPlayback>,
         outputs: Vec<OutputPlan>,
+        frame_generation: Vec<Option<FrameGenerationPlan>>,
         treatment_intents: Vec<(TreatmentAttemptKey, DraftSettings)>,
         treatment_prepare_failure: Option<ApplyFailure>,
         treatment_preparations: Vec<DraftSettings>,
@@ -2740,14 +3110,13 @@ mod tests {
             key: AttemptKey,
             prepared: TestPrepared,
             treatments: Self::PreparedTreatments,
-            gain: PlaybackGain,
-            playback: InitialPlayback,
-            output: OutputPlan,
+            options: SessionOpenOptions,
         ) -> Result<(), StartFailure> {
             assert_eq!(treatments, prepared.settings);
-            self.opens.push((key, prepared.settings, gain));
-            self.playback.push(playback);
-            self.outputs.push(output);
+            self.opens.push((key, prepared.settings, options.gain));
+            self.playback.push(options.playback);
+            self.outputs.push(options.output);
+            self.frame_generation.push(options.frame_generation);
             self.start_failure.take().map_or(Ok(()), Err)
         }
         fn stop(&mut self, attempt: AttemptId, reason: StopReason) -> StopSubmission {
@@ -5802,6 +6171,461 @@ mod tests {
         );
     }
 
+    #[test]
+    fn frame_generation_stale_identity_refuses_effect_without_reopen() {
+        let mut engine = engine();
+        let attempt = initial(&mut engine);
+        let plan = crate::media::frame_generation::fixture_plan(
+            FrameGenerationMode::Twice,
+            engine
+                .model()
+                .last_valid()
+                .unwrap()
+                .settings()
+                .video
+                .fixture_mode()
+                .rate,
+        );
+        let stale = engine.model().state_identity();
+        engine.runner_mut().barrier(attempt);
+        engine.poll();
+        assert!(engine.lease.as_ref().is_none_or(|lease| !lease.verified));
+        assert!(
+            engine
+                .set_frame_generation(stale, Some(plan.clone()))
+                .is_err()
+        );
+        assert!(
+            engine
+                .set_frame_generation(engine.model().state_identity(), Some(plan))
+                .is_err()
+        );
+        assert_eq!(engine.runner.opens.len(), 1);
+        assert!(
+            engine
+                .runner
+                .frame_generation
+                .iter()
+                .all(|plan| plan.is_none())
+        );
+        assert_eq!(
+            engine.frame_generation(),
+            (FrameGenerationMode::Off, FrameGenerationStatus::Off)
+        );
+    }
+
+    /// Complete one staged reopen: validate, retire the old owner, open, verify.
+    /// A fault fallback validates only after the retirement acknowledgement.
+    fn reopen_frame(engine: &mut Engine, old: AttemptId, validate_before: bool) {
+        if validate_before {
+            engine.validator_mut().finish(Ok(()));
+            engine.poll();
+        }
+        engine.runner_mut().barrier(old);
+        engine.poll();
+        if !validate_before {
+            engine.validator_mut().finish(Ok(()));
+            engine.poll();
+        }
+        engine.runner_mut().verified();
+        engine.poll();
+    }
+
+    #[test]
+    fn frame_generation_off_on_off_carries_frozen_applied_not_dirty_draft() {
+        // Frame generation binds to a physical capture route, so the fake owner
+        // must admit one, like any real reopen.
+        let mut engine = native_node_engine();
+        let attempt = initial(&mut engine);
+        let capture = engine
+            .model()
+            .last_valid()
+            .unwrap()
+            .settings()
+            .video
+            .fixture_mode();
+        let plan =
+            crate::media::frame_generation::fixture_plan(FrameGenerationMode::Twice, capture.rate);
+        let prior = engine.model().last_valid().unwrap().clone();
+        engine
+            .edit_draft(engine.model().draft().revision, settings(30))
+            .unwrap();
+        engine
+            .set_frame_generation(engine.model().state_identity(), Some(plan.clone()))
+            .unwrap();
+        assert!(engine.frame_generation_opening.is_some());
+        assert!(engine.lease.as_ref().is_some_and(|lease| !lease.stopping));
+        reopen_frame(&mut engine, attempt, true);
+        assert_eq!(
+            engine.runner.opens.last().unwrap().1.video,
+            prior.settings().video,
+            "reopen validates the frozen capture, never the dirty draft"
+        );
+        assert_eq!(
+            engine.validator.requests.last().unwrap().revision,
+            prior.revision()
+        );
+        let expected = engine.model().state_identity();
+        assert_ne!(expected.attempt(), Some(attempt));
+        assert_eq!(
+            engine.frame_generation(),
+            (FrameGenerationMode::Twice, FrameGenerationStatus::Starting)
+        );
+        let apply = engine.lease.as_ref().unwrap().key.apply;
+        let enabled = expected.attempt().unwrap();
+        engine
+            .runner_mut()
+            .events
+            .push_back(SessionEvent::FrameGeneration {
+                key: TreatmentAttemptKey {
+                    apply,
+                    attempt: enabled,
+                    pass: TreatmentPass::Open,
+                },
+                status: FrameGenerationStatus::Off,
+            });
+        engine.poll();
+        assert_eq!(
+            engine.frame_generation(),
+            (FrameGenerationMode::Twice, FrameGenerationStatus::Off)
+        );
+        let mut dirty = settings(30);
+        dirty.video.resolved_fourcc = None;
+        assert_eq!(engine.model().draft().settings.video, dirty.video);
+        engine.set_frame_generation(expected, None).unwrap();
+        assert_eq!(engine.runner.opens.len(), 2);
+        assert!(engine.frame_generation_opening.is_some());
+        assert!(engine.lease.as_ref().is_some_and(|lease| !lease.stopping));
+        reopen_frame(&mut engine, enabled, true);
+        assert_eq!(engine.runner.opens.len(), 3);
+        assert!(engine.runner.frame_generation.last().unwrap().is_none());
+        assert_eq!(
+            engine.frame_generation(),
+            (FrameGenerationMode::Off, FrameGenerationStatus::Off)
+        );
+        assert_eq!(
+            engine.model().last_valid().unwrap().settings().video,
+            prior.settings().video
+        );
+        assert_eq!(engine.model().draft().settings, dirty);
+    }
+
+    #[test]
+    fn frame_generation_effect_fault_falls_back_to_off_once_after_real_ack() {
+        let mut engine = native_node_engine();
+        let attempt = initial(&mut engine);
+        let capture = engine
+            .model()
+            .last_valid()
+            .unwrap()
+            .settings()
+            .video
+            .fixture_mode();
+        let plan = crate::media::frame_generation::fixture_plan(
+            FrameGenerationMode::Quadruple,
+            capture.rate,
+        );
+        engine
+            .set_frame_generation(engine.model().state_identity(), Some(plan))
+            .unwrap();
+        reopen_frame(&mut engine, attempt, true);
+        let live = engine.model().state_identity();
+        let attempt = live.attempt().unwrap();
+        let apply = engine.lease.as_ref().unwrap().key.apply;
+        // A failed effect reset publishes no true pause acknowledgement.
+        engine.pause(attempt).unwrap();
+        assert!(matches!(
+            engine.model().active().unwrap().playback(),
+            PlaybackState::PausePending { .. }
+        ));
+        engine
+            .runner_mut()
+            .events
+            .push_back(SessionEvent::FrameGeneration {
+                key: TreatmentAttemptKey {
+                    apply,
+                    attempt,
+                    pass: TreatmentPass::Open,
+                },
+                status: FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Overload),
+            });
+        engine.poll();
+        // The fault stages exactly one Off restore: the owner is retired, the
+        // reopening waits for its actual destruction acknowledgement.
+        assert_eq!(
+            engine.frame_generation(),
+            (
+                FrameGenerationMode::Off,
+                FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Overload)
+            )
+        );
+        assert!(engine.frame_generation_opening.is_some());
+        assert!(engine.lease.as_ref().is_some_and(|lease| lease.stopping));
+        for _ in 0..3 {
+            engine.poll();
+        }
+        assert_eq!(engine.runner.opens.len(), 2);
+        engine.runner_mut().barrier(attempt);
+        engine.poll();
+        assert_eq!(engine.runner.opens.len(), 2);
+        assert!(engine.frame_generation_opening.is_some());
+        engine.validator_mut().finish(Ok(()));
+        engine.poll();
+        assert_eq!(engine.runner.opens.len(), 3);
+        let fallback = engine.runner.opens.last().unwrap();
+        assert_eq!(fallback.0.purpose, AttemptPurpose::Restore);
+        assert_eq!(engine.runner.playback.last(), Some(&InitialPlayback::Live));
+        assert!(engine.runner.frame_generation.last().unwrap().is_none());
+        assert_eq!(
+            fallback.1.video,
+            engine.model().last_valid().unwrap().settings().video
+        );
+        let fallback_apply = fallback.0.apply;
+        // A fault keyed to the retired lease arms nothing further.
+        engine
+            .runner_mut()
+            .events
+            .push_back(SessionEvent::FrameGeneration {
+                key: TreatmentAttemptKey {
+                    apply: fallback_apply,
+                    attempt,
+                    pass: TreatmentPass::Open,
+                },
+                status: FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Failed),
+            });
+        engine.poll();
+        assert_eq!(engine.runner.opens.len(), 3);
+        assert_eq!(
+            engine.frame_generation().1,
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Overload)
+        );
+        engine.runner_mut().verified();
+        engine.poll();
+        assert_eq!(
+            engine.model().phase(),
+            ProductPhase::ErrorWithActiveRestored
+        );
+        assert_eq!(
+            engine.frame_generation().1,
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Overload)
+        );
+    }
+
+    #[test]
+    fn frame_generation_off_restore_waits_for_ack_and_never_reopens_early() {
+        let mut engine = native_node_engine();
+        let attempt = initial(&mut engine);
+        let capture = engine
+            .model()
+            .last_valid()
+            .unwrap()
+            .settings()
+            .video
+            .fixture_mode();
+        let plan =
+            crate::media::frame_generation::fixture_plan(FrameGenerationMode::Twice, capture.rate);
+        engine
+            .set_frame_generation(engine.model().state_identity(), Some(plan))
+            .unwrap();
+        reopen_frame(&mut engine, attempt, true);
+        let live = engine.model().state_identity();
+        let attempt = live.attempt().unwrap();
+        engine.set_frame_generation(live, None).unwrap();
+        assert_eq!(engine.runner.opens.len(), 2);
+        // An effect fault on the still-live lease must not queue a second
+        // reopen: the Off restore is already staged and owns the fallback.
+        let apply = engine.lease.as_ref().unwrap().key.apply;
+        engine
+            .runner_mut()
+            .events
+            .push_back(SessionEvent::FrameGeneration {
+                key: TreatmentAttemptKey {
+                    apply,
+                    attempt,
+                    pass: TreatmentPass::Open,
+                },
+                status: FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Failed),
+            });
+        engine.poll();
+        assert_eq!(engine.runner.opens.len(), 2);
+        assert!(engine.frame_generation_opening.is_some());
+        engine.runner_mut().barrier(attempt);
+        engine.poll();
+        assert_eq!(engine.runner.opens.len(), 2);
+        engine.validator_mut().finish(Ok(()));
+        engine.poll();
+        assert_eq!(engine.runner.opens.len(), 3);
+        assert!(engine.runner.frame_generation.last().unwrap().is_none());
+        engine.runner_mut().verified();
+        engine.poll();
+        assert_eq!(
+            engine.frame_generation(),
+            (FrameGenerationMode::Off, FrameGenerationStatus::Off)
+        );
+    }
+
+    #[test]
+    fn frame_generation_paused_enable_and_resume_wait_for_owner_and_native_ack() {
+        for resume_fails in [false, true] {
+            let mut engine = native_node_engine();
+            let old = initial(&mut engine);
+            let prior = engine.model().last_valid().unwrap().clone();
+            let plan = crate::media::frame_generation::fixture_plan(
+                FrameGenerationMode::Twice,
+                prior.settings().video.fixture_mode().rate,
+            );
+            engine.pause(old).unwrap();
+            let PlaybackState::PausePending { request } =
+                engine.model().active().unwrap().playback()
+            else {
+                panic!("expected pending pause");
+            };
+            engine
+                .runner_mut()
+                .events
+                .push_back(SessionEvent::PauseObserved {
+                    attempt: old,
+                    request,
+                    paused: true,
+                });
+            engine.poll();
+            engine
+                .edit_draft(engine.model().draft().revision, settings(30))
+                .unwrap();
+
+            engine
+                .set_frame_generation(engine.model().state_identity(), Some(plan.clone()))
+                .unwrap();
+            let gain = PlaybackGain::new(25, true).unwrap();
+            assert!(!engine.gain_admission_open());
+            assert_eq!(engine.set_gain(gain), SubmitStatus::NotReady);
+            assert_eq!(engine.gain(), PlaybackGain::default());
+            assert_eq!(
+                engine
+                    .set_output_plan(OutputPlan::Silent {
+                        revision: engine.output.revision().next(),
+                        reason: crate::domain::output::OutputSilence::NoAvailableOutput,
+                    })
+                    .unwrap(),
+                SubmitStatus::NotReady
+            );
+            engine.validator_mut().finish(Ok(()));
+            engine.poll();
+            assert_eq!(engine.runner.opens.len(), 1);
+            engine
+                .runner_mut()
+                .events
+                .push_back(SessionEvent::OwnerStopped {
+                    attempt: old,
+                    outcome: Ok(()),
+                });
+            engine.poll();
+            assert_eq!(engine.runner.opens.len(), 1);
+            engine
+                .runner_mut()
+                .events
+                .push_back(SessionEvent::NativeReleased { attempt: old });
+            engine.poll();
+            assert_eq!(engine.runner.opens.len(), 2);
+            assert_eq!(
+                engine.runner.playback.last(),
+                Some(&InitialPlayback::Paused)
+            );
+            assert_eq!(
+                engine.runner.frame_generation.last(),
+                Some(&Some(plan.clone()))
+            );
+            assert_eq!(engine.set_gain(gain), SubmitStatus::NotReady);
+            engine.runner_mut().verified();
+            engine.poll();
+            let active = engine.model().active().unwrap();
+            let paused = active.attempt();
+            assert_ne!(paused, old);
+            assert_eq!(active.playback(), PlaybackState::Paused);
+            assert_eq!(engine.model().last_valid(), Some(&prior));
+            assert!(engine.verified_applied.is_none());
+            assert!(engine.gain_admission_open());
+
+            engine
+                .resume_frame_generation(engine.model().state_identity(), paused)
+                .unwrap();
+            assert_eq!(
+                engine.validator.requests.last().unwrap().revision,
+                prior.revision()
+            );
+            engine.validator_mut().finish(Ok(()));
+            engine.poll();
+            assert_eq!(engine.runner.opens.len(), 2);
+            engine.runner_mut().barrier(paused);
+            engine.poll();
+            assert_eq!(engine.runner.opens.len(), 3);
+            assert_eq!(engine.runner.playback.last(), Some(&InitialPlayback::Live));
+            assert_eq!(engine.runner.frame_generation.last(), Some(&Some(plan)));
+
+            if resume_fails {
+                let failed = engine.runner.opens.last().unwrap().0;
+                let validations = engine.validator.requests.len();
+                engine
+                    .runner_mut()
+                    .fail("frame generation resume failed readiness");
+                engine.poll();
+                assert_eq!(engine.validator.requests.len(), validations);
+                engine
+                    .runner_mut()
+                    .events
+                    .push_back(SessionEvent::OwnerStopped {
+                        attempt: failed.attempt,
+                        outcome: Ok(()),
+                    });
+                engine.poll();
+                assert_eq!(engine.validator.requests.len(), validations);
+                engine
+                    .runner_mut()
+                    .events
+                    .push_back(SessionEvent::NativeReleased {
+                        attempt: failed.attempt,
+                    });
+                engine.poll();
+                assert_eq!(engine.validator.requests.len(), validations + 1);
+                engine.validator_mut().finish(Ok(()));
+                engine.poll();
+                assert_eq!(engine.runner.opens.len(), 4);
+                assert_eq!(
+                    engine.runner.opens.last().unwrap().0.purpose,
+                    AttemptPurpose::Restore
+                );
+                assert_eq!(
+                    engine.runner.playback.last(),
+                    Some(&InitialPlayback::Paused)
+                );
+                assert_eq!(engine.runner.frame_generation.last(), Some(&None));
+            }
+            engine.runner_mut().verified();
+            engine.poll();
+            assert_eq!(
+                engine.model().active().unwrap().playback(),
+                if resume_fails {
+                    PlaybackState::Paused
+                } else {
+                    PlaybackState::Live
+                }
+            );
+            assert_eq!(engine.model().last_valid(), Some(&prior));
+            assert!(engine.verified_applied.is_none());
+            if resume_fails {
+                assert_eq!(
+                    engine.frame_generation(),
+                    (
+                        FrameGenerationMode::Off,
+                        FrameGenerationStatus::Unavailable(
+                            FrameGenerationUnavailable::NativeProofLost
+                        )
+                    )
+                );
+            }
+        }
+    }
+
     fn native_node_engine() -> Engine {
         let mut draft = settings(60);
         let mode = draft
@@ -5814,7 +6638,7 @@ mod tests {
         let snapshot =
             crate::capture::linux::session_fixture(&["/dev/video0", "/dev/video1"], mode);
         draft.video.identity = snapshot.devices()[0].identity().clone();
-        ApplyCoordinator::new(
+        let mut engine = ApplyCoordinator::new(
             draft,
             PlaybackGain::default(),
             Validator {
@@ -5822,7 +6646,14 @@ mod tests {
                 ..Validator::default()
             },
             Runner::default(),
-        )
+        );
+        engine
+            .set_output_plan(OutputPlan::Target {
+                revision: OutputRevision::first(),
+                target: output_fixture(),
+            })
+            .unwrap();
+        engine
     }
 
     #[test]

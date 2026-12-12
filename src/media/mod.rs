@@ -3,9 +3,11 @@
 
 pub mod controller;
 mod ffi;
+pub mod frame_generation;
 pub(crate) mod gate;
 pub mod qualification;
 pub mod render_catalog;
+pub mod rife_install;
 pub mod session;
 
 /// One host-helper audio owner plus application-lifetime output observation.

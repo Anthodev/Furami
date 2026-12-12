@@ -29,6 +29,7 @@ pub fn run_gpui_qualification_application(
     display: &str,
     video: crate::media::qualification::QualificationVideo,
     renderer: crate::media::render_catalog::CompiledRendererSettings,
+    frame_generation: crate::media::qualification::QualificationFrameGeneration,
     qualification_stdin: bool,
     diagnostics: crate::diagnostics::DiagnosticsHandle,
 ) -> Result<(), GpuiLaunchError> {
@@ -36,6 +37,7 @@ pub fn run_gpui_qualification_application(
         media_prefix.to_owned(),
         video,
         renderer,
+        frame_generation,
         diagnostics,
     );
     gpui::run(display, runtime, qualification_stdin)

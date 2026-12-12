@@ -187,6 +187,35 @@ class BuildWorkspaceTests(unittest.TestCase):
         self.assertFalse(any(relative.startswith("qml/") for relative in inputs))
 
 
+    @unittest.skipUnless(
+        os.environ.get("FURAMI_RUN_RIFE_TESTS") == "1",
+        "manual-only RIFE helper build test; set FURAMI_RUN_RIFE_TESTS=1",
+    )
+    def test_rife_helper_container_builds_into_provider_layout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            media = root / "media"
+            stack = json.loads(app_build.STACK_LOCK.read_text())
+
+            def helper(command, **kwargs):
+                self.assertIn(f"{root / 'rife'}:/rife-sources", [command[i + 1] for i, arg in enumerate(command) if arg == "--volume"])
+                self.assertEqual(command[-1], "rife-helper")
+                provider = root / "app/rife/provider"
+                provider.mkdir()
+                (provider / "furami-rife-helper").write_bytes(b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\0\x3e\0" + bytes(44))
+                (provider / "sources.lock").write_bytes(b"")
+                licenses = provider / "licenses"
+                licenses.mkdir()
+                for label in ("furami", "glslang", "ncnn", "rife-ncnn-vulkan"):
+                    (licenses / f"{label}.txt").write_bytes(label.encode())
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(app_build, "obtain"), \
+                    patch.object(app_build.subprocess, "run", side_effect=helper):
+                app_build.build_rife_helper(media, root / "app/rife", root / "sources",
+                                            root / "rife", stack)
+
+
 class AppBuildContractTests(unittest.TestCase):
     def test_failed_build_tail_refuses_symlinked_log_or_parent(self):
         with tempfile.TemporaryDirectory() as temporary:

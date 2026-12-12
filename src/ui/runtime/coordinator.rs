@@ -85,17 +85,22 @@ impl RuntimeCoordinator {
         prefix: String,
         video: crate::media::qualification::QualificationVideo,
         renderer: crate::media::render_catalog::CompiledRendererSettings,
+        frame_generation: crate::media::qualification::QualificationFrameGeneration,
         diagnostics: crate::diagnostics::DiagnosticsHandle,
     ) -> Self {
         Self::Qualification(QualificationRuntime::new(
             prefix,
             video,
             renderer,
+            frame_generation,
             diagnostics,
         ))
     }
     capture_intents! {
         refresh_catalogs();
+        request_frame_generation_probe();
+        install_rife(state_token: &str, probe_generation: &str);
+        set_frame_generation(state_token: &str, probe_generation: &str, mode: FrameGenerationMode);
         select_capture(revision: &str, catalog: &str, row: &str);
         select_size(revision: &str, catalog: &str, row: &str);
         set_size(revision: &str, catalog: &str, width: &str, height: &str);

@@ -10,6 +10,8 @@ Connect a USB capture card to watch your console and hear its audio in one deskt
   ·
   <a href="#get-started">Get started</a>
   ·
+  <a href="#experimental-frame-generation">Frame generation</a>
+  ·
   <a href="#controls">Controls</a>
   ·
   <a href="#limitations">Limitations</a>
@@ -54,6 +56,7 @@ flowchart LR
 - **Windowed or fullscreen.** `F11` toggles fullscreen for the Furami window.
 - **Listen on the output you choose.** Audio plays on the output you pick, and your desktop mixer and output selection are left untouched.
 - **Pause, volume and mute.** `Space` pauses and resumes, and the volume slider, mouse wheel, arrow keys and mute button act on Furami's playback only.
+- **Experimental frame generation.** Use optional [RIFE 4.6](#experimental-frame-generation) to smooth motion in compatible console captures.
 
 <a id="get-started"></a>
 
@@ -84,6 +87,25 @@ Rename the downloaded file to `Furami.AppImage`, then extract it without FUSE:
 ./Furami.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
+
+<a id="experimental-frame-generation"></a>
+
+## Experimental frame generation
+
+Frame generation is **off by default**. RIFE 4.6 interpolates frames in compatible captures, such as a 30 fps game carried by a 60 Hz signal with repeated frames. It does not change the console's output. The AppImage does not include the RIFE helper or model weights.
+
+### Install RIFE 4.6
+
+1. Open a capture, then go to **Options → Settings → Frame generation**.
+2. Select **Install RIFE 4.6**. With an internet connection, Furami downloads and verifies the helper and model weights in your user cache. No system-wide installation is needed. If the button is unavailable, the build may not provide the RIFE download.
+3. Start with **2×**. **4×** adds more buffering and can increase latency. Select **Off** to return to the native preview.
+
+### Frame generation limitations
+
+- **Capture compatibility.** Frame generation accepts progressive SDR capture in NV12, YUYV or MJPG at 29.97, 30, 59.94 or 60 fps. Capture dimensions must be even and fit the frame buffer budget. There is no 1080p capture limit, but RIFE processes images at up to 1280×720 and scales the generated frames back to the capture size.
+- **GPU compatibility.** Furami must find exactly one eligible Vulkan GPU. If a mode is unavailable, the menu shows the reason.
+- **Cadence.** At 59.94 or 60 fps, Furami needs to detect a regular pattern of repeated frames before it interpolates. A stream that already delivers distinct frames at that rate stays native. Frame generation does not guarantee a higher displayed frame rate, and output is capped at 120 fps.
+- **Latency and fallback.** Frame generation can add video latency. If RIFE misses its deadline, including on the first attempt, Furami can return to **Off**. You can try **2×** again or leave it off for the lowest latency. The selected mode is not saved and resets when you relaunch Furami or change capture source.
 
 <a id="controls"></a>
 

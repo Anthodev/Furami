@@ -1,0 +1,48 @@
+cmake_minimum_required(VERSION 3.16)
+project(furami_rife_helper LANGUAGES C CXX)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+    message(FATAL_ERROR "Furami RIFE wire v1 supports Linux x86_64 only")
+endif()
+
+# These pinned upstream CMake files still declare a pre-3.5 policy floor.
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+set(NCNN_VERSION 20220728)
+set(NCNN_VULKAN ON CACHE BOOL "" FORCE)
+foreach(option IN ITEMS NCNN_SYSTEM_GLSLANG NCNN_SHARED_LIB NCNN_BUILD_TOOLS NCNN_BUILD_EXAMPLES
+        NCNN_BUILD_BENCHMARK NCNN_BUILD_TESTS NCNN_INSTALL_SDK NCNN_OPENMP
+        NCNN_DISABLE_EXCEPTION NCNN_DISABLE_RTTI)
+    set(${option} OFF CACHE BOOL "" FORCE)
+endforeach()
+add_subdirectory("${FURAMI_NCNN_SOURCE}" ncnn EXCLUDE_FROM_ALL)
+
+foreach(shader IN ITEMS warp warp_pack4 warp_pack8 rife_preproc rife_postproc rife_v4_timestep)
+    set(source "${FURAMI_RIFE_SOURCE}/${shader}.comp")
+    set(header "${CMAKE_CURRENT_BINARY_DIR}/${shader}.comp.hex.h")
+    set(generator "${FURAMI_RIFE_SOURCE}/generate_shader_comp_header.cmake")
+    add_custom_command(OUTPUT "${header}"
+        COMMAND "${CMAKE_COMMAND}" "-DSHADER_SRC=${source}" "-DSHADER_COMP_HEADER=${header}" -P "${generator}"
+        DEPENDS "${source}" "${generator}"
+        VERBATIM)
+    list(APPEND shader_headers "${header}")
+endforeach()
+
+# Propagate shader setup failures from the pinned upstream Warp layer.
+set(warp "${CMAKE_CURRENT_BINARY_DIR}/warp.cpp")
+configure_file("${FURAMI_RIFE_SOURCE}/warp.cpp" "${warp}" COPYONLY)
+execute_process(COMMAND patch --batch --forward "${warp}" -i "${CMAKE_CURRENT_SOURCE_DIR}/warp.patch"
+    RESULT_VARIABLE patch_status)
+if(NOT patch_status EQUAL 0)
+    message(FATAL_ERROR "Failed to apply the Furami Warp patch")
+endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS warp.patch)
+
+add_executable(furami-rife-helper helper.cpp inference.cpp yuv.cpp "${warp}" ${shader_headers})
+target_include_directories(furami-rife-helper PRIVATE "${FURAMI_RIFE_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_features(furami-rife-helper PRIVATE cxx_std_17)
+target_compile_options(furami-rife-helper PRIVATE -ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=. -ffile-prefix-map=${FURAMI_RIFE_SOURCE}=rife)
+# Link the GNU runtime dynamically everywhere (single behavior for every
+# build path). ncnn and glslang remain compiled into the helper ELF;
+# libstdc++.so.6/libgcc_s.so.1 are declared host runtime deps alongside
+# libvulkan.so.1 by the packaging trust contract.
+target_link_libraries(furami-rife-helper PRIVATE ncnn)

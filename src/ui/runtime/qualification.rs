@@ -1,8 +1,11 @@
 //! File-video application route. No capture catalog, persistence or audio services.
 use super::*;
 use crate::media::{
+    frame_generation::{
+        FrameGenerationMode, FrameGenerationPlan, FrameGenerationStatus, FrameGenerationUnavailable,
+    },
     gate::{QualificationGate, QualificationUpdate},
-    qualification::QualificationVideo,
+    qualification::{QualificationFrameGeneration, QualificationVideo},
     render_catalog::CompiledRendererSettings,
 };
 use std::rc::Rc;
@@ -42,11 +45,23 @@ pub(crate) fn log_qualification_rejection() {
 
 pub(crate) struct QualificationRuntime {
     gate: QualificationGate,
-    pending: Option<(String, QualificationVideo, CompiledRendererSettings)>,
+    pending: Option<(
+        String,
+        QualificationVideo,
+        CompiledRendererSettings,
+        Option<FrameGenerationPlan>,
+    )>,
     diagnostics: crate::diagnostics::DiagnosticsHandle,
     error: Option<projection::IntentError>,
     startup_failure: Option<crate::media::controller::MediaError>,
     fullscreen: bool,
+    /// Requested engine shown separately from what the owner actually reports.
+    frame_generation_requested: FrameGenerationMode,
+    /// Last typed effect state; only owner observations may advance it.
+    frame_generation: FrameGenerationStatus,
+    /// Only an admitted plan lets owner observations replace the initial state.
+    /// A refused request keeps its typed reason instead of decaying to Off.
+    frame_generation_planned: bool,
     last_snapshot: Option<Rc<projection::Snapshot>>,
     last_backend: Option<crate::media::controller::RuntimeMediaObservation>,
     native_environment: crate::diagnostics::report::NativeEnvironmentReport,
@@ -56,15 +71,22 @@ impl QualificationRuntime {
         prefix: String,
         video: QualificationVideo,
         renderer: CompiledRendererSettings,
+        frame_generation: QualificationFrameGeneration,
         diagnostics: crate::diagnostics::DiagnosticsHandle,
     ) -> Self {
+        let (frame_generation_requested, frame_generation, frame_generation_status) =
+            frame_generation.into_parts();
+        let frame_generation_planned = frame_generation.is_some();
         Self {
             gate: QualificationGate::new(),
-            pending: Some((prefix, video, renderer)),
+            pending: Some((prefix, video, renderer, frame_generation)),
             diagnostics,
             error: None,
             startup_failure: None,
             fullscreen: false,
+            frame_generation_requested,
+            frame_generation: frame_generation_status,
+            frame_generation_planned,
             last_snapshot: None,
             last_backend: None,
             native_environment: Default::default(),
@@ -81,10 +103,14 @@ impl QualificationRuntime {
         self.poll()
     }
     pub(super) fn ui_ready(&mut self) -> UiUpdate {
-        if let Some((prefix, video, renderer)) = self.pending.take()
-            && let Err(error) = self.gate.begin(prefix, video, renderer)
+        if let Some((prefix, video, renderer, frame_generation)) = self.pending.take()
+            && let Err(error) = self.gate.begin(prefix, video, renderer, frame_generation)
         {
             self.startup_failure = Some(error);
+            if self.frame_generation_planned {
+                self.frame_generation =
+                    FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Failed);
+            }
             self.gate.request_close();
         }
         self.poll()
@@ -246,6 +272,11 @@ impl QualificationRuntime {
                 revision: "0".into(),
                 ..Default::default()
             },
+            frame_generation: projection::FrameGeneration {
+                requested: self.frame_generation_requested,
+                status: self.frame_generation,
+                ..Default::default()
+            },
             recovery: projection::Recovery::default(),
             settings: projection::Settings {
                 reset_token: "0".into(),
@@ -264,6 +295,12 @@ impl QualificationRuntime {
             .terminal_failure
             .as_ref()
             .or(self.startup_failure.as_ref());
+        self.frame_generation = frame_generation_after_observation(
+            self.frame_generation_planned,
+            self.frame_generation,
+            update.frame_generation,
+            failure.is_some(),
+        );
         let snapshot = self.snapshot(&update);
         let changed = self.last_snapshot.as_deref() != Some(&snapshot);
         let phase = match update.phase {
@@ -292,6 +329,11 @@ impl QualificationRuntime {
                 configured = size.is_some(),
                 width = size.map_or(0, |size| size.value.width()),
                 height = size.map_or(0, |size| size.value.height()),
+                frame_generation = self.frame_generation.token(),
+                frame_generation_reason = self
+                    .frame_generation
+                    .reason()
+                    .map_or("", |reason| reason.token()),
                 failed = failure.is_some(),
                 failure_code = failure.map(|error| error.code),
                 quit = update.quit
@@ -387,6 +429,26 @@ impl QualificationRuntime {
     }
 }
 
+/// Only an admitted plan owns a projected effect. A terminal lifetime makes
+/// the planned engine `Unavailable` while preserving a reason the owner
+/// already reported; it never falls back to Off, capture or another engine.
+fn frame_generation_after_observation(
+    planned: bool,
+    current: FrameGenerationStatus,
+    observed: Option<FrameGenerationStatus>,
+    failed: bool,
+) -> FrameGenerationStatus {
+    if !planned {
+        return current;
+    }
+    let status = observed.unwrap_or(current);
+    if failed && !matches!(status, FrameGenerationStatus::Unavailable(_)) {
+        FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::NativeProofLost)
+    } else {
+        status
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +478,41 @@ mod tests {
             String::new(),
             video,
             renderer,
+            QualificationFrameGeneration::new(
+                FrameGenerationMode::Off,
+                None,
+                FrameGenerationStatus::Off,
+            ),
+            crate::diagnostics::DiagnosticsHandle::for_test(),
+        )
+    }
+    fn runtime_with_frame_generation(
+        requested: FrameGenerationMode,
+        status: FrameGenerationStatus,
+    ) -> QualificationRuntime {
+        let path = std::env::temp_dir().join(format!(
+            "furami-ui-qualification-framegen-{}-{}.y4m",
+            std::process::id(),
+            requested.token(),
+        ));
+        std::fs::write(
+            &path,
+            b"YUV4MPEG2 W320 H180 F30:1 Ip A1:1 C420jpeg\nFRAME\n",
+        )
+        .unwrap();
+        let video = QualificationVideo::open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let renderer = crate::media::render_catalog::compile_renderer(
+            &RendererSettings::default(),
+            &crate::media::render_catalog::fixture_capabilities(),
+        )
+        .unwrap();
+        let plan = crate::media::frame_generation::fixture_plan(requested, video.rate());
+        QualificationRuntime::new(
+            String::new(),
+            video,
+            renderer,
+            QualificationFrameGeneration::new(requested, Some(plan), status),
             crate::diagnostics::DiagnosticsHandle::for_test(),
         )
     }
@@ -423,8 +520,16 @@ mod tests {
     fn qualification_projection_has_no_capture_identity_or_catalog_and_commands_cannot_create_one()
     {
         let mut runtime = runtime();
-        let initial: serde_json::Value =
-            serde_json::to_value(runtime.poll().ui_snapshot.as_deref().unwrap()).unwrap();
+        let first = runtime.poll();
+        let snapshot = first.ui_snapshot.as_deref().unwrap();
+        // No engine was requested: the route reports Off and never claims a
+        // synthetic engine on the strength of the file route alone.
+        assert_eq!(
+            snapshot.frame_generation.requested,
+            FrameGenerationMode::Off
+        );
+        assert_eq!(snapshot.frame_generation.status, FrameGenerationStatus::Off);
+        let initial: serde_json::Value = serde_json::to_value(snapshot).unwrap();
         assert_eq!(initial["session_kind"], "qualification-video");
         for field in ["selection", "applied", "lastValid", "streamStats"] {
             assert!(initial[field].is_null());
@@ -470,6 +575,97 @@ mod tests {
         let closed = runtime.qualification_command(QualificationCommand::ApplicationClose);
         assert!(closed.quit && !closed.terminal_failure);
         assert!(runtime.pending.is_none());
+    }
+
+    #[test]
+    fn qualification_frame_generation_surfaces_requested_mode_and_typed_refusal_without_retry() {
+        use crate::media::frame_generation::FrameGenerationUnavailable;
+
+        let mut runtime = runtime_with_frame_generation(
+            FrameGenerationMode::Quadruple,
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::MissingGpu),
+        );
+        let update = runtime.poll();
+        let snapshot = update.ui_snapshot.as_deref().unwrap();
+        assert_eq!(
+            snapshot.frame_generation.requested,
+            FrameGenerationMode::Quadruple
+        );
+        assert_eq!(
+            snapshot.frame_generation.status,
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::MissingGpu)
+        );
+        // Requesting RIFE never creates a capture identity, catalog or
+        // profile-backed selection on the qualification route.
+        let initial: serde_json::Value = serde_json::to_value(snapshot).unwrap();
+        assert!(initial["selection"].is_null() && initial["applied"].is_null());
+        assert_eq!(initial["catalog"]["sourceRows"], serde_json::json!([]));
+        // A refused effect is neither retried nor silently replaced by Off or
+        // another multiplier, and the route still closes normally.
+        let forced = runtime.qualification_command(QualificationCommand::Snapshot);
+        assert!(forced.ui_snapshot.is_some());
+        let closed = runtime.qualification_command(QualificationCommand::ApplicationClose);
+        assert!(closed.quit && !closed.terminal_failure);
+        assert_eq!(
+            runtime.frame_generation_requested,
+            FrameGenerationMode::Quadruple
+        );
+        assert_eq!(
+            runtime.frame_generation,
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::MissingGpu)
+        );
+    }
+
+    #[test]
+    fn frame_generation_terminal_failure_projects_unavailable_and_keeps_typed_reason() {
+        use crate::media::frame_generation::FrameGenerationUnavailable;
+
+        // A terminal lifetime never keeps a positive status, whatever was last
+        // observed; the owner's specific reason wins when one exists.
+        assert_eq!(
+            frame_generation_after_observation(
+                true,
+                FrameGenerationStatus::Generating,
+                Some(FrameGenerationStatus::Starting),
+                true,
+            ),
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::NativeProofLost)
+        );
+        assert_eq!(
+            frame_generation_after_observation(true, FrameGenerationStatus::Generating, None, true,),
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::NativeProofLost)
+        );
+        assert_eq!(
+            frame_generation_after_observation(
+                true,
+                FrameGenerationStatus::Generating,
+                Some(FrameGenerationStatus::Unavailable(
+                    FrameGenerationUnavailable::Overload
+                )),
+                true,
+            ),
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Overload)
+        );
+        // A refused request keeps its typed reason, and a live observation
+        // still advances the effect state.
+        assert_eq!(
+            frame_generation_after_observation(
+                false,
+                FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::MissingGpu),
+                Some(FrameGenerationStatus::Generating),
+                true,
+            ),
+            FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::MissingGpu)
+        );
+        assert_eq!(
+            frame_generation_after_observation(
+                true,
+                FrameGenerationStatus::Starting,
+                Some(FrameGenerationStatus::Generating),
+                false,
+            ),
+            FrameGenerationStatus::Generating
+        );
     }
 
     #[test]

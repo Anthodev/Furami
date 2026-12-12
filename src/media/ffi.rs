@@ -1,10 +1,11 @@
 //! Minimal mpv 0.41.0/client 2.5 ABI. Every handle stays on its creating thread.
 
 use super::controller::{
-    BackendCommand, BackendEvent, BackendObservation, BackendUnavailable, MediaError, OwnerBackend,
-    PauseObservation, PreparedTreatments, RequestId, RuntimeMediaObservation, StopFlag,
-    SurfaceToken,
+    BackendCommand, BackendEvent, BackendObservation, BackendUnavailable, FrameGenerationSample,
+    MediaError, OwnerBackend, PauseObservation, PreparedTreatments, RequestId,
+    RuntimeMediaObservation, StopFlag, SurfaceToken,
 };
+use super::frame_generation::{FrameGenerationMode, FrameGenerationPlan};
 use super::loopback::{
     HelperObservations, LoopbackCommand, LoopbackEvent, LoopbackOpen, LoopbackOwner,
     LoopbackReceipt,
@@ -13,7 +14,7 @@ use super::session::{Observation, ObservedFacts, Source};
 use crate::capture::input::InputSpec;
 use crate::domain::capture::{
     AudioAvailability, AudioEpoch, AudioError, AudioSelection, AudioSilence, AudioSourceIdentity,
-    FrameSize, PlaybackGain, WatchStamp,
+    FrameRate, FrameSize, PlaybackGain, WatchStamp,
 };
 use crate::domain::{
     failure::{
@@ -24,7 +25,7 @@ use crate::domain::{
     state::{AttemptId, InitialPlayback, PauseRequestId, TreatmentAttemptKey, TreatmentPass},
 };
 use libloading::Library;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_ulong, c_void},
     marker::PhantomData,
@@ -41,6 +42,14 @@ use std::collections::VecDeque;
 pub(crate) use treatment::RendererFixtureFault;
 use treatment::{TreatmentObservation, TreatmentRestore};
 const MPV_FORMAT_DOUBLE: c_int = 5;
+const FRAME_GENERATION_METADATA: &CStr = c"vf-metadata/furami-framegen/by-key/furami.framegen";
+const FRAME_GENERATION_RESET: [&CStr; 5] = [
+    c"vf-command",
+    c"furami-framegen",
+    c"reset",
+    c"",
+    c"furami_framegen",
+];
 
 // Layouts and formats match mpv v0.41.0 include/mpv/client.h. No native event
 // pointer survives a wait_event call; copied nodes own all nested allocations.
@@ -587,6 +596,81 @@ impl Drop for Handle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RifeDropCounter {
+    Vo,
+    Decoder,
+}
+
+impl RifeDropCounter {
+    const ALL: [Self; 2] = [Self::Vo, Self::Decoder];
+
+    const fn property(self) -> &'static CStr {
+        match self {
+            Self::Vo => c"frame-drop-count",
+            Self::Decoder => c"decoder-frame-drop-count",
+        }
+    }
+
+    fn emit(
+        self,
+        generation: u64,
+        mode: FrameGenerationMode,
+        terminal: bool,
+        sample: RifeDropSample,
+    ) {
+        use std::io::Write as _;
+        // mpv exposes VO and decoder drops, not the number of frames presented.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "furami_rife_mpv generation={generation} mode={} phase={} monotonic_us={} sample_us={} property={} count={} presented_count=unavailable",
+            mode.token(),
+            if terminal { "terminal" } else { "sample" },
+            TraceNumber(monotonic_us()),
+            TraceNumber(sample.monotonic_us),
+            self.property()
+                .to_str()
+                .expect("static ASCII property name"),
+            TraceNumber(sample.count),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RifeDropSample {
+    monotonic_us: Option<u64>,
+    count: Option<u64>,
+}
+
+struct TraceNumber(Option<u64>);
+
+impl std::fmt::Display for TraceNumber {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(value) => std::fmt::Display::fmt(&value, out),
+            None => out.write_str("unavailable"),
+        }
+    }
+}
+
+fn monotonic_us() -> Option<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is writable and the fixed clock id needs no extra state.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+        return None;
+    }
+    u64::try_from(i128::from(time.tv_sec) * 1_000_000 + i128::from(time.tv_nsec) / 1_000).ok()
+}
+
+struct RifeLiveTrace {
+    mode: FrameGenerationMode,
+    next_poll: Instant,
+    last: [RifeDropSample; 2],
+}
+
 #[derive(Clone, Copy)]
 enum Pending {
     Pause,
@@ -601,6 +685,13 @@ enum Pending {
         expected: bool,
     },
     Metadata(usize),
+    FrameGenerationMetadata(u64),
+    RifeDropCount(RifeDropCounter),
+    FrameGenerationReset {
+        owner: u64,
+        request: PauseRequestId,
+        paused: bool,
+    },
     Diagnostic {
         generation: u64,
         epoch: u64,
@@ -624,10 +715,16 @@ enum Pending {
 impl Pending {
     fn property(self) -> Option<&'static CStr> {
         Some(match self {
-            Self::PauseSet { .. } | Self::RendererSet { .. } => return None,
+            Self::PauseSet { .. }
+            | Self::RendererSet { .. }
+            | Self::FrameGenerationReset { .. } => {
+                return None;
+            }
             Self::Pause | Self::PauseRead { .. } | Self::RendererPause { .. } => c"pause",
             Self::Metadata(0) => c"video-params",
             Self::Metadata(_) => c"container-fps",
+            Self::FrameGenerationMetadata(_) => FRAME_GENERATION_METADATA,
+            Self::RifeDropCount(counter) => counter.property(),
             Self::RendererRead { property, .. } => super::render_catalog::native_name(property),
             Self::Diagnostic { field, .. } => field.property(),
             #[cfg(test)]
@@ -703,9 +800,13 @@ pub(crate) enum BackendInput {
 }
 pub(crate) struct MpvBackend {
     prefix: String,
+    // Drop before frame_generation: libmpv may recreate the graph using its fds
+    // until mpv_terminate_destroy returns.
     handle: Option<Handle>,
     input: BackendInput,
     nominal_rate_source: Source,
+    frame_generation: Option<FrameGenerationPlan>,
+    rife_live_trace: Option<RifeLiveTrace>,
     audio: AudioSelection,
     gain: PlaybackGain,
     output: OutputPlan,
@@ -754,6 +855,8 @@ pub(crate) struct MpvBackend {
     property_requests: Option<Vec<(u64, &'static CStr, Option<NodeValue>)>>,
     #[cfg(test)]
     fixture_properties: Option<VecDeque<(u64, NodeValue)>>,
+    #[cfg(test)]
+    frame_generation_commands: Option<Vec<(u64, [&'static CStr; 5])>>,
 }
 impl MpvBackend {
     pub(crate) fn new(
@@ -780,6 +883,7 @@ impl MpvBackend {
         prefix: String,
         video: super::qualification::QualificationVideo,
         renderer: super::render_catalog::CompiledRendererSettings,
+        frame_generation: Option<FrameGenerationPlan>,
     ) -> Self {
         Self::from_input(
             prefix,
@@ -793,6 +897,12 @@ impl MpvBackend {
                 reason: crate::domain::output::OutputSilence::NoAvailableOutput,
             },
         )
+        .with_frame_generation(frame_generation)
+    }
+
+    pub(super) fn with_frame_generation(mut self, plan: Option<FrameGenerationPlan>) -> Self {
+        self.frame_generation = plan;
+        self
     }
 
     fn from_input(
@@ -810,6 +920,8 @@ impl MpvBackend {
             handle: None,
             input,
             nominal_rate_source: Source::MpvContainerFps,
+            frame_generation: None,
+            rife_live_trace: None,
             audio,
             gain,
             audio_status: if audio_enabled {
@@ -868,6 +980,8 @@ impl MpvBackend {
             property_requests: None,
             #[cfg(test)]
             fixture_properties: None,
+            #[cfg(test)]
+            frame_generation_commands: None,
         }
     }
     pub(crate) fn with_treatments(
@@ -1393,6 +1507,66 @@ impl MpvBackend {
         }
     }
 
+    fn submit_frame_generation_reset(
+        &mut self,
+        owner: u64,
+        request: PauseRequestId,
+        paused: bool,
+    ) -> Result<(), MediaError> {
+        let id = self.next_internal()?;
+        let pending = Pending::FrameGenerationReset {
+            owner,
+            request,
+            paused,
+        };
+        #[cfg(test)]
+        if let Some(commands) = &mut self.frame_generation_commands {
+            commands.push((id, FRAME_GENERATION_RESET));
+            self.pending.push((id, pending));
+            return Ok(());
+        }
+        let handle = self.handle()?;
+        let [command, label, reset, argument, target] = FRAME_GENERATION_RESET.map(CStr::as_ptr);
+        let argv = [command, label, reset, argument, target, ptr::null()];
+        // SAFETY: The pointers address static, NUL-terminated command strings.
+        // The owner retains this handle, and libmpv copies the argv on submit.
+        let result =
+            unsafe { (handle.functions.command_async)(handle.raw.as_ptr(), id, argv.as_ptr()) };
+        handle.checked(result, "reset frame generation")?;
+        self.pending.push((id, pending));
+        Ok(())
+    }
+
+    fn set_pause(
+        &mut self,
+        owner: u64,
+        request: PauseRequestId,
+        paused: bool,
+    ) -> Result<(), MediaError> {
+        self.paused = paused;
+        self.retire_audio(AudioSilence::Paused);
+        self.set(
+            c"pause",
+            &NodeValue::Flag(paused),
+            Pending::PauseSet {
+                owner,
+                request,
+                expected: paused,
+            },
+        )
+    }
+
+    fn complete_pause_read(&mut self, owner: u64, request: PauseRequestId, paused: bool) {
+        self.joint_pause = Some((
+            owner,
+            PauseObservation {
+                request: Some(request),
+                paused,
+            },
+        ));
+        self.finish_joint_pause();
+    }
+
     fn finish_joint_pause(&mut self) {
         if self.loopback.is_none()
             && self.epoch.is_none()
@@ -1445,6 +1619,43 @@ impl MpvBackend {
             self.emitted.push_back(BackendEvent::PlaybackRestart);
         }
         Ok(())
+    }
+
+    fn poll_rife_live_trace(&mut self) {
+        let Some(trace) = &mut self.rife_live_trace else {
+            return;
+        };
+        if !self.video_started || self.video_ended || self.paused {
+            return;
+        }
+        let now = Instant::now();
+        if now < trace.next_poll {
+            return;
+        }
+        trace.next_poll = now + Duration::from_secs(1);
+        for counter in RifeDropCounter::ALL {
+            if !self.pending.iter().any(
+                |(_, pending)| matches!(pending, Pending::RifeDropCount(waiting) if *waiting == counter),
+            ) && self
+                .get(counter.property(), Pending::RifeDropCount(counter))
+                .is_err()
+            {
+                self.record_rife_drop_count(counter, None);
+            }
+        }
+    }
+
+    fn record_rife_drop_count(&mut self, counter: RifeDropCounter, count: Option<u64>) {
+        if let Some(trace) = &mut self.rife_live_trace {
+            let sample = RifeDropSample {
+                monotonic_us: monotonic_us(),
+                count,
+            };
+            if count.is_some() {
+                trace.last[counter as usize] = sample;
+            }
+            counter.emit(self.generation, trace.mode, false, sample);
+        }
     }
 
     fn reset_startup(&mut self) {
@@ -1522,6 +1733,36 @@ impl MpvBackend {
             }
             return Ok(BackendEvent::Other);
         };
+        if matches!(pending, Pending::RifeDropCount(_)) {
+            // Trace cookies are consumed only by property_reply_event.
+            return Ok(BackendEvent::Other);
+        }
+        if let Pending::FrameGenerationReset {
+            owner,
+            request,
+            paused,
+        } = pending
+        {
+            if kind != ReplyKind::Command {
+                return Ok(BackendEvent::Other);
+            }
+            self.pending.swap_remove(index);
+            if self.video_ended || self.cancelled() {
+                return Ok(BackendEvent::Other);
+            }
+            // lavfi can reject reset before its graph exists as well as after
+            // initialization. Neither rejection can acknowledge a pause or
+            // admit a resume. Keep this failure separate from native proof loss.
+            if error < 0 {
+                return Ok(BackendEvent::FrameGenerationResetFailed { id: owner, error });
+            }
+            if paused {
+                self.complete_pause_read(owner, request, true);
+            } else {
+                self.set_pause(owner, request, false)?;
+            }
+            return Ok(self.emitted.pop_front().unwrap_or(BackendEvent::Other));
+        }
         if let Pending::Diagnostic {
             generation,
             epoch,
@@ -1596,7 +1837,10 @@ impl MpvBackend {
             Pending::RendererRead { .. }
             | Pending::RendererSet { .. }
             | Pending::RendererPause { .. }
-            | Pending::Diagnostic { .. } => {
+            | Pending::Diagnostic { .. }
+            | Pending::FrameGenerationMetadata(_)
+            | Pending::RifeDropCount(_)
+            | Pending::FrameGenerationReset { .. } => {
                 unreachable!("specialized reply handled before generic dispatch")
             }
             Pending::Pause => {
@@ -1652,14 +1896,15 @@ impl MpvBackend {
                     ));
                 }
                 self.paused = expected;
-                self.joint_pause = Some((
-                    owner,
-                    PauseObservation {
-                        request: Some(request),
-                        paused: expected,
-                    },
-                ));
-                self.finish_joint_pause();
+                if self.frame_generation.is_some() && expected {
+                    // Freeze the persistent player first; otherwise the graph
+                    // can acquire new pre-pause references between requests.
+                    if !self.video_ended && !self.cancelled() {
+                        self.submit_frame_generation_reset(owner, request, true)?;
+                    }
+                } else {
+                    self.complete_pause_read(owner, request, expected);
+                }
             }
             Pending::Metadata(field) => {
                 let batch = self.metadata.as_mut().ok_or_else(|| {
@@ -1785,13 +2030,38 @@ impl MpvBackend {
     ) -> Result<BackendEvent, MediaError> {
         // Unknown/late/duplicate cookies own no native payload. In particular a
         // late malformed diagnostic reply cannot become a media failure.
-        let Some((_, pending)) = self.pending.iter().find(|(request, _)| *request == id) else {
+        let Some(index) = self.pending.iter().position(|(request, _)| *request == id) else {
             return Ok(BackendEvent::Other);
         };
-        // A SET cookie cannot own a GET payload, even a malformed one. Keep the
-        // exact outstanding SET available for its own scalar reply.
-        if matches!(pending, Pending::RendererSet { .. }) {
-            return Ok(BackendEvent::Other);
+        match self.pending[index].1 {
+            Pending::RifeDropCount(counter) => {
+                let count = if error < 0 {
+                    None
+                } else {
+                    // SAFETY: Caller supplies the active property reply payload.
+                    match unsafe { self.property_reply_payload(id, data) } {
+                        Ok((name, Some(NodeValue::Int(value))))
+                            if name.as_c_str() == counter.property() =>
+                        {
+                            u64::try_from(value).ok()
+                        }
+                        _ => None,
+                    }
+                };
+                self.pending.swap_remove(index);
+                self.record_rife_drop_count(counter, count);
+                return Ok(BackendEvent::Other);
+            }
+            Pending::FrameGenerationMetadata(epoch) => {
+                self.pending.swap_remove(index);
+                // SAFETY: Caller supplies the active property reply payload.
+                return Ok(unsafe { self.frame_generation_metadata(epoch, error, data) });
+            }
+            // A SET or COMMAND cookie cannot own a GET payload.
+            Pending::RendererSet { .. } | Pending::FrameGenerationReset { .. } => {
+                return Ok(BackendEvent::Other);
+            }
+            _ => {}
         }
         // SAFETY: Caller forwards the active native GET_PROPERTY_REPLY payload.
         match unsafe { self.property_reply_payload(id, data) } {
@@ -1802,6 +2072,41 @@ impl MpvBackend {
             }
             Err(_) if self.invalidate_diagnostic_read(id) => Ok(BackendEvent::Other),
             Err(error) => Err(error),
+        }
+    }
+
+    /// # Safety
+    /// Non-null pointers belong to the active native GET_PROPERTY_REPLY.
+    unsafe fn frame_generation_metadata(
+        &mut self,
+        epoch: u64,
+        error: i32,
+        data: *mut c_void,
+    ) -> BackendEvent {
+        if error < 0 || data.is_null() || self.video_ended {
+            return BackendEvent::Other;
+        }
+        // SAFETY: This is a property event from the pinned client ABI.
+        let property = unsafe { &*data.cast::<MpvPropertyEvent>() };
+        if property.name.is_null()
+            || property.format != 6
+            || property.data.is_null()
+            || unsafe { CStr::from_ptr(property.name) } != FRAME_GENERATION_METADATA
+        {
+            return BackendEvent::Other;
+        }
+        // SAFETY: Format NODE owns this node; format STRING owns its C string.
+        let node = unsafe { &*property.data.cast::<MpvNode>() };
+        if node.format != 1 {
+            return BackendEvent::Other;
+        }
+        let text = unsafe { node.value.string };
+        if text.is_null() {
+            return BackendEvent::Other;
+        }
+        match FrameGenerationSample::parse(unsafe { CStr::from_ptr(text) }) {
+            Some(sample) => BackendEvent::FrameGenerationSample { epoch, sample },
+            None => BackendEvent::Other,
         }
     }
 
@@ -1922,6 +2227,7 @@ impl MpvBackend {
                     && matches!(
                         pending,
                         Pending::Diagnostic { .. }
+                            | Pending::FrameGenerationMetadata(_)
                             | Pending::RendererRead { .. }
                             | Pending::RendererSet { .. }
                             | Pending::RendererPause { .. }
@@ -1929,6 +2235,19 @@ impl MpvBackend {
             }) =>
             {
                 Ok(BackendEvent::Other)
+            }
+            5 if self.pending.iter().any(|(request, pending)| {
+                *request == event.reply_userdata
+                    && matches!(pending, Pending::FrameGenerationReset { .. })
+            }) =>
+            {
+                self.reply(
+                    event.reply_userdata,
+                    ReplyKind::Command,
+                    event.error,
+                    None,
+                    None,
+                )
             }
             5 => {
                 // Command result is owned before leaving native event lifetime,
@@ -1955,6 +2274,11 @@ impl MpvBackend {
             8 => Ok(BackendEvent::FileLoaded),
             17 => Ok(self.reconfiguration_event()),
             18 => Ok(BackendEvent::Other),
+            20 if self.frame_generation.is_some() => {
+                // A mpv seek (including file-loop restart) clears lavfi's
+                // graph and may restart its private per-instance counters.
+                Ok(BackendEvent::FrameGenerationDiscontinuity)
+            }
             21 => {
                 if self.video_ended || self.cancelled() {
                     Ok(BackendEvent::Other)
@@ -2031,11 +2355,101 @@ fn submit_loadfile(handle: &Handle, id: RequestId, path: &CStr) -> Result<(), Me
         unsafe { (handle.functions.command_async)(handle.raw.as_ptr(), id.get(), argv.as_ptr()) };
     handle.checked(result, "loadfile")
 }
+enum InputOption<'a> {
+    String(&'a CStr),
+    Double(f64),
+}
+
+impl MpvBackend {
+    fn input_options(
+        &self,
+        mut put: impl FnMut(&CStr, InputOption<'_>) -> Result<(), MediaError>,
+    ) -> Result<Source, MediaError> {
+        use InputOption::{Double, String};
+
+        if let Some(plan) = &self.frame_generation {
+            let device = CString::new(plan.uuid_string()).expect("validated device UUID");
+            let filter = CString::new(plan.filter_spec()).expect("validated filter specification");
+            for (name, value) in [
+                (c"vulkan-device", device.as_c_str()),
+                (c"vf", filter.as_c_str()),
+                (c"untimed", c"no"),
+                (c"correct-pts", c"yes"),
+                (c"video-latency-hacks", c"no"),
+                (c"video-sync", c"audio"),
+            ] {
+                put(name, String(value))?;
+            }
+        }
+        let source = match &self.input {
+            BackendInput::Capture(input) => {
+                let source = if self.frame_generation.is_none() {
+                    put(c"untimed", String(c"yes"))?;
+                    put(c"correct-pts", String(c"no"))?;
+                    put(c"video-latency-hacks", String(c"yes"))?;
+                    let rate = input.requested().mode.rate;
+                    put(
+                        c"container-fps-override",
+                        Double(f64::from(rate.numerator()) / f64::from(rate.denominator())),
+                    )?;
+                    Source::MpvConfiguredContainerFps
+                } else {
+                    Source::MpvContainerFps
+                };
+                put(
+                    c"pause",
+                    String(if self.playback == InitialPlayback::Paused {
+                        c"yes"
+                    } else {
+                        c"no"
+                    }),
+                )?;
+                put(c"demuxer-lavf-format", String(c"v4l2"))?;
+                let lavf_options = if self.frame_generation.is_some() {
+                    input.lavf_options_sequential()
+                } else {
+                    input.lavf_options()
+                };
+                put(c"demuxer-lavf-o", String(lavf_options))?;
+                source
+            }
+            BackendInput::QualificationVideo { .. } => {
+                put(c"demuxer", String(c"lavf"))?;
+                put(c"demuxer-lavf-format", String(c"yuv4mpegpipe"))?;
+                if self.frame_generation.is_none() {
+                    put(c"untimed", String(c"no"))?;
+                    put(c"correct-pts", String(c"yes"))?;
+                }
+                for (name, value) in [
+                    (c"pause", c"no"),
+                    (c"loop-file", c"inf"),
+                    (c"sub-auto", c"no"),
+                    (c"audio-file-auto", c"no"),
+                ] {
+                    put(name, String(value))?;
+                }
+                Source::MpvContainerFps
+            }
+        };
+        Ok(source)
+    }
+}
+
 impl OwnerBackend for MpvBackend {
     fn initialize(&mut self, token: SurfaceToken, stop: &StopFlag) -> Result<(), MediaError> {
         self.clear_diagnostics();
         check_stop(stop)?;
         self.generation = token.generation.get();
+        if std::env::var_os("FURAMI_RIFE_LIVE_TRACE").is_some_and(|value| value == "1") {
+            self.rife_live_trace = Some(RifeLiveTrace {
+                mode: self
+                    .frame_generation
+                    .as_ref()
+                    .map_or(FrameGenerationMode::Off, FrameGenerationPlan::mode),
+                next_poll: Instant::now(),
+                last: [RifeDropSample::default(); 2],
+            });
+        }
         self.owner_cancel = Some(stop.audio_cancel());
         if self.audio.enabled() {
             self.audio_status = AudioAvailability::Silent {
@@ -2079,42 +2493,10 @@ impl OwnerBackend for MpvBackend {
             handle.option(name, value)?;
         }
         check_stop(stop)?;
-        match &self.input {
-            BackendInput::Capture(input) => {
-                handle.option(c"untimed", c"yes")?;
-                handle.option(c"correct-pts", c"no")?;
-                handle.option(c"video-latency-hacks", c"yes")?;
-                let rate = input.requested().mode.rate;
-                handle.option_double(
-                    c"container-fps-override",
-                    f64::from(rate.numerator()) / f64::from(rate.denominator()),
-                )?;
-                handle.option(
-                    c"pause",
-                    if self.playback == InitialPlayback::Paused {
-                        c"yes"
-                    } else {
-                        c"no"
-                    },
-                )?;
-                handle.option(c"demuxer-lavf-format", c"v4l2")?;
-                handle.option(c"demuxer-lavf-o", input.lavf_options())?;
-            }
-            BackendInput::QualificationVideo { .. } => {
-                for (name, value) in [
-                    (c"demuxer", c"lavf"),
-                    (c"demuxer-lavf-format", c"yuv4mpegpipe"),
-                    (c"untimed", c"no"),
-                    (c"correct-pts", c"yes"),
-                    (c"pause", c"no"),
-                    (c"loop-file", c"inf"),
-                    (c"sub-auto", c"no"),
-                    (c"audio-file-auto", c"no"),
-                ] {
-                    handle.option(name, value)?;
-                }
-            }
-        }
+        let nominal_rate_source = self.input_options(|name, value| match value {
+            InputOption::String(value) => handle.option(name, value),
+            InputOption::Double(value) => handle.option_double(name, value),
+        })?;
         handle.option(c"audio", c"no")?;
         check_stop(stop)?;
         let xid = CString::new(token.xid.get().to_string())
@@ -2146,10 +2528,7 @@ impl OwnerBackend for MpvBackend {
             generation = token.generation.get(),
             window_id = token.xid.get(),
         );
-        self.nominal_rate_source = match &self.input {
-            BackendInput::Capture(_) => Source::MpvConfiguredContainerFps,
-            BackendInput::QualificationVideo { .. } => Source::MpvContainerFps,
-        };
+        self.nominal_rate_source = nominal_rate_source;
         self.record_initialized_diagnostics(client_api, &version);
         Ok(())
     }
@@ -2187,17 +2566,12 @@ impl OwnerBackend for MpvBackend {
                         "resume requires a fresh applied session",
                     ));
                 }
-                self.paused = paused;
-                self.retire_audio(AudioSilence::Paused);
-                self.set(
-                    c"pause",
-                    &NodeValue::Flag(paused),
-                    Pending::PauseSet {
-                        owner: id.get(),
-                        request,
-                        expected: paused,
-                    },
-                )
+                if self.frame_generation.is_some() && !paused {
+                    // Qualification may resume this owner only after reset.
+                    self.submit_frame_generation_reset(id.get(), request, false)
+                } else {
+                    self.set_pause(id.get(), request, paused)
+                }
             }
             BackendCommand::SetGain(gain) => {
                 self.gain = gain;
@@ -2298,6 +2672,12 @@ impl OwnerBackend for MpvBackend {
             }
             BackendCommand::LoadInput => {
                 self.reset_startup();
+                if let Some(trace) = &mut self.rife_live_trace {
+                    trace.last = [RifeDropSample::default(); 2];
+                    trace.next_poll = Instant::now();
+                    self.pending
+                        .retain(|(_, pending)| !matches!(pending, Pending::RifeDropCount(_)));
+                }
                 tracing::info!(event_code = "mpv_loadfile_submit", request_id = id.get(),);
                 self.load_id = Some(id.get());
                 let handle = self.handle()?;
@@ -2311,6 +2691,7 @@ impl OwnerBackend for MpvBackend {
     }
     fn next_event(&mut self) -> Result<BackendEvent, MediaError> {
         self.drive_audio();
+        self.poll_rife_live_trace();
         if let Some(event) = self.emitted.pop_front() {
             return Ok(event);
         }
@@ -2346,6 +2727,27 @@ impl OwnerBackend for MpvBackend {
         }
         Ok(None)
     }
+    fn frame_generation_rate(&self) -> Option<FrameRate> {
+        self.frame_generation
+            .as_ref()
+            .map(FrameGenerationPlan::input_rate)
+    }
+    fn refresh_frame_generation(&mut self, epoch: u64) {
+        if self.frame_generation.is_some()
+            && !self
+                .pending
+                .iter()
+                .any(|(_, pending)| matches!(pending, Pending::FrameGenerationMetadata(_)))
+        {
+            // A rejected or unavailable read provides no evidence. Keep one
+            // outstanding request and let the independent attestation window
+            // decide failure rather than poisoning ordinary video readiness.
+            let _ = self.get(
+                FRAME_GENERATION_METADATA,
+                Pending::FrameGenerationMetadata(epoch),
+            );
+        }
+    }
     fn audio_status(&self) -> AudioAvailability {
         self.audio_status.clone()
     }
@@ -2359,6 +2761,17 @@ impl OwnerBackend for MpvBackend {
         self.initial_treatments.take()
     }
     fn shutdown(&mut self) -> Result<(), MediaError> {
+        if let Some(trace) = self.rife_live_trace.take() {
+            // Cached async results: never make retirement wait on a new mpv query.
+            for counter in RifeDropCounter::ALL {
+                counter.emit(
+                    self.generation,
+                    trace.mode,
+                    true,
+                    trace.last[counter as usize],
+                );
+            }
+        }
         self.reset_startup();
         self.video_ended = true;
         // Retain the video handle/native lease until actual child reap AND
@@ -3224,6 +3637,7 @@ mod reply_tests {
     use crate::{
         capture::{input::CaptureSelection, linux},
         domain::capture::{CaptureMode, CapturedFourCc, FrameRate},
+        media::frame_generation::{FrameGenerationMode, FrameGenerationPlan},
     };
 
     fn backend() -> MpvBackend {
@@ -3247,6 +3661,24 @@ mod reply_tests {
                 reason: crate::domain::output::OutputSilence::NoAvailableOutput,
             },
         )
+    }
+
+    fn generation_backend(mode: FrameGenerationMode, rate: FrameRate) -> MpvBackend {
+        let mut backend = backend();
+        backend.frame_generation = Some(
+            FrameGenerationPlan::new(
+                mode,
+                [0x11; 16],
+                rate,
+                crate::media::rife_install::fixture_install(),
+            )
+            .expect("fixture plan without GPU probe"),
+        );
+        backend.generation = 1;
+        backend.record_initialized_diagnostics(0x0002_0005, "mpv v0.41.0");
+        backend.property_requests = Some(Vec::new());
+        backend.emitted.clear();
+        backend
     }
 
     fn diagnostic_backend() -> MpvBackend {
@@ -3933,6 +4365,360 @@ mod reply_tests {
         );
     }
 
+    fn generation_metadata_reply(backend: &mut MpvBackend, id: u64, text: &CStr) -> BackendEvent {
+        let mut node = MpvNode {
+            format: 1,
+            value: MpvNodeValue {
+                string: text.as_ptr().cast_mut(),
+            },
+        };
+        let mut property = MpvPropertyEvent {
+            name: FRAME_GENERATION_METADATA.as_ptr(),
+            format: 6,
+            data: ptr::from_mut(&mut node).cast(),
+        };
+        let event = MpvEvent {
+            event_id: 3,
+            reply_userdata: id,
+            error: 0,
+            data: ptr::from_mut(&mut property).cast(),
+        };
+        // SAFETY: Both native wrappers and the borrowed CString live through dispatch.
+        unsafe { backend.native_event(&event) }.unwrap()
+    }
+
+    fn input_options(backend: &MpvBackend) -> (Vec<(String, String)>, Source) {
+        let mut options = Vec::new();
+        let source = backend
+            .input_options(|name, value| {
+                let value = match value {
+                    InputOption::String(value) => value.to_str().unwrap().into(),
+                    InputOption::Double(value) => value.to_string(),
+                };
+                options.push((name.to_str().unwrap().into(), value));
+                Ok(())
+            })
+            .unwrap();
+        (options, source)
+    }
+
+    #[test]
+    fn frame_generation_off_preserves_capture_options_and_nominal_provenance() {
+        let off = backend();
+        let BackendInput::Capture(input) = &off.input else {
+            unreachable!("capture fixture")
+        };
+        let (options, source) = input_options(&off);
+        let options: Vec<_> = options
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("untimed", "yes"),
+                ("correct-pts", "no"),
+                ("video-latency-hacks", "yes"),
+                ("container-fps-override", "60"),
+                ("pause", "no"),
+                ("demuxer-lavf-format", "v4l2"),
+                ("demuxer-lavf-o", input.lavf_options().to_str().unwrap()),
+            ]
+        );
+        assert_eq!(source, Source::MpvConfiguredContainerFps);
+        assert!(off.frame_generation_rate().is_none());
+    }
+
+    #[test]
+    fn frame_generation_active_pins_device_filter_and_temporal_options_with_unforced_provenance() {
+        let rate = FrameRate::new(60000, 1001).unwrap();
+        let backend = generation_backend(FrameGenerationMode::Twice, rate);
+        let BackendInput::Capture(input) = &backend.input else {
+            unreachable!("capture fixture")
+        };
+        let filter = backend.frame_generation.as_ref().unwrap().filter_spec();
+        let (options, source) = input_options(&backend);
+        let options: Vec<_> = options
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            &options[..6],
+            &[
+                ("vulkan-device", "11111111-1111-1111-1111-111111111111"),
+                ("vf", filter.as_str()),
+                ("untimed", "no"),
+                ("correct-pts", "yes"),
+                ("video-latency-hacks", "no"),
+                ("video-sync", "audio"),
+            ]
+        );
+        assert!(
+            options.contains(&(
+                "demuxer-lavf-o",
+                input.lavf_options_sequential().to_str().unwrap(),
+            )),
+            "timed frame generation must keep sequential V4L2 delivery without furami_latest drops: {options:?}"
+        );
+        assert!(
+            options
+                .iter()
+                .all(|(name, _)| *name != "container-fps-override")
+        );
+        assert_eq!(source, Source::MpvContainerFps);
+        assert_eq!(backend.frame_generation_rate(), Some(rate));
+    }
+
+    #[test]
+    fn frame_generation_metadata_requires_wellformed_current_epoch_records() {
+        let rate = FrameRate::new(60, 1).unwrap();
+        let mut backend = generation_backend(FrameGenerationMode::Quadruple, rate);
+        backend.refresh_frame_generation(3);
+        let id = backend.pending[0].0;
+        backend.refresh_frame_generation(4);
+        let text = c"v1:generating:4:2";
+        assert_eq!(
+            generation_metadata_reply(&mut backend, id, text),
+            BackendEvent::FrameGenerationSample {
+                epoch: 3,
+                sample: FrameGenerationSample::parse(text).unwrap(),
+            }
+        );
+        backend.refresh_frame_generation(4);
+        let fresh = backend.pending[0].0;
+        let text = c"v1:failed:9:5";
+        assert_eq!(
+            generation_metadata_reply(&mut backend, id, text),
+            BackendEvent::Other
+        );
+        assert_eq!(
+            generation_metadata_reply(&mut backend, fresh, text),
+            BackendEvent::FrameGenerationSample {
+                epoch: 4,
+                sample: FrameGenerationSample::parse(text).unwrap(),
+            }
+        );
+        let invalid = [
+            c"v1:failed:9:5:extra",
+            c"v2:failed:9:5",
+            c"v1:failed:-1:5",
+            c"v1:failed:9:-5",
+            c"v1:unknown:9:5",
+            c"v1:failed:09:5",
+            c"v1:failed:9:05",
+        ];
+        for text in invalid {
+            backend.refresh_frame_generation(5);
+            let id = backend.pending[0].0;
+            assert_eq!(
+                generation_metadata_reply(&mut backend, id, text),
+                BackendEvent::Other
+            );
+        }
+        // Rejected records do not prevent another sample from being read.
+        backend.refresh_frame_generation(6);
+        let id = backend.pending[0].0;
+        assert!(matches!(
+            generation_metadata_reply(&mut backend, id, c"v1:generating:10:6"),
+            BackendEvent::FrameGenerationSample { epoch: 6, .. }
+        ));
+    }
+
+    #[test]
+    fn frame_generation_pause_ack_requires_fresh_readback_and_successful_reset() {
+        let rate = FrameRate::new(60, 1).unwrap();
+        let request = PauseRequestId::new(9).unwrap();
+        for error in [0, -12] {
+            let mut backend = generation_backend(FrameGenerationMode::Quadruple, rate);
+            backend.frame_generation_commands = Some(Vec::new());
+            backend
+                .submit(
+                    RequestId::for_test(7),
+                    BackendCommand::SetPaused {
+                        request,
+                        paused: true,
+                    },
+                )
+                .unwrap();
+            let requests = backend.property_requests.as_ref().unwrap();
+            let (set, name, value) = &requests[0];
+            assert_eq!(
+                (*name, value.as_ref()),
+                (c"pause", Some(&NodeValue::Flag(true)))
+            );
+            assert_eq!(
+                backend
+                    .reply(*set, ReplyKind::SetProperty, 0, None, None)
+                    .unwrap(),
+                BackendEvent::Other
+            );
+            let read = backend.pending[0].0;
+            assert!(
+                backend
+                    .frame_generation_commands
+                    .as_ref()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                startup_reply(&mut backend, (read, c"pause"), Some(NodeValue::Flag(true))),
+                BackendEvent::Other
+            );
+            let (id, command) = backend.frame_generation_commands.as_ref().unwrap()[0];
+            assert_eq!(command, FRAME_GENERATION_RESET);
+            let mut event = MpvEvent {
+                event_id: 4,
+                reply_userdata: id,
+                error,
+                data: ptr::null_mut(),
+            };
+            // SAFETY: SET_PROPERTY_REPLY carries no payload. Its cookie cannot
+            // finish the request, which belongs to a COMMAND_REPLY.
+            assert_eq!(
+                unsafe { backend.native_event(&event) }.unwrap(),
+                BackendEvent::Other
+            );
+            event.event_id = 5;
+            // SAFETY: The scalar-only COMMAND_REPLY owns no result here.
+            let reply = unsafe { backend.native_event(&event) }.unwrap();
+            if error == 0 {
+                assert_eq!(
+                    reply,
+                    BackendEvent::PauseObserved(PauseObservation {
+                        request: Some(request),
+                        paused: true,
+                    })
+                );
+                assert_eq!(
+                    backend.next_event().unwrap(),
+                    BackendEvent::CommandReply { id: 7, error: 0 }
+                );
+            } else {
+                assert_eq!(
+                    reply,
+                    BackendEvent::FrameGenerationResetFailed { id: 7, error }
+                );
+                // A failed reset must not leave a successful pause or owner reply queued.
+                assert_eq!(startup_event(&mut backend, 0), BackendEvent::None);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_generation_qualification_resume_only_unpauses_after_its_reset() {
+        let rate = FrameRate::new(30, 1).unwrap();
+        let mut backend = generation_backend(FrameGenerationMode::Twice, rate);
+        // A paused qualification profile may resume the same owner, while a
+        // live capture still rejects resume without a fresh applied session.
+        let fixture = std::env::temp_dir().join(format!("furami-framegen-{}", std::process::id()));
+        std::fs::write(
+            &fixture,
+            b"YUV4MPEG2 W320 H180 F30:1 Ip A1:1 C420jpeg\nFRAME\n",
+        )
+        .unwrap();
+        backend.input = BackendInput::QualificationVideo {
+            video: crate::media::qualification::QualificationVideo::open(&fixture)
+                .expect("valid fixture path"),
+            renderer: super::super::render_catalog::compile_renderer(
+                &crate::domain::render::RendererSettings::default(),
+                &super::super::render_catalog::fixture_capabilities(),
+            )
+            .expect("fixture default renderer compiles"),
+        };
+        std::fs::remove_file(&fixture).unwrap();
+        backend.frame_generation_commands = Some(Vec::new());
+        let request = PauseRequestId::new(4).unwrap();
+        backend.paused = true;
+        let submit_resume = |backend: &mut MpvBackend, id| {
+            backend
+                .submit(
+                    RequestId::for_test(id),
+                    BackendCommand::SetPaused {
+                        request,
+                        paused: false,
+                    },
+                )
+                .unwrap();
+        };
+        submit_resume(&mut backend, 11);
+        let (id, command) = backend.frame_generation_commands.as_ref().unwrap()[0];
+        assert_eq!(command, FRAME_GENERATION_RESET);
+        assert!(backend.property_requests.as_ref().unwrap().is_empty());
+        let mut event = MpvEvent {
+            event_id: 5,
+            reply_userdata: id,
+            error: -12,
+            data: ptr::null_mut(),
+        };
+        // SAFETY: The scalar-only COMMAND_REPLY carries no borrowed result.
+        assert_eq!(
+            unsafe { backend.native_event(&event) }.unwrap(),
+            BackendEvent::FrameGenerationResetFailed { id: 11, error: -12 }
+        );
+        assert!(backend.paused);
+        assert!(backend.property_requests.as_ref().unwrap().is_empty());
+
+        submit_resume(&mut backend, 12);
+        // The rejected request's duplicate must not unpause or complete the new one.
+        event.error = 0;
+        assert_eq!(
+            unsafe { backend.native_event(&event) }.unwrap(),
+            BackendEvent::Other
+        );
+        assert!(backend.paused);
+        assert!(backend.property_requests.as_ref().unwrap().is_empty());
+        event.reply_userdata = backend.frame_generation_commands.as_ref().unwrap()[1].0;
+        assert_eq!(
+            unsafe { backend.native_event(&event) }.unwrap(),
+            BackendEvent::Other
+        );
+        let requests = backend.property_requests.as_ref().unwrap();
+        let (set, name, value) = &requests[0];
+        assert_eq!(
+            (*name, value.as_ref()),
+            (c"pause", Some(&NodeValue::Flag(false)))
+        );
+        backend
+            .reply(*set, ReplyKind::SetProperty, 0, None, None)
+            .unwrap();
+        let read = backend.pending[0].0;
+        assert_eq!(
+            startup_reply(&mut backend, (read, c"pause"), Some(NodeValue::Flag(false))),
+            BackendEvent::PauseObserved(PauseObservation {
+                request: Some(request),
+                paused: false,
+            })
+        );
+        assert_eq!(
+            backend.next_event().unwrap(),
+            BackendEvent::CommandReply { id: 12, error: 0 }
+        );
+    }
+
+    #[test]
+    fn frame_generation_seek_and_reconfig_preserve_the_invalidation_boundary() {
+        let rate = FrameRate::new(60, 1).unwrap();
+        let mut backend = generation_backend(FrameGenerationMode::Twice, rate);
+        backend.refresh_frame_generation(3);
+        let id = backend.pending[0].0;
+        assert_eq!(
+            startup_event(&mut backend, 20),
+            BackendEvent::FrameGenerationDiscontinuity
+        );
+        assert!(matches!(
+            generation_metadata_reply(&mut backend, id, c"v1:generating:4:2"),
+            BackendEvent::FrameGenerationSample { epoch: 3, .. }
+        ));
+        // Reconfig still publishes both the renderer invalidation and refresh.
+        assert!(matches!(
+            startup_event(&mut backend, 17),
+            BackendEvent::Diagnostics(observation)
+                if observation.backend == BackendObservation::Unavailable(BackendUnavailable::Invalidated)
+        ));
+        assert_eq!(backend.next_event().unwrap(), BackendEvent::VideoReconfig);
+        assert_eq!(startup_event(&mut self::backend(), 20), BackendEvent::Other);
+    }
+
     #[test]
     fn native_dispatch_ignores_malformed_command_result_for_diagnostic_cookie_before_decode() {
         let mut backend = diagnostic_backend();
@@ -4597,7 +5383,10 @@ mod reply_tests {
     #[test]
     fn superseded_attach_completes_across_actual_mailbox_and_gate_then_admits_fresh_epoch() {
         use crate::{
-            app::ports::{ImmediateIntent, SessionEvent, SessionRunner, StopReason, SubmitStatus},
+            app::ports::{
+                ImmediateIntent, SessionEvent, SessionOpenOptions, SessionRunner, StopReason,
+                SubmitStatus,
+            },
             domain::state::{ApplyId, AttemptKey, AttemptPurpose},
             media::{
                 controller::{
@@ -4669,9 +5458,12 @@ mod reply_tests {
             crate::media::controller::test_support::prepared_treatments(
                 &crate::domain::render::RendererSettings::default(),
             ),
-            PlaybackGain::default(),
-            InitialPlayback::Live,
-            initial,
+            SessionOpenOptions {
+                gain: PlaybackGain::default(),
+                playback: InitialPlayback::Live,
+                output: initial,
+                frame_generation: None,
+            },
         )
         .unwrap();
         assert!(gate.take_native_update().create_native);

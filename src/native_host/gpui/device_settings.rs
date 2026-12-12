@@ -148,7 +148,7 @@ impl DeviceSettings {
         }
     }
 
-    fn handle_row(
+    pub(super) fn handle_row(
         rows: &RefCell<HashMap<String, FocusHandle>>,
         key: &str,
         cx: &App,
@@ -159,7 +159,7 @@ impl DeviceSettings {
             .clone()
     }
 
-    fn retain_rows(rows: &RefCell<HashMap<String, FocusHandle>>, keys: &[String]) {
+    pub(super) fn retain_rows(rows: &RefCell<HashMap<String, FocusHandle>>, keys: &[String]) {
         rows.borrow_mut().retain(|key, _| keys.contains(key));
     }
 
@@ -178,7 +178,7 @@ impl DeviceSettings {
 
 /// Lexical decimal token check, mirroring the runtime's `capture_catalog::decimal`
 /// contract: `0` or a non-zero-leading digit string, never a float conversion.
-fn decimal_token(value: &str) -> Option<u64> {
+pub(super) fn decimal_token(value: &str) -> Option<u64> {
     if value.is_empty()
         || !value.bytes().all(|byte| byte.is_ascii_digit())
         || (value.len() > 1 && value.starts_with('0'))
@@ -283,7 +283,7 @@ fn output_status_lines(output: &Output) -> Vec<String> {
 
 // ── Dispatch ────────────────────────────────────────────────────────────────
 
-fn accepts_settings(state: &HostState, popup: Popup) -> bool {
+pub(super) fn accepts_settings(state: &HostState, popup: Popup) -> bool {
     state.chrome.popup() == Some(popup)
         && state.accepts_input()
         && state.view.close_dialog.is_empty()
@@ -1088,7 +1088,7 @@ fn choice_row_id(choice: Choice, key: &str) -> String {
 // ── Controls ────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LabelVariant {
+pub(super) enum LabelVariant {
     Secondary,
     Note,
     Error,
@@ -1096,7 +1096,7 @@ enum LabelVariant {
 
 /// Plain-text Brume label. GPUI text is never interpreted as markup, so device
 /// names, reasons and diagnostics paint directly.
-fn label(text: &str, variant: LabelVariant) -> Div {
+pub(super) fn label(text: &str, variant: LabelVariant) -> Div {
     let (size, color) = match variant {
         LabelVariant::Secondary => (brume::FONT_SIZE, brume::SECONDARY),
         LabelVariant::Note => (brume::FONT_SIZE_SMALL, brume::SECONDARY),
@@ -1110,7 +1110,7 @@ fn label(text: &str, variant: LabelVariant) -> Div {
 }
 
 /// Multi-line note block with one stable accessible identity.
-fn status_block(lines: Vec<String>, id: &'static str) -> Stateful<Div> {
+pub(super) fn status_block(lines: Vec<String>, id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
         .accessibility_id(id)
@@ -1177,7 +1177,7 @@ fn icon_button(
 /// Collapsed dropdown trigger: the projected choice label, a chevron and the
 /// shared 36 px control geometry.
 #[allow(clippy::too_many_arguments)]
-fn choice_trigger(
+pub(super) fn choice_trigger(
     id: &'static str,
     accessible: &'static str,
     display: String,
@@ -1252,7 +1252,7 @@ fn choice_trigger(
 /// One dropdown option. Unavailable rows stay listed but disabled; their
 /// reason is carried by the accessible name, not a paragraph.
 #[allow(clippy::too_many_arguments)]
-fn choice_option(
+pub(super) fn choice_option(
     (id, name): (String, String),
     caption: String,
     reason: String,
@@ -1558,6 +1558,7 @@ mod tests {
                 oversized_reports: "0".into(),
                 folder_state: "Idle",
             },
+            frame_generation: super::super::frame_generation::test_projection(),
             intent_error: None,
         }
     }

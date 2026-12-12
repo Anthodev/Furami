@@ -49,6 +49,10 @@
         {
           "file": "patches/ffmpeg-v4l2-latest.patch",
           "sha256": "2efcd813d18a2b974d00415b61e1bc8011324c78dd173b97b8fec319ad4a34e0"
+        },
+        {
+          "file": "patches/ffmpeg-furami-framegen.patch",
+          "sha256": "237acc2789599780b4b74c829481adc4f7cba5ba41b9c448cce746fc97b3d0af"
         }
       ]
     }

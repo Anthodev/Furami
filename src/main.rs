@@ -12,6 +12,7 @@ use furami::{
         AudioError, AudioSelection, AudioSourceIdentity, ObservationEpoch, WatchId, WatchStamp,
     },
     domain::state::DraftSettings,
+    media::frame_generation::{FrameGenerationMode, FrameGenerationStatus},
 };
 use std::ffi::{OsStr, OsString};
 use std::os::unix::process::CommandExt;
@@ -96,7 +97,25 @@ fn no_fallback_already_set(value: Option<&OsStr>) -> bool {
 }
 
 fn main() -> ExitCode {
-    let arguments = match StartupArguments::parse(std::env::args_os().skip(1)) {
+    const PRINT_RIFE_HELPER_TRUST: &str = "--print-rife-helper-trust";
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|arg| arg == PRINT_RIFE_HELPER_TRUST) {
+        if args.len() != 1 {
+            eprintln!("furami: {PRINT_RIFE_HELPER_TRUST} cannot be combined with other arguments");
+            return ExitCode::FAILURE;
+        }
+        return match furami::media::rife_install::write_helper_trust(
+            std::io::stdout().lock(),
+            furami::media::rife_install::release,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("furami: {PRINT_RIFE_HELPER_TRUST}: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let arguments = match StartupArguments::parse(args) {
         Ok(arguments) => arguments,
         Err(error) => {
             let failure = error.diagnostic();
@@ -216,11 +235,11 @@ struct StartupArguments {
     list_audio_sources: bool,
     qualification_stdin: bool,
     qualification_video: Option<std::path::PathBuf>,
+    qualification_frame_generation: Option<FrameGenerationMode>,
 }
 
 impl StartupArguments {
-    fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, StartupError> {
-        let args: Vec<_> = args.into_iter().collect();
+    fn parse(args: Vec<OsString>) -> Result<Self, StartupError> {
         let qualification = args
             .iter()
             .any(|argument| argument == "--qualification-video");
@@ -239,6 +258,7 @@ impl StartupArguments {
         let (mut audio_off, mut list_audio_sources, mut qualification_stdin) =
             (false, false, false);
         let mut qualification_video = None;
+        let mut qualification_frame_generation = None;
         while let Some(flag) = args.next() {
             let text = flag.to_str().ok_or_else(|| {
                 CaptureArgumentError::InvalidArgument("flag must be UTF-8".into())
@@ -253,6 +273,21 @@ impl StartupArguments {
                         .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
                         .ok_or(StartupError::QualificationArguments)?;
                     qualification_video = Some(std::path::PathBuf::from(path));
+                }
+                "--qualification-frame-generation" => {
+                    if qualification_frame_generation.is_some() {
+                        return Err(StartupError::QualificationArguments);
+                    }
+                    let value = args
+                        .next()
+                        .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
+                        .and_then(|value| value.into_string().ok())
+                        .ok_or(StartupError::QualificationArguments)?;
+                    // Omit the flag for native playback.
+                    let mode = FrameGenerationMode::from_token(&value)
+                        .filter(|mode| *mode != FrameGenerationMode::Off)
+                        .ok_or(StartupError::QualificationArguments)?;
+                    qualification_frame_generation = Some(mode);
                 }
                 "--capture-audio-source" => {
                     if audio_source.is_some() {
@@ -305,6 +340,7 @@ impl StartupArguments {
             }
         }
         if (qualification_stdin && qualification_video.is_none())
+            || (qualification_frame_generation.is_some() && qualification_video.is_none())
             || (qualification_video.is_some()
                 && (!video_args.is_empty()
                     || audio_source.is_some()
@@ -320,6 +356,7 @@ impl StartupArguments {
             list_audio_sources,
             qualification_stdin,
             qualification_video,
+            qualification_frame_generation,
         })
     }
     fn capture_audio(
@@ -398,15 +435,52 @@ fn run_qualification(
         &capabilities,
     )
     .map_err(|_| StartupError::QualificationRenderer)?;
+    let frame_generation =
+        qualification_frame_generation(arguments.qualification_frame_generation, &video);
+    if let Some(reason) = frame_generation.status().reason() {
+        tracing::warn!(
+            event_code = "qualification_frame_generation_unavailable",
+            frame_generation_reason = reason.token()
+        );
+    }
     furami::native_host::run_gpui_qualification_application(
         &prefix,
         &display,
         video,
         renderer,
+        frame_generation,
         arguments.qualification_stdin,
         diagnostics,
     )?;
     Ok(())
+}
+
+/// Freeze a verified RIFE plan before the GPUI route starts. Qualification
+/// never downloads RIFE or silently substitutes another multiplier.
+fn qualification_frame_generation(
+    requested: Option<FrameGenerationMode>,
+    video: &furami::media::qualification::QualificationVideo,
+) -> furami::media::qualification::QualificationFrameGeneration {
+    use furami::media::qualification::QualificationFrameGeneration;
+    let Some(requested) = requested else {
+        return QualificationFrameGeneration::new(
+            FrameGenerationMode::Off,
+            None,
+            FrameGenerationStatus::Off,
+        );
+    };
+    match furami::media::frame_generation::plan_for_qualification(requested, video) {
+        Ok(plan) => QualificationFrameGeneration::new(
+            requested,
+            Some(plan),
+            FrameGenerationStatus::Starting,
+        ),
+        Err(reason) => QualificationFrameGeneration::new(
+            requested,
+            None,
+            FrameGenerationStatus::Unavailable(reason),
+        ),
+    }
 }
 
 fn run_with_arguments(
@@ -889,7 +963,7 @@ mod tests {
     fn qualification_arguments_are_exclusive_and_keep_unix_path_bytes() {
         use std::os::unix::ffi::OsStringExt;
         let path = OsString::from_vec(b"/tmp/qualification-\xff.y4m".to_vec());
-        let parsed = StartupArguments::parse([
+        let parsed = StartupArguments::parse(vec![
             OsString::from("--qualification-video"),
             path.clone(),
             OsString::from("--qualification-stdin"),
@@ -955,5 +1029,97 @@ mod tests {
 
         let inventory = StartupArguments::parse(args(&["--list-audio-sources"])).unwrap();
         assert!(inventory.list_audio_sources && inventory.qualification_video.is_none());
+    }
+
+    #[test]
+    fn qualification_frame_generation_requires_video_and_an_explicit_multiplier() {
+        let parsed = StartupArguments::parse(args(&[
+            "--qualification-video",
+            "/tmp/qualification.y4m",
+            "--qualification-frame-generation",
+            "4x",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parsed.qualification_frame_generation,
+            Some(FrameGenerationMode::Quadruple)
+        );
+        // A frame-generation request never turns the file route into a capture
+        // route: no node, audio, catalog or profile argument is produced.
+        assert!(
+            parsed.video.is_none()
+                && parsed.audio_source.is_none()
+                && !parsed.audio_off
+                && !parsed.list_audio_sources
+                && !parsed.qualification_stdin
+        );
+        for (token, mode) in [
+            ("2x", FrameGenerationMode::Twice),
+            ("4X", FrameGenerationMode::Quadruple),
+        ] {
+            let parsed = StartupArguments::parse(args(&[
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+                token,
+            ]))
+            .unwrap();
+            assert_eq!(parsed.qualification_frame_generation, Some(mode));
+        }
+        for values in [
+            vec!["--qualification-frame-generation", "2x"],
+            vec![
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+                "off",
+            ],
+            vec![
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+                "Off",
+            ],
+            vec![
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+                "5x",
+            ],
+            vec![
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+            ],
+            vec![
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+                "2x",
+                "--qualification-frame-generation",
+                "4x",
+            ],
+            vec![
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+                "2x",
+                "--capture-audio-off",
+            ],
+            vec![
+                "--qualification-video",
+                "/tmp/qualification.y4m",
+                "--qualification-frame-generation",
+                "2x",
+                "--capture-node",
+                "/dev/video0",
+            ],
+        ] {
+            let failure = StartupArguments::parse(args(&values))
+                .unwrap_err()
+                .diagnostic();
+            assert_eq!(failure.code, "qualification_arguments", "{values:?}");
+            assert_eq!(failure.stage, "Arguments", "{values:?}");
+        }
     }
 }

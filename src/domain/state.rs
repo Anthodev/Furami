@@ -58,6 +58,13 @@ pub enum InitialPlayback {
     Live,
     Paused,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectReopen {
+    Enable,
+    Disable,
+    FaultFallback,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub enum ReconnectAdmission {
     HealthyNoop,
@@ -193,6 +200,8 @@ pub struct Draft {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AppliedSettings {
     settings: DraftSettings,
+    #[serde(skip)]
+    revision: DraftRevision,
     /// Admitted physical route for this process, never an on-disk identity.
     #[serde(skip)]
     pinned_node: Option<(std::path::PathBuf, std::path::PathBuf)>,
@@ -200,6 +209,11 @@ pub struct AppliedSettings {
 impl AppliedSettings {
     pub fn settings(&self) -> &DraftSettings {
         &self.settings
+    }
+    /// Exact draft revision whose open produced this verified value; a restored
+    /// value keeps its incumbent's revision. A proof identity, never a save key.
+    pub fn revision(&self) -> DraftRevision {
+        self.revision
     }
     /// Borrows the session-only physical route, node syspath before USB syspath.
     pub fn physical_node(&self) -> Option<(&std::path::Path, &std::path::Path)> {
@@ -382,6 +396,7 @@ struct RestoredOrigin {
 enum Step {
     Validating { incumbent: Option<Active> },
     ClosingOld,
+    RetiringEffect,
     Opening { key: AttemptKey },
     Cleaning { key: AttemptKey },
 }
@@ -398,6 +413,7 @@ pub struct Transition {
     prior: Option<AppliedSettings>,
     prior_owner: Option<PriorOwner>,
     treatment_restore: bool,
+    frozen_capture: bool,
     origin: Origin,
     step: Step,
     failures: FailureReport,
@@ -483,7 +499,7 @@ impl ProductState {
                     }
                     (Step::Validating { .. }, _) => ProductPhase::Validating,
                     (Step::ClosingOld, AttemptPurpose::Resume) => ProductPhase::ClosingResume,
-                    (Step::ClosingOld, _) => ProductPhase::ClosingOld,
+                    (Step::ClosingOld | Step::RetiringEffect, _) => ProductPhase::ClosingOld,
                     (Step::Opening { .. }, AttemptPurpose::Restore) => ProductPhase::OpeningRestore,
                     (Step::Opening { .. }, AttemptPurpose::Resume) => ProductPhase::OpeningResume,
                     (Step::Opening { .. }, _) => ProductPhase::OpeningCandidate,
@@ -667,6 +683,53 @@ impl ProductModel {
     pub fn can_restart(&self) -> bool {
         self.can_apply() && self.last_valid.is_some()
     }
+    pub(crate) fn effect_capture(
+        &self,
+        expected: StateIdentity,
+    ) -> Result<&AppliedSettings, CommandRejection> {
+        self.effect_capture_for(expected, false)
+    }
+
+    pub(crate) fn fault_effect_capture(
+        &self,
+        expected: StateIdentity,
+    ) -> Result<&AppliedSettings, CommandRejection> {
+        self.effect_capture_for(expected, true)
+    }
+
+    fn effect_capture_for(
+        &self,
+        expected: StateIdentity,
+        during_pause: bool,
+    ) -> Result<&AppliedSettings, CommandRejection> {
+        self.check_command_inner(expected, during_pause)?;
+        let active = self.active().ok_or(CommandRejection::PlaybackUnavailable)?;
+        if active.applied.physical_node().is_none()
+            || active.applied.settings.video.resolved_mode().is_none()
+            || self.last_valid.as_ref() != Some(&active.applied)
+        {
+            return Err(CommandRejection::PlaybackUnavailable);
+        }
+        Ok(&active.applied)
+    }
+
+    pub(crate) fn pending_open_key(&self) -> Option<ValidationKey> {
+        match &self.state {
+            ProductState::Applying(transition) | ProductState::Recovering(transition)
+                if !matches!(transition.step, Step::Cleaning { .. }) =>
+            {
+                Some(transition.request.key)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn retiring_effect(&self, attempt: AttemptId) -> bool {
+        self.owned_attempt == Some(attempt)
+            && matches!(&self.state, ProductState::Applying(transition)
+                | ProductState::Recovering(transition)
+                if matches!(transition.step, Step::RetiringEffect))
+    }
     pub fn treating(&self) -> Option<&TreatmentTransition> {
         match &self.state {
             ProductState::Treating(transition) => Some(transition),
@@ -743,6 +806,14 @@ impl ProductModel {
             _ => None,
         }
     }
+    pub(crate) fn opening_frame_effect_candidate(&self, key: AttemptKey) -> bool {
+        // Only effect enablement submits a Candidate with a frozen capture.
+        key.purpose == AttemptPurpose::Candidate
+            && matches!(&self.state, ProductState::Applying(transition)
+                if transition.frozen_capture
+                    && matches!(transition.step, Step::Opening { key: current } if current == key))
+    }
+
     fn ensure_watch(&mut self, settings: &DraftSettings) -> Result<WatchStamp, CommandRejection> {
         let replace = self.watch_target.as_ref().is_none_or(|target| {
             self.owned_attempt.is_none()
@@ -832,6 +903,8 @@ impl ProductModel {
         pinned_node: Option<(std::path::PathBuf, std::path::PathBuf)>,
     ) -> Option<ValidationRequest> {
         if self.validation_request() != Some(request)
+            || matches!(&self.state, ProductState::Applying(transition) | ProductState::Recovering(transition)
+                if transition.frozen_capture && settings.video.identity != request.settings.video.identity)
             || stamp.watch != request.watch.watch
             || stamp.epoch.get() < request.watch.epoch.get()
             || settings.video.mode != request.settings.video.mode
@@ -944,6 +1017,9 @@ impl ProductModel {
         }
         if self.owned_attempt != Some(attempt) {
             return None;
+        }
+        if self.retiring_effect(attempt) {
+            return self.session_failed(attempt, failure);
         }
         if let Some(active) = self.active().cloned() {
             self.recovery_treatment_transaction = self.treating().is_some();
@@ -1370,6 +1446,14 @@ impl ProductModel {
         Ok(self.draft.revision)
     }
     pub(crate) fn check_command(&self, expected: StateIdentity) -> Result<(), CommandRejection> {
+        self.check_command_inner(expected, false)
+    }
+
+    fn check_command_inner(
+        &self,
+        expected: StateIdentity,
+        during_pause: bool,
+    ) -> Result<(), CommandRejection> {
         if self.quitting {
             return Err(CommandRejection::ShuttingDown);
         }
@@ -1382,9 +1466,10 @@ impl ProductModel {
         ) {
             return Err(CommandRejection::ApplyInProgress);
         }
-        if self
-            .active()
-            .is_some_and(|active| matches!(active.playback, PlaybackState::PausePending { .. }))
+        if !during_pause
+            && self
+                .active()
+                .is_some_and(|active| matches!(active.playback, PlaybackState::PausePending { .. }))
         {
             return Err(CommandRejection::PlaybackBusy);
         }
@@ -1490,6 +1575,7 @@ impl ProductModel {
         if key.pass == TreatmentPass::Candidate {
             let applied = AppliedSettings {
                 settings: transition.candidate,
+                revision: transition.revision,
                 pinned_node: transition.incumbent.applied.pinned_node.clone(),
             };
             transition.incumbent.applied = applied.clone();
@@ -1862,6 +1948,57 @@ impl ProductModel {
         let pinned_node = applied.pinned_node.clone();
         self.begin(settings, AttemptPurpose::Candidate, pinned_node)
     }
+    /// Reopen only the verified capture. This does not read or admit the draft.
+    /// A fault already committed to Off first retires the old owner, then
+    /// validates the fallback as Restore so failure cannot schedule a retry.
+    pub(crate) fn reopen_effect(
+        &mut self,
+        expected: StateIdentity,
+        reopen: EffectReopen,
+    ) -> Result<(ApplyId, ModelEffect), CommandRejection> {
+        let applied = if reopen == EffectReopen::FaultFallback {
+            self.fault_effect_capture(expected)?
+        } else {
+            self.effect_capture(expected)?
+        };
+        let settings = applied.settings.clone();
+        let pinned_node = applied.pinned_node.clone();
+        let revision = applied.revision;
+        let active = self.active().ok_or(CommandRejection::PlaybackUnavailable)?;
+        let attempt = active.attempt();
+        // A failed pause reset leaves PausePending, not verified paused.
+        let playback = if active.playback == PlaybackState::Paused {
+            InitialPlayback::Paused
+        } else {
+            InitialPlayback::Live
+        };
+        let purpose = if reopen == EffectReopen::Enable {
+            AttemptPurpose::Candidate
+        } else {
+            AttemptPurpose::Restore
+        };
+        let (apply, effect) =
+            self.begin_open(settings, purpose, pinned_node, Some((revision, playback)))?;
+        if reopen != EffectReopen::FaultFallback {
+            return Ok((apply, effect));
+        }
+        // The staged restore carries the incumbent failure context: a fault
+        // fallback is a restoration into the error surface, never a candidate.
+        let Some((mut transition, _)) = self.take_transition() else {
+            return Ok((apply, effect));
+        };
+        transition.step = Step::RetiringEffect;
+        self.cleanup = CleanupStatus::Draining;
+        self.put_transition(transition, true);
+        Ok((
+            apply,
+            ModelEffect::Stop {
+                attempt,
+                reason: StopIntent::Failed,
+            },
+        ))
+    }
+
     fn playback_attempt(&self, attempt: AttemptId) -> Result<&Active, CommandRejection> {
         let active = match &self.state {
             ProductState::Active(active) | ProductState::ErrorWithActiveRestored { active, .. } => {
@@ -1955,6 +2092,15 @@ impl ProductModel {
         expected: StateIdentity,
         attempt: AttemptId,
     ) -> Result<(ApplyId, ModelEffect), CommandRejection> {
+        self.resume_capture(expected, attempt, false)
+    }
+
+    pub(crate) fn resume_capture(
+        &mut self,
+        expected: StateIdentity,
+        attempt: AttemptId,
+        with_frame_generation: bool,
+    ) -> Result<(ApplyId, ModelEffect), CommandRejection> {
         self.check_command(expected)?;
         let active = self.playback_attempt(attempt)?;
         if active.playback != PlaybackState::Paused {
@@ -1962,13 +2108,30 @@ impl ProductModel {
         }
         let settings = active.applied.settings.clone();
         let pinned_node = active.applied.pinned_node.clone();
-        self.begin(settings, AttemptPurpose::Resume, pinned_node)
+        let frozen_capture =
+            with_frame_generation.then_some((active.applied.revision, InitialPlayback::Live));
+        self.begin_open(
+            settings,
+            AttemptPurpose::Resume,
+            pinned_node,
+            frozen_capture,
+        )
     }
     fn begin(
         &mut self,
         settings: DraftSettings,
         purpose: AttemptPurpose,
         pinned_node: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    ) -> Result<(ApplyId, ModelEffect), CommandRejection> {
+        self.begin_open(settings, purpose, pinned_node, None)
+    }
+
+    fn begin_open(
+        &mut self,
+        settings: DraftSettings,
+        purpose: AttemptPurpose,
+        pinned_node: Option<(std::path::PathBuf, std::path::PathBuf)>,
+        frozen_capture: Option<(DraftRevision, InitialPlayback)>,
     ) -> Result<(ApplyId, ModelEffect), CommandRejection> {
         let value = if purpose == AttemptPurpose::Recovery {
             self.recovery_apply
@@ -1981,7 +2144,10 @@ impl ProductModel {
                 .ok_or(CommandRejection::CounterExhausted)?
         };
         // Reserve capacity for the only possible rollback before touching resources.
-        let required = if purpose == AttemptPurpose::Candidate && self.last_valid.is_some() {
+        let required = if self.last_valid.is_some()
+            && (purpose == AttemptPurpose::Candidate
+                || (purpose == AttemptPurpose::Resume && frozen_capture.is_some()))
+        {
             // Candidate and rollback may each reserve a no-resource attempt
             // before the fresh target-cutover validation.
             4
@@ -2038,10 +2204,11 @@ impl ProductModel {
             }
             _ => Origin::Stopped,
         };
+        let (revision, playback) = frozen_capture.unwrap_or((self.draft.revision, playback));
         let request = ValidationRequest {
             pinned_node,
             key: ValidationKey { apply, purpose },
-            revision: self.draft.revision,
+            revision,
             settings,
             playback,
             watch,
@@ -2059,6 +2226,7 @@ impl ProductModel {
             prior: self.last_valid.clone(),
             prior_owner,
             treatment_restore: false,
+            frozen_capture: frozen_capture.is_some(),
             origin,
             step: Step::Validating { incumbent },
             failures: if purpose == AttemptPurpose::Recovery && self.recovery_treatment_transaction
@@ -2160,7 +2328,9 @@ impl ProductModel {
             request,
             failure: failure.clone(),
         });
-        if transition.request.key.purpose == AttemptPurpose::Restore {
+        if transition.request.key.purpose == AttemptPurpose::Restore
+            && !matches!(transition.step, Step::Validating { incumbent: Some(_) })
+        {
             transition.failures.restore = Some(failure);
             self.state = ProductState::ErrorWithoutActive {
                 failures: transition.failures,
@@ -2252,10 +2422,10 @@ impl ProductModel {
         };
         transition.step = Step::Opening { key };
         let request = transition.request.clone();
-        if key.purpose == AttemptPurpose::Resume {
-            // Only the fresh open, after incumbent retirement, commits the
-            // explicit live intent. Prevalidation refusal remains paused, and
-            // a frozen loss still wins over this fallback during recovery.
+        if key.purpose == AttemptPurpose::Resume && !transition.frozen_capture {
+            // Ordinary Resume commits Live for a later explicit reconnect.
+            // Frame-generation Resume can roll back to the verified Paused
+            // capture, so leave that playback intact until Live is proven.
             self.last_playback = request.playback;
         }
         self.owned_attempt = Some(attempt);
@@ -2283,6 +2453,7 @@ impl ProductModel {
         };
         let applied = AppliedSettings {
             settings: transition.request.settings,
+            revision: transition.request.revision,
             pinned_node: transition.request.pinned_node,
         };
         let active = Active {
@@ -2396,6 +2567,12 @@ impl ProductModel {
             return None;
         }
         if self.owned_attempt != Some(attempt) {
+            return None;
+        }
+        if self.retiring_effect(attempt) {
+            let mut failures = self.failures().cloned().unwrap_or_default();
+            failures.incumbent = Some(failure);
+            self.state = ProductState::ErrorWithoutActive { failures };
             return None;
         }
         if let Some(transition) = self.treating() {
@@ -2535,6 +2712,7 @@ impl ProductModel {
                     origin: Origin::Active,
                     prior_owner: None,
                     treatment_restore: true,
+                    frozen_capture: false,
                     step: Step::Validating { incumbent: None },
                     failures: transition.failures,
                 },
@@ -2545,8 +2723,17 @@ impl ProductModel {
         let (mut transition, recovering) = self.take_transition()?;
         match transition.step {
             Step::ClosingOld => self.open_transition(transition, recovering),
+            Step::RetiringEffect => {
+                transition.step = Step::Validating { incumbent: None };
+                let effect = ModelEffect::Validate(transition.request.clone());
+                self.put_transition(transition, recovering);
+                Some(effect)
+            }
             Step::Cleaning { .. }
-                if !recovering && transition.request.key.purpose == AttemptPurpose::Candidate =>
+                if !recovering
+                    && (transition.request.key.purpose == AttemptPurpose::Candidate
+                        || (transition.frozen_capture
+                            && transition.request.key.purpose == AttemptPurpose::Resume)) =>
             {
                 let Some(prior) = &transition.prior else {
                     self.state = ProductState::ErrorWithoutActive {
@@ -2580,7 +2767,7 @@ impl ProductModel {
                         apply: transition.request.key.apply,
                         purpose: AttemptPurpose::Restore,
                     },
-                    revision: transition.request.revision,
+                    revision: prior.revision,
                     settings,
                     playback: self
                         .recovery

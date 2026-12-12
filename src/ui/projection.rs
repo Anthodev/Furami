@@ -3,7 +3,10 @@ use crate::domain::{
     capture::{FrameRate, FrameSize},
     render::{DitherMode, RendererSettings, ScalerChoice, ScalerKernel},
 };
-use crate::media::render_catalog::{self, RendererCapabilities, RendererCatalogError};
+use crate::media::{
+    frame_generation::{FrameGenerationMode, FrameGenerationStatus, FrameGenerationUnavailable},
+    render_catalog::{self, RendererCapabilities, RendererCatalogError},
+};
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -42,9 +45,48 @@ pub(crate) struct Snapshot {
     pub output: Output,
     pub recovery: Recovery,
     pub settings: Settings,
+    pub frame_generation: FrameGeneration,
     pub diagnostics: Diagnostics,
     pub intent_error: Option<IntentError>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrameGeneration {
+    pub state_token: String,
+    pub probe_generation: String,
+    pub probing: bool,
+    pub requested: FrameGenerationMode,
+    pub status: FrameGenerationStatus,
+    pub rows: Vec<FrameGenerationRow>,
+    pub install: RifeInstall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub(crate) enum RifeInstall {
+    Checking,
+    Available { error: Option<String> },
+    Installing,
+    Installed,
+    Unavailable { error: Option<String> },
+}
+
+impl Default for RifeInstall {
+    fn default() -> Self {
+        Self::Unavailable { error: None }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrameGenerationRow {
+    pub mode: FrameGenerationMode,
+    pub enabled: bool,
+    pub gpu_name: Option<String>,
+    pub unavailable: Option<FrameGenerationUnavailable>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Diagnostics {

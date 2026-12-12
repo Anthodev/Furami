@@ -487,13 +487,13 @@
       "version": "0.191-r0"
     },
     "libexpat": {
-      "aports_commit": "2e1e6064c0baf5021dc86573ddc4a338dde12bc0",
-      "archive": "libexpat-2.10.0-r0.apk",
-      "index_checksum": "Q1KfwEcj8JauRh/Ni7vI1IkQPx8wQ=",
+      "aports_commit": "b2ef7d241ffea91949adb9f1cb3dd158e325974f",
+      "archive": "libexpat-2.11.0-r0.apk",
+      "index_checksum": "Q1iQtBJLorXn8PpNHG/P+irjDiAO4=",
       "license": "MIT",
       "repository": "main",
-      "sha256": "60f92d09a9272743684dcfc9f85b168cf4308011e07d26853fa9accf15222a43",
-      "version": "2.10.0-r0"
+      "sha256": "7a0c6266c5678de8e0a254c4c932bfc1feed2298b4f131091b9822e59dd50e0b",
+      "version": "2.11.0-r0"
     },
     "libfdisk": {
       "aports_commit": "67123673d9594a0de26838c585ce77ac2e75e7de",
@@ -505,13 +505,13 @@
       "version": "2.40.4-r1"
     },
     "libffi": {
-      "aports_commit": "22c7b41f717ec56d69c0cc0a183703326fa47414",
-      "archive": "libffi-3.4.7-r0.apk",
-      "index_checksum": "Q1Hh8NLW8YoG9I07NNC73b/nx34jo=",
+      "aports_commit": "427b75608d74f1379013bf70af44e64ee4c5e160",
+      "archive": "libffi-3.8.2-r0.apk",
+      "index_checksum": "Q1qc06RGuy4uOtZTISaosWuldx4L0=",
       "license": "MIT",
       "repository": "main",
-      "sha256": "819e95a9b0dd12dddb72d7151964855518d83d61dc6b7c9b619dd17233160097",
-      "version": "3.4.7-r0"
+      "sha256": "58a53efb17ce950a65818b6fb22b8a548d88c0b2347c4a7ceb815b879e65c425",
+      "version": "3.8.2-r0"
     },
     "libgcc": {
       "aports_commit": "1a03a2a9c9e77f1a07d48b6f6805e72c8c63c03f",
@@ -667,13 +667,13 @@
       "version": "2.40.4-r1"
     },
     "libxml2": {
-      "aports_commit": "f77d9e58e5dcbf8b6cc3090c8198d09614581c9b",
-      "archive": "libxml2-2.13.9-r1.apk",
-      "index_checksum": "Q1Za3HxZwubuCpYylF0+OqAttzzZ0=",
+      "aports_commit": "a7de3e63cc8015474a4feadd8bb7c0ecc097b1fa",
+      "archive": "libxml2-2.13.9-r2.apk",
+      "index_checksum": "Q1oVeuEStHmrCu7KTVsISih2dgSpM=",
       "license": "MIT",
       "repository": "main",
-      "sha256": "8a99b85bf26a698934ca901b66a7aa9a117ed20139cb019086215ea32ec87d2f",
-      "version": "2.13.9-r1"
+      "sha256": "2341f7b99892433bd9d998b864ba61b213cf1b8c6aee44ae002eea7ce3a5a30b",
+      "version": "2.13.9-r2"
     },
     "linux-headers": {
       "aports_commit": "ff05649790da27954fc672698b30aa984b772c01",
@@ -1171,22 +1171,22 @@
       "version": "2.40.4-r1"
     },
     "xz": {
-      "aports_commit": "703710896c49375655df7c22d0a523aa02544f2c",
-      "archive": "xz-5.8.4-r0.apk",
-      "index_checksum": "Q1j/LlBob6VwAzoMHmfaUjXhCcQCA=",
+      "aports_commit": "72d3c0c786a88a31a62cecf20379a47242a4dbf3",
+      "archive": "xz-5.8.5-r0.apk",
+      "index_checksum": "Q1o8O86F2C7Bo1LF8zHKz7wPQ4sO4=",
       "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
       "repository": "main",
-      "sha256": "f58a7606d22f3afb0aed68e4829cf18ea0bc96ea0ba6451fd685ea2a69f29fca",
-      "version": "5.8.4-r0"
+      "sha256": "d31b475b6060fc3f63bbb6a8cf92dce6e9c80b44fa9b0b15c2b62f476a44774e",
+      "version": "5.8.5-r0"
     },
     "xz-libs": {
-      "aports_commit": "703710896c49375655df7c22d0a523aa02544f2c",
-      "archive": "xz-libs-5.8.4-r0.apk",
-      "index_checksum": "Q1njRMHlmJy1dN2V+LZbj8/p4+9Wg=",
+      "aports_commit": "72d3c0c786a88a31a62cecf20379a47242a4dbf3",
+      "archive": "xz-libs-5.8.5-r0.apk",
+      "index_checksum": "Q1MuHJCkIKkw4ePJ5qR/NRAsn8Bn4=",
       "license": "GPL-2.0-or-later AND 0BSD AND Public-Domain AND LGPL-2.1-or-later",
       "repository": "main",
-      "sha256": "6f5303a049a23f68659205eda4840865370340905e0481ba5266c19e2f49b585",
-      "version": "5.8.4-r0"
+      "sha256": "1596a22bc74b9a9cd7cfdbb1adc2c3355a9ad66e11b41a1e1284f9789cfd1486",
+      "version": "5.8.5-r0"
     },
     "zlib": {
       "aports_commit": "d3332621d44c2c4cf52e52217b16674db190212c",
@@ -1216,40 +1216,40 @@
       "version": "1.4-r0"
     },
     "zstd": {
-      "aports_commit": "5c2ddf18f193dafdd25ae7391d96c7e30766eecd",
-      "archive": "zstd-1.5.6-r2.apk",
-      "index_checksum": "Q1CrtFHXkndy0dPEjM2O6menbvK94=",
+      "aports_commit": "830652b9a76f070b8a2dd05979fe7e7475418a17",
+      "archive": "zstd-1.6.0-r1.apk",
+      "index_checksum": "Q1Ups6scWq5rj1WScUDjAbs1iX5Tk=",
       "license": "BSD-3-Clause OR GPL-2.0-or-later",
       "repository": "main",
-      "sha256": "0b6c7723b35c2d3333f2dd1a18c73c2efbd220933b0eda2757bb5892e268c404",
-      "version": "1.5.6-r2"
+      "sha256": "ffa45b7e3bf4ed6835aaa6a982272f7086e67e3127196c7aa8cc3fc8397dc8e5",
+      "version": "1.6.0-r1"
     },
     "zstd-dev": {
-      "aports_commit": "5c2ddf18f193dafdd25ae7391d96c7e30766eecd",
-      "archive": "zstd-dev-1.5.6-r2.apk",
-      "index_checksum": "Q1rFIsReY/qGWELG205BrQIe+lD80=",
+      "aports_commit": "830652b9a76f070b8a2dd05979fe7e7475418a17",
+      "archive": "zstd-dev-1.6.0-r1.apk",
+      "index_checksum": "Q1KJHf+aM5OpnIILmbjh1kqnM6+mg=",
       "license": "BSD-3-Clause OR GPL-2.0-or-later",
       "repository": "main",
-      "sha256": "a96d7dc92a56d916fa0b0643e11aac8fbfa28dc417fb86aa669f8cbea3c9dbea",
-      "version": "1.5.6-r2"
+      "sha256": "31eea42030daa6f60532b68c3f4274cd3bf8d22a1e69ce63ed6d44c6e2ec7fdb",
+      "version": "1.6.0-r1"
     },
     "zstd-libs": {
-      "aports_commit": "5c2ddf18f193dafdd25ae7391d96c7e30766eecd",
-      "archive": "zstd-libs-1.5.6-r2.apk",
-      "index_checksum": "Q1l09OQ4pRN3DHjihtrlUgP8OGBNs=",
+      "aports_commit": "830652b9a76f070b8a2dd05979fe7e7475418a17",
+      "archive": "zstd-libs-1.6.0-r1.apk",
+      "index_checksum": "Q1V6wcWsigbgzXT1uJYhX+l7BorCE=",
       "license": "BSD-3-Clause OR GPL-2.0-or-later",
       "repository": "main",
-      "sha256": "45a06bfc107f44502b7e0503fcd5c8d2d2e6cff255134ed959275eb99caf9979",
-      "version": "1.5.6-r2"
+      "sha256": "0e16941227acaa16f40c3cfa1a89ee5c9c8b765bff47d6b908e2d3f5379b70af",
+      "version": "1.6.0-r1"
     },
     "zstd-static": {
-      "aports_commit": "5c2ddf18f193dafdd25ae7391d96c7e30766eecd",
-      "archive": "zstd-static-1.5.6-r2.apk",
-      "index_checksum": "Q1h5ZLGD2jIdpIW72NH5qqSGXyZoU=",
+      "aports_commit": "830652b9a76f070b8a2dd05979fe7e7475418a17",
+      "archive": "zstd-static-1.6.0-r1.apk",
+      "index_checksum": "Q1wR6w9yhAqZCaZuHLTlX1UknmsOw=",
       "license": "BSD-3-Clause OR GPL-2.0-or-later",
       "repository": "main",
-      "sha256": "c82da00816b8dfec70f91d0f1d979aa9558bf5c4e1a15ab354f05c6dba5e7ca1",
-      "version": "1.5.6-r2"
+      "sha256": "00ed36d1eb0386a4ecd2f9b02c324450c6fbd15fae98b270134a117008cd05ac",
+      "version": "1.6.0-r1"
     }
   },
   "base_apk_db_sha256": "51e4082dd0e0e68bf80e5176550c963a7724dfa689469ae431e3f95d1c309ed8",
@@ -1326,7 +1326,7 @@
     },
     "zstd": {
       "archive": "zstd.LICENSE",
-      "url": "https://raw.githubusercontent.com/facebook/zstd/v1.5.6/LICENSE",
+      "url": "https://raw.githubusercontent.com/facebook/zstd/v1.6.0/LICENSE",
       "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
     }
   },
@@ -1335,7 +1335,7 @@
   "schema": 2,
   "linked_source_closure": {
     "file": "alpine-source.lock.json",
-    "sha256": "55c672db207237e83740711dec82c52b3c663fbbb9b0660dff17aa208c14449c"
+    "sha256": "aa79a3f9d92e91eeaffaee5ba6ea7e8544392c89dbdfd9bccced83320b265fec"
   },
   "source_date_epoch": 1782256868,
   "sources": {

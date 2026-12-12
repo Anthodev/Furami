@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   linux:
-    name: Build, test and lint (Avrea Ubuntu 24.04 x86_64)
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    name: Build, test and lint (Avrea Ubuntu 26.04 x86_64)
+    runs-on: avrea-ubuntu-26.04-2-vcpu
     # Match the pinned AppImage compiler's GNU BFD linker selection.
     env:
       RUSTFLAGS: "-Clinker-features=-lld -Clink-arg=-fuse-ld=bfd"

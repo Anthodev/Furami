@@ -409,20 +409,27 @@
     },
     "zstd": {
       "apkbuild": {
-        "sha256": "7344ccab938fb86eb3eb437f1caa11c99ceca58c475b31458d3ab04cce2e2388",
-        "url": "https://raw.githubusercontent.com/alpinelinux/aports/5c2ddf18f193dafdd25ae7391d96c7e30766eecd/main/zstd/APKBUILD"
+        "sha256": "6d04e2181163a2051dc63de04f6e24820d0f54d0f00fb89ff99c00faae312c63",
+        "url": "https://raw.githubusercontent.com/alpinelinux/aports/830652b9a76f070b8a2dd05979fe7e7475418a17/main/zstd/APKBUILD"
       },
-      "aports_commit": "5c2ddf18f193dafdd25ae7391d96c7e30766eecd",
-      "aports_inputs": [],
+      "aports_commit": "830652b9a76f070b8a2dd05979fe7e7475418a17",
+      "aports_inputs": [
+        {
+          "file": "fix-32bit-multithread-tests_patch",
+          "sha256": "8811df81d040f18c4e38622932327804e2268890d47ff7d95dc365a21dcde54c",
+          "sha512": "0dd23197fb6a4b4b64473e5a550e99dd4524117816cb084576c0e799d3dc947697e1966064c49c37e570c74b04691ac8c425610f087370ec0fca4db997dea97b",
+          "url": "https://raw.githubusercontent.com/alpinelinux/aports/830652b9a76f070b8a2dd05979fe7e7475418a17/main/zstd/fix-32bit-multithread-tests_patch"
+        }
+      ],
       "binary_apk": "zstd-static",
-      "binary_sha256": "c82da00816b8dfec70f91d0f1d979aa9558bf5c4e1a15ab354f05c6dba5e7ca1",
+      "binary_sha256": "00ed36d1eb0386a4ecd2f9b02c324450c6fbd15fae98b270134a117008cd05ac",
       "upstream_source": {
-        "file": "zstd-1.5.6.tar.gz",
-        "sha256": "30f35f71c1203369dc979ecde0400ffea93c27391bfd2ac5a9715d2173d92ff7",
-        "sha512": "ca12dffd86618ca008e1ecc79056c1129cb4e61668bf13a3cd5b2fa5c93bc9c92c80f64c1870c68b9c20009d9b3a834eac70db72242d5106125a1c53cccf8de8",
-        "url": "https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v1.5.6"
+        "file": "zstd-1.6.0.tar.gz",
+        "sha256": "289bb207935e5b4f241239f9832e665fa6b9636c3f87f479e125371e13842b8e",
+        "sha512": "da2c039eae103c6c4d1be89601af5a097b46d1598d4b749fe10903b78c5eb797c820869eaa2ef4f4694e70d5f01a44621cd2a0a12050ef69b3e0e4b7e3fcc309",
+        "url": "https://codeload.github.com/facebook/zstd/tar.gz/refs/tags/v1.6.0"
       },
-      "version": "1.5.6-r2"
+      "version": "1.6.0-r1"
     }
   },
   "schema": 1

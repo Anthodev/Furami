@@ -12,6 +12,7 @@
 
 - chore(build): upgrade to Rust 1.100.1 and official GPUI 0.3.0 ([9eadec8e](https://github.com/Anthodev/furami/commit/9eadec8e1e8619678f2b5bea31bbfd6d0705ce90)).
 - fix(ci): restore AppImage builds on Avrea Ubuntu 26.04 ([935336ed](https://github.com/Anthodev/furami/commit/935336ed5ccaa7b2ae267b7ab78e7e2373a3606e)). Pin CI runners to Ubuntu 26.04 and replace Alpine 3.21 packages that upstream no longer serves. Package signatures and source checks remain enforced.
+- fix(packaging): mark the final Furami link explicitly ([33971a4b](https://github.com/Anthodev/furami/commit/33971a4bc9b311f99a7b892eb35b21eeee5d9670)). Fix an AppImage build failure with Cargo 1.100.1 while preserving the bundled library search path and linker evidence.
 
 Full changelog: [v2.1.0...v2.2.0](https://github.com/Anthodev/furami/compare/v2.1.0...v2.2.0)
 

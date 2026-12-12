@@ -16,7 +16,7 @@ use std::{
 use thiserror::Error;
 
 const QUALIFIED_MPV_VERSION: &str = "v0.41.0";
-const QUALIFIED_FFMPEG_VERSION: &str = "8.1.4";
+const QUALIFIED_FFMPEG_VERSION: &str = "9.1";
 
 #[derive(Debug, Error)]
 pub enum RendererCatalogError {
@@ -656,12 +656,12 @@ mod boundary_tests {
     use super::*;
     #[test]
     fn version_query_requires_exact_unique_pinned_versions() {
-        const VERSION: &str = "mpv v0.41.0\nFFmpeg version: 8.1.4\n";
+        const VERSION: &str = "mpv v0.41.0\nFFmpeg version: 9.1\n";
         assert!(parse_versions(VERSION).is_ok());
         for (from, to, component) in [
             ("v0.41.0", "v0.41.01", "mpv"),
-            ("8.1.4", "8.1.40", "FFmpeg"),
-            ("8.1.4", "8.1.2", "FFmpeg"),
+            ("9.1", "9.10", "FFmpeg"),
+            ("9.1", "8.1.4", "FFmpeg"),
         ] {
             assert!(matches!(parse_versions(&VERSION.replace(from, to)),
                 Err(RendererCatalogError::QualificationMismatch { component: actual, .. }) if actual == component));
@@ -669,12 +669,12 @@ mod boundary_tests {
         for text in [
             "",
             "mpv v0.41.0\n",
-            "FFmpeg version: 8.1.4\n",
-            "mpv v0.41.0\nmpv v0.41.0\nFFmpeg version: 8.1.4\n",
-            "mpv v0.41.0\nFFmpeg version: 8.1.4\nFFmpeg version: 8.1.4\n",
-            "mpv\nFFmpeg version: 8.1.4\n",
+            "FFmpeg version: 9.1\n",
+            "mpv v0.41.0\nmpv v0.41.0\nFFmpeg version: 9.1\n",
+            "mpv v0.41.0\nFFmpeg version: 9.1\nFFmpeg version: 9.1\n",
+            "mpv\nFFmpeg version: 9.1\n",
             "mpv v0.41.0\nFFmpeg version:\n",
-            "mpv v0.41.0\nFFmpeg version: 8.1.4 trailing\n",
+            "mpv v0.41.0\nFFmpeg version: 9.1 trailing\n",
         ] {
             assert!(matches!(
                 parse_versions(text),

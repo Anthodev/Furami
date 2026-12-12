@@ -41,14 +41,14 @@
       "sha256": "26df9841c30806a994e2fdf42f7c87bcb1ced9db9a06033469123939fb3fa075"
     },
     "ffmpeg": {
-      "version": "8.1.4",
-      "url": "https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz",
+      "version": "9.1",
+      "url": "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
       "archive": "ffmpeg.tar.xz",
-      "sha256": "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac",
+      "sha256": "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
       "patches": [
         {
           "file": "patches/ffmpeg-v4l2-latest.patch",
-          "sha256": "ee68e794db8c9a71bd5d6ab22aec8ed49d1487601642df013aaa42929641db7c"
+          "sha256": "2efcd813d18a2b974d00415b61e1bc8011324c78dd173b97b8fec319ad4a34e0"
         }
       ]
     }

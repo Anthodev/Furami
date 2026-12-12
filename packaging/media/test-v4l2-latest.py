@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Actual-library synthetic-kernel checks. No device node, display or audio access.
 
-Stock 8.1.4 baseline: python3 packaging/media/test-v4l2-latest.py --prefix /stock/media/prefix --output /private/evidence/baseline --baseline
+Stock 9.1 baseline: python3 packaging/media/test-v4l2-latest.py --prefix /stock/media/prefix --output /private/evidence/baseline --baseline
 Patched suite: python3 packaging/media/test-v4l2-latest.py --prefix /new/media/prefix --output /private/evidence/patched --mpv
 The output directory retains compiled probes and a JSON receipt; runtime payload/PTS
 assertions live in the C consumer, not in source-text matching tests.
@@ -26,7 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--baseline", action="store_true", help="Stock FFmpeg 8.1.4; no private option")
+    parser.add_argument("--baseline", action="store_true", help="Stock FFmpeg 9.1; no private option")
     parser.add_argument("--mpv", action="store_true", help="Also run actual libmpv null-VO integration")
     parser.add_argument("--case", help="Run only one named libavdevice scenario")
     args = parser.parse_args()
@@ -85,9 +85,9 @@ def main():
         compile_probe("v4l2_mpv_smoke.c", "v4l2-mpv-smoke", ("mpv",))
     formats = ("nv12", "yuyv422", "bgr24", "mjpeg")
     cases = [("off", "backlog", value) for value in formats]
-    cases += [("off", "lifetime", "nv12"), ("off", "close-held", "mjpeg")]
+    cases += [("off", "lifetime", "nv12"), ("off", "close-held", "mjpeg"), ("off", "query-error", "nv12")]
     if not args.baseline:
-        cases += [("zero", "backlog", "nv12")]
+        cases += [("zero", "backlog", "nv12"), ("zero", "map-error", "nv12")]
         cases += [("on", "backlog", value) for value in formats]
         cases += [("on", case, "nv12") for case in (
             "single", "continuous", "two", "lifetime", "close-held", "held_duplicate", "cancel", "draincancel", "nonblock",

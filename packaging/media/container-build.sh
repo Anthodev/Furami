@@ -103,7 +103,7 @@ record make -j"$JOBS"
 record make install
 cp ffbuild/config.mak /out/ffmpeg-config.mak
 cp config.h /out/ffmpeg-config.h
-require_private_pc libavcodec 62.28.104
+require_private_pc libavcodec 63.24.100
 
 # libplacebo's v7.360.1 gitlink pins Vulkan-Headers 1.4; Noble headers alone
 # cannot satisfy VK_VERSION_1_4. No fetchable Meson wrap/subproject fallback.
@@ -140,7 +140,7 @@ require_private_pc mpv "$MPV_CLIENT_API"
 "$PREFIX/bin/mpv" --no-config --version > /out/mpv-version.txt
 "$PREFIX/bin/ffmpeg" -hide_banner -version > /out/ffmpeg-version.txt
 sed -n '1p' /out/mpv-version.txt | grep -Eq '^mpv v0\.41\.0([[:space:]]|$)' || { echo 'wrong mpv version' >&2; exit 1; }
-sed -n '1p' /out/ffmpeg-version.txt | grep -Eq '^ffmpeg version 8\.1\.4([[:space:]]|$)' || { echo 'wrong FFmpeg version' >&2; exit 1; }
+sed -n '1p' /out/ffmpeg-version.txt | grep -Eq '^ffmpeg version 9\.1([[:space:]]|$)' || { echo 'wrong FFmpeg version' >&2; exit 1; }
 grep -Fqx '#define MPV_CLIENT_API_VERSION MPV_MAKE_VERSION(2, 5)' "$PREFIX/include/mpv/client.h"
 "$PREFIX/bin/mpv" --no-config --vo=help > /out/mpv-vo.txt
 "$PREFIX/bin/mpv" --no-config --gpu-context=help > /out/mpv-context.txt

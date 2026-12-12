@@ -9,9 +9,9 @@
  
  #if CONFIG_LIBV4L2
  #include <libv4l2.h>
-@@ -80,6 +82,29 @@
-  */
- #define V4L_TS_CONVERT_READY V4L_TS_DEFAULT
+@@ -85,6 +87,28 @@
+     unsigned int len;
+ };
  
 +/* Mapped packets may outlive AVFormatContext (for example in mpv's packet
 + * pool). Nothing reachable from their release callback may belong to priv_data. */
@@ -25,8 +25,7 @@
 +    int mapped;
 +    int buffers_queued;
 +    unsigned char *queued;
-+    void **buf_start;
-+    unsigned int *buf_len;
++    struct buf_data *buf_data;
 +#if HAVE_IOCTL_POSIX
 +    int (*ioctl_f)(int fd, int request, ...);
 +#else
@@ -39,19 +38,19 @@
  struct video_data {
      AVClass *class;
      int fd;
-@@ -97,6 +122,8 @@
+@@ -102,6 +126,8 @@
  
      int buffers;
      atomic_int buffers_queued;
 +    int furami_latest;
 +    struct latest_owner *latest;
-     void **buf_start;
-     unsigned int *buf_len;
+     struct buf_data *buf_data;
      char *standard;
-@@ -122,7 +149,10 @@
+     v4l2_std_id std_id;
+@@ -126,7 +152,10 @@
  };
  
- struct buff_data {
+ struct buf_desc {
 -    struct video_data *s;
 +    union {
 +        struct video_data *s;
@@ -60,7 +59,7 @@
      int index;
  };
  
-@@ -163,7 +193,7 @@
+@@ -167,7 +196,7 @@
  #define v4l2_mmap   s->mmap_f
  #define v4l2_munmap s->munmap_f
  
@@ -69,20 +68,20 @@
          flags |= O_NONBLOCK;
      }
  
-@@ -201,6 +231,12 @@
-         av_log(ctx, AV_LOG_ERROR,
-                "The device does not support the streaming I/O method.\n");
-         err = AVERROR(ENOSYS);
-+        goto fail;
-+    }
-+
-+    if (s->furami_latest && s->multiplanar) {
-+        av_log(ctx, AV_LOG_ERROR, "furami_latest requires single-planar capture.\n");
-+        err = AVERROR(EINVAL);
+@@ -208,6 +237,12 @@
          goto fail;
      }
  
-@@ -356,6 +392,86 @@
++    if (s->furami_latest && s->multiplanar) {
++        av_log(ctx, AV_LOG_ERROR, "furami_latest requires single-planar capture.\n");
++        err = AVERROR(EINVAL);
++        goto fail;
++    }
++
+     return fd;
+ 
+ fail:
+@@ -360,6 +395,83 @@
      }
  }
  
@@ -91,9 +90,8 @@
 +    if (atomic_fetch_sub(&owner->refs, 1) != 1)
 +        return;
 +    for (int i = 0; i < owner->mapped; i++)
-+        owner->munmap_f(owner->buf_start[i], owner->buf_len[i]);
-+    av_free(owner->buf_start);
-+    av_free(owner->buf_len);
++        owner->munmap_f(owner->buf_data[i].start, owner->buf_data[i].len);
++    av_free(owner->buf_data);
 +    av_free(owner->queued);
 +    pthread_mutex_destroy(&owner->mutex);
 +    av_free(owner);
@@ -117,16 +115,14 @@
 +    owner->ioctl_f = s->ioctl_f;
 +    owner->close_f = s->close_f;
 +    owner->munmap_f = s->munmap_f;
-+    owner->buf_start = av_malloc_array(s->buffers, sizeof(*owner->buf_start));
-+    owner->buf_len = av_malloc_array(s->buffers, sizeof(*owner->buf_len));
++    owner->buf_data = av_malloc_array(s->buffers, sizeof(*owner->buf_data));
 +    owner->queued = av_calloc(s->buffers, sizeof(*owner->queued));
-+    if (!owner->buf_start || !owner->buf_len || !owner->queued) {
++    if (!owner->buf_data || !owner->queued) {
 +        latest_owner_unref(owner);
 +        return AVERROR(ENOMEM);
 +    }
 +    s->latest = owner;
-+    s->buf_start = owner->buf_start;
-+    s->buf_len = owner->buf_len;
++    s->buf_data = owner->buf_data;
 +    return 0;
 +}
 +
@@ -166,50 +162,46 @@
 +    return count;
 +}
 +
- static int mmap_init(AVFormatContext *ctx)
+ static void mmap_free(struct video_data *s, int n)
  {
-     int i, res;
-@@ -377,16 +493,21 @@
+     for (int i = 0; i < n; i++)
+@@ -388,10 +500,16 @@
          return AVERROR(ENOMEM);
      }
      s->buffers = req.count;
--    s->buf_start = av_malloc_array(s->buffers, sizeof(void *));
--    if (!s->buf_start) {
--        av_log(ctx, AV_LOG_ERROR, "Cannot allocate buffer pointers\n");
--        return AVERROR(ENOMEM);
--    }
--    s->buf_len = av_malloc_array(s->buffers, sizeof(unsigned int));
--    if (!s->buf_len) {
--        av_log(ctx, AV_LOG_ERROR, "Cannot allocate buffer sizes\n");
--        av_freep(&s->buf_start);
+-    s->buf_data = av_malloc_array(s->buffers, sizeof(struct buf_data));
+-    if (!s->buf_data) {
+-        av_log(ctx, AV_LOG_ERROR, "Cannot allocate buffer data\n");
 -        return AVERROR(ENOMEM);
 +    if (s->furami_latest) {
-+        if ((res = latest_owner_init(s)) < 0)
++        res = latest_owner_init(s);
++        if (res < 0)
 +            return res;
 +    } else {
-+        s->buf_start = av_malloc_array(s->buffers, sizeof(void *));
-+        if (!s->buf_start) {
-+            av_log(ctx, AV_LOG_ERROR, "Cannot allocate buffer pointers\n");
-+            return AVERROR(ENOMEM);
-+        }
-+        s->buf_len = av_malloc_array(s->buffers, sizeof(unsigned int));
-+        if (!s->buf_len) {
-+            av_log(ctx, AV_LOG_ERROR, "Cannot allocate buffer sizes\n");
-+            av_freep(&s->buf_start);
++        s->buf_data = av_malloc_array(s->buffers, sizeof(struct buf_data));
++        if (!s->buf_data) {
++            av_log(ctx, AV_LOG_ERROR, "Cannot allocate buffer data\n");
 +            return AVERROR(ENOMEM);
 +        }
      }
  
      for (i = 0; i < req.count; i++) {
-@@ -433,15 +554,42 @@
+@@ -440,19 +558,48 @@
              av_log(ctx, AV_LOG_ERROR, "mmap: %s\n", av_err2str(res));
-             return res;
+             goto fail;
          }
-+        if (s->furami_latest)
++        if (s->latest)
 +            s->latest->mapped++;
      }
  
      return 0;
+ 
+ fail:
+-    mmap_free(s, i);
++    /* The private owner is retired by v4l2_read_header on failure. */
++    if (!s->latest)
++        mmap_free(s, i);
+     return res;
  }
  
 +/* Caller holds owner->mutex across the syscall and accounting update. */
@@ -244,15 +236,13 @@
      if (v4l2_ioctl(s->fd, VIDIOC_QBUF, buf) < 0) {
          res = AVERROR(errno);
          av_log(NULL, AV_LOG_ERROR, "ioctl(VIDIOC_QBUF): %s\n", av_err2str(res));
-@@ -450,6 +598,24 @@
-     }
- 
+@@ -463,6 +610,24 @@
      return res;
-+}
-+
+ }
+ 
 +static void latest_release_buffer(void *opaque, uint8_t *data)
 +{
-+    struct buff_data *descriptor = opaque;
++    struct buf_desc *descriptor = opaque;
 +    struct latest_owner *owner = descriptor->latest;
 +    struct v4l2_buffer buf = {
 +        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -266,10 +256,12 @@
 +    pthread_mutex_unlock(&owner->mutex);
 +    av_free(descriptor);
 +    latest_owner_unref(owner);
- }
- 
++}
++
  static void mmap_release_buffer(void *opaque, uint8_t *data)
-@@ -530,6 +696,120 @@
+ {
+     struct v4l2_plane planes[VIDEO_MAX_PLANES];
+@@ -541,6 +706,120 @@
      return 0;
  }
  
@@ -374,7 +366,7 @@
 +        res = AVERROR_EXIT;
 +        goto fail;
 +    }
-+    if (buf->bytesused > s->buf_len[buf->index]) {
++    if (buf->bytesused > s->buf_data[buf->index].len) {
 +        av_log(ctx, AV_LOG_ERROR, "V4L2 payload exceeds mapped buffer size.\n");
 +        res = AVERROR_INVALIDDATA;
 +        goto fail;
@@ -390,7 +382,7 @@
  static int mmap_read_frame(AVFormatContext *ctx, AVPacket *pkt)
  {
      struct video_data *s = ctx->priv_data;
-@@ -546,27 +826,31 @@
+@@ -557,28 +836,32 @@
  
      pkt->size = 0;
  
@@ -399,13 +391,6 @@
 -    if (res < 0) {
 -        if (errno == EAGAIN)
 -            return AVERROR(EAGAIN);
--
--        res = AVERROR(errno);
--        av_log(ctx, AV_LOG_ERROR, "ioctl(VIDIOC_DQBUF): %s\n",
--               av_err2str(res));
--        return res;
--    }
--
 +    if (s->furami_latest) {
 +        if ((res = latest_read_buffer(ctx, &buf)) < 0)
 +            return res;
@@ -415,13 +400,18 @@
 +        if (res < 0) {
 +            if (errno == EAGAIN)
 +                return AVERROR(EAGAIN);
-+
+ 
+-        res = AVERROR(errno);
+-        av_log(ctx, AV_LOG_ERROR, "ioctl(VIDIOC_DQBUF): %s\n",
+-               av_err2str(res));
+-        return res;
+-    }
 +            res = AVERROR(errno);
 +            av_log(ctx, AV_LOG_ERROR, "ioctl(VIDIOC_DQBUF): %s\n",
 +                   av_err2str(res));
 +            return res;
 +        }
-+
+ 
 +        if (buf.index >= s->buffers) {
 +            av_log(ctx, AV_LOG_ERROR, "Invalid buffer index received.\n");
 +            return AVERROR(EINVAL);
@@ -429,7 +419,9 @@
 +        atomic_fetch_add(&s->buffers_queued, -1);
 +    }
      buf_ts = buf.timestamp;
--
++    // always keep at least one buffer queued, after any latest-buffer exchange
++    av_assert0(buffers_queued(s) >= 1);
+ 
 -    if (buf.index >= s->buffers) {
 -        av_log(ctx, AV_LOG_ERROR, "Invalid buffer index received.\n");
 -        return AVERROR(EINVAL);
@@ -437,15 +429,14 @@
 -    atomic_fetch_add(&s->buffers_queued, -1);
 -    // always keep at least one buffer queued
 -    av_assert0(atomic_load(&s->buffers_queued) >= 1);
-+    // always keep at least one buffer queued, after any latest-buffer exchange
-+    av_assert0(buffers_queued(s) >= 1);
- 
+-
      bytesused = s->multiplanar ? buf.m.planes[0].bytesused : buf.bytesused;
  
-@@ -593,8 +877,8 @@
+ #ifdef V4L2_BUF_FLAG_ERROR
+@@ -604,9 +887,9 @@
      }
  
-     /* Image is at s->buff_start[buf.index] */
+     /* Image is at s->buf_data[buf.index].start */
 -    if (atomic_load(&s->buffers_queued) == FFMAX(s->buffers / 8, 1) ||
 +    if (buffers_queued(s) == FFMAX(s->buffers / 8, 1) ||
          ctx->video_codec_id != AV_CODEC_ID_RAWVIDEO) {
@@ -453,20 +444,20 @@
 +        /* Copy for compressed packet padding or when capture buffers run low. */
          res = av_new_packet(pkt, bytesused);
          if (res < 0) {
-@@ -626,13 +910,21 @@
+             av_log(ctx, AV_LOG_ERROR, "Error allocating a packet.\n");
+@@ -637,13 +920,21 @@
              return AVERROR(ENOMEM);
          }
          buf_descriptor->index = buf.index;
 -        buf_descriptor->s     = s;
--
--        pkt->buf = av_buffer_create(pkt->data, pkt->size, mmap_release_buffer,
 +        if (s->furami_latest) {
 +            buf_descriptor->latest = s->latest;
 +            atomic_fetch_add(&s->latest->refs, 1);
 +        } else {
 +            buf_descriptor->s = s;
 +        }
-+
+ 
+-        pkt->buf = av_buffer_create(pkt->data, pkt->size, mmap_release_buffer,
 +        pkt->buf = av_buffer_create(pkt->data, pkt->size,
 +                                    s->furami_latest ? latest_release_buffer : mmap_release_buffer,
                                      buf_descriptor, 0);
@@ -478,7 +469,7 @@
              av_freep(&buf_descriptor);
              return AVERROR(ENOMEM);
          }
-@@ -659,14 +951,18 @@
+@@ -670,14 +961,18 @@
              .length   = s->multiplanar ? VIDEO_MAX_PLANES : 0,
          };
  
@@ -499,7 +490,7 @@
  
      type = s->buf_type;
      if (v4l2_ioctl(s->fd, VIDIOC_STREAMON, &type) < 0) {
-@@ -675,14 +971,27 @@
+@@ -686,20 +981,34 @@
                 av_err2str(res));
          return res;
      }
@@ -513,30 +504,29 @@
 +static int mmap_close(struct video_data *s)
  {
      enum v4l2_buf_type type;
-     int i;
+ 
 +    if (s->furami_latest) {
 +        struct latest_owner *owner = s->latest;
 +        int res = latest_owner_retire(owner);
 +
 +        s->latest = NULL;
-+        s->buf_start = NULL;
-+        s->buf_len = NULL;
++        s->buf_data = NULL;
 +        s->fd = -1;
 +        latest_owner_unref(owner);
 +        return res;
 +    }
- 
++
      type = s->buf_type;
      /* We do not check for the result, because we could
-@@ -694,6 +1003,7 @@
-     }
-     av_freep(&s->buf_start);
-     av_freep(&s->buf_len);
+      * not do anything about it anyway...
+      */
+     v4l2_ioctl(s->fd, VIDIOC_STREAMOFF, &type);
+     mmap_free(s, s->buffers);
 +    return 0;
  }
  
  static int v4l2_set_parameters(AVFormatContext *ctx)
-@@ -979,6 +1289,15 @@
+@@ -985,6 +1294,15 @@
      res = device_try_init(ctx, pix_fmt, &s->width, &s->height, &desired_format, &codec_id);
      if (res < 0)
          goto fail;
@@ -552,7 +542,7 @@
  
      /* If no pixel_format was specified, the codec_id was not known up
       * until now. Set video_codec_id in the context, as codec_id will
-@@ -1026,7 +1345,10 @@
+@@ -1032,7 +1350,10 @@
      return 0;
  
  fail:
@@ -564,14 +554,13 @@
      return res;
  }
  
-@@ -1044,16 +1366,18 @@
+@@ -1050,16 +1371,18 @@
  static int v4l2_read_close(AVFormatContext *ctx)
  {
      struct video_data *s = ctx->priv_data;
--
--    if (atomic_load(&s->buffers_queued) != s->buffers)
 +    int res;
-+
+ 
+-    if (atomic_load(&s->buffers_queued) != s->buffers)
 +    if (!s->furami_latest && atomic_load(&s->buffers_queued) != s->buffers)
          av_log(ctx, AV_LOG_WARNING, "Some buffers are still owned by the caller on "
                 "close.\n");
@@ -588,7 +577,7 @@
  }
  
  static int v4l2_is_v4l_dev(const char *name)
-@@ -1162,6 +1486,7 @@
+@@ -1168,6 +1491,7 @@
      { "abs",          "use absolute timestamps (wall clock)",                     OFFSET(ts_mode),      AV_OPT_TYPE_CONST,  {.i64 = V4L_TS_ABS      }, 0, 2, DEC, .unit = "timestamps" },
      { "mono2abs",     "force conversion from monotonic to absolute timestamps",   OFFSET(ts_mode),      AV_OPT_TYPE_CONST,  {.i64 = V4L_TS_MONO2ABS }, 0, 2, DEC, .unit = "timestamps" },
      { "use_libv4l2",  "use libv4l2 (v4l-utils) conversion functions",             OFFSET(use_libv4l2),  AV_OPT_TYPE_BOOL,   {.i64 = 0}, 0, 1, DEC },

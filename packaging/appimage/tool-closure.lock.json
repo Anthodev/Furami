@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "media_lock_sha256": "87d6286bfa66a22c0ba712e0ae4feabdebd28823a79f6b90a6de66dcbba02caf",
+  "media_lock_sha256": "669200da2a6c1f109135ea3e3cfcd5084a241b1faae99fa32bd8727f20a79b1b",
   "container": "docker.io/library/ubuntu@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3",
   "apt_snapshot": "20260920T000000Z",
   "scope": "stage-only build tools; not included in AppDir or AppImage",

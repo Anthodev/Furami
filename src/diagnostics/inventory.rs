@@ -978,7 +978,7 @@ mod tests {
 
         for version in [
             "v0.41.0",
-            "8.1.2",
+            "8.1.4",
             "v7.360.1",
             "libplacebo-v7.360.1-gitlink",
             "20260601~24.04.1",

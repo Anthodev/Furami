@@ -442,16 +442,18 @@
  
      bytesused = s->multiplanar ? buf.m.planes[0].bytesused : buf.bytesused;
  
-@@ -593,7 +877,7 @@
+@@ -593,8 +877,8 @@
      }
  
      /* Image is at s->buff_start[buf.index] */
--    if (atomic_load(&s->buffers_queued) == FFMAX(s->buffers / 8, 1)) {
-+    if (buffers_queued(s) == FFMAX(s->buffers / 8, 1)) {
-         /* when we start getting low on queued buffers, fall back on copying data */
+-    if (atomic_load(&s->buffers_queued) == FFMAX(s->buffers / 8, 1) ||
++    if (buffers_queued(s) == FFMAX(s->buffers / 8, 1) ||
+         ctx->video_codec_id != AV_CODEC_ID_RAWVIDEO) {
+-        /* when we start getting low on queued buffers, fall back on copying data */
++        /* Copy for compressed packet padding or when capture buffers run low. */
          res = av_new_packet(pkt, bytesused);
          if (res < 0) {
-@@ -625,13 +909,21 @@
+@@ -626,13 +910,21 @@
              return AVERROR(ENOMEM);
          }
          buf_descriptor->index = buf.index;
@@ -476,7 +478,7 @@
              av_freep(&buf_descriptor);
              return AVERROR(ENOMEM);
          }
-@@ -658,14 +950,18 @@
+@@ -659,14 +951,18 @@
              .length   = s->multiplanar ? VIDEO_MAX_PLANES : 0,
          };
  
@@ -497,7 +499,7 @@
  
      type = s->buf_type;
      if (v4l2_ioctl(s->fd, VIDIOC_STREAMON, &type) < 0) {
-@@ -674,14 +970,27 @@
+@@ -675,14 +971,27 @@
                 av_err2str(res));
          return res;
      }
@@ -526,7 +528,7 @@
  
      type = s->buf_type;
      /* We do not check for the result, because we could
-@@ -693,6 +1002,7 @@
+@@ -694,6 +1003,7 @@
      }
      av_freep(&s->buf_start);
      av_freep(&s->buf_len);
@@ -534,7 +536,7 @@
  }
  
  static int v4l2_set_parameters(AVFormatContext *ctx)
-@@ -978,6 +1288,15 @@
+@@ -979,6 +1289,15 @@
      res = device_try_init(ctx, pix_fmt, &s->width, &s->height, &desired_format, &codec_id);
      if (res < 0)
          goto fail;
@@ -550,7 +552,7 @@
  
      /* If no pixel_format was specified, the codec_id was not known up
       * until now. Set video_codec_id in the context, as codec_id will
-@@ -1025,7 +1344,10 @@
+@@ -1026,7 +1345,10 @@
      return 0;
  
  fail:
@@ -562,7 +564,7 @@
      return res;
  }
  
-@@ -1043,16 +1365,18 @@
+@@ -1044,16 +1366,18 @@
  static int v4l2_read_close(AVFormatContext *ctx)
  {
      struct video_data *s = ctx->priv_data;
@@ -586,7 +588,7 @@
  }
  
  static int v4l2_is_v4l_dev(const char *name)
-@@ -1161,6 +1485,7 @@
+@@ -1162,6 +1486,7 @@
      { "abs",          "use absolute timestamps (wall clock)",                     OFFSET(ts_mode),      AV_OPT_TYPE_CONST,  {.i64 = V4L_TS_ABS      }, 0, 2, DEC, .unit = "timestamps" },
      { "mono2abs",     "force conversion from monotonic to absolute timestamps",   OFFSET(ts_mode),      AV_OPT_TYPE_CONST,  {.i64 = V4L_TS_MONO2ABS }, 0, 2, DEC, .unit = "timestamps" },
      { "use_libv4l2",  "use libv4l2 (v4l-utils) conversion functions",             OFFSET(use_libv4l2),  AV_OPT_TYPE_BOOL,   {.i64 = 0}, 0, 1, DEC },

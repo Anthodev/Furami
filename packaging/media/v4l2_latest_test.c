@@ -22,6 +22,32 @@ static int cancel_drain;
 static int allocation_case, allocation_limit_armed;
 static int (*snapshot)(struct fixture_stats *);
 static int (*produce)(unsigned);
+static AVPacket *watched_packet;
+static void *avdevice_base;
+static unsigned device_unrefs;
+static pthread_once_t unref_once = PTHREAD_ONCE_INIT;
+static void (*real_packet_unref)(AVPacket *);
+
+static void resolve_packet_unref(void)
+{
+    real_packet_unref = dlsym(RTLD_NEXT, "av_packet_unref");
+    CHECK(real_packet_unref);
+}
+
+void av_packet_unref(AVPacket *packet)
+{
+    // av_read_frame also unrefs on error. Observe the live copy's release by
+    // libavdevice itself before delegating to the real libavcodec function.
+    if (packet == watched_packet && packet->buf) {
+        Dl_info caller;
+        if (dladdr(__builtin_extract_return_addr(__builtin_return_address(0)), &caller) &&
+            caller.dli_fbase == avdevice_base)
+            device_unrefs++;
+    }
+    pthread_once(&unref_once, resolve_packet_unref);
+    real_packet_unref(packet);
+}
+
 static int interrupt(void *opaque)
 {
     (void)opaque;
@@ -31,7 +57,7 @@ static int interrupt(void *opaque)
         /* Arm only at the post-drain check: six real dequeues and five
          * obsolete candidates requeued. Earlier avformat allocations remain
          * unrestricted; only packet construction sees the process-local limit.
-         * Pinned 8.1.2: buff_data fits in AVBufferRef, AVBuffer is larger. */
+         * buff_data fits in AVBufferRef, but AVBuffer is larger. */
         if (state.successful_dequeues == 6 && state.requeues == 5) {
             av_max_alloc(allocation_case == 1 ? 0 : sizeof(AVBufferRef));
             allocation_limit_armed = 1;
@@ -56,6 +82,8 @@ static void check_packet(const AVPacket *packet, int id, int jpeg, int size)
     CHECK(packet->pts == INT64_C(1000000) * id);
     CHECK(size < 0 || packet->size == size);
     if (jpeg) {
+        for (int i = 0; i < AV_INPUT_BUFFER_PADDING_SIZE; i++)
+            CHECK(packet->data[packet->size + i] == 0);
         const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
         CHECK(codec);
         AVCodecContext *decoder = avcodec_alloc_context3(codec);
@@ -106,6 +134,7 @@ int main(int argc, char **argv)
     int jpeg = !strcmp(format, "mjpeg");
     int two = !strcmp(scenario, "two"), lifetime = !strcmp(scenario, "lifetime");
     int held_duplicate = !strcmp(scenario, "held_duplicate");
+    int copy_qerror = !strcmp(scenario, "copy-qerror");
     snapshot = dlsym(RTLD_DEFAULT, "furami_fixture_snapshot");
     produce = dlsym(RTLD_DEFAULT, "furami_fixture_produce");
     CHECK(snapshot && produce);
@@ -165,10 +194,16 @@ int main(int argc, char **argv)
     CHECK(packet && second);
     if (!strcmp(scenario, "cancel") || !strcmp(scenario, "pollinterrupt")) deadline = av_gettime_relative() + 150000;
     cancel_drain = !strcmp(scenario, "draincancel");
-    allocation_case = !strcmp(scenario, "descriptor-alloc-error") ? 1 :
+    allocation_case = (!strcmp(scenario, "descriptor-alloc-error") ||
+                       !strcmp(scenario, "copy-alloc-error")) ? 1 :
                       !strcmp(scenario, "buffer-create-error") ? 2 : 0;
+    if (copy_qerror) {
+        avdevice_base = library.dli_fbase;
+        watched_packet = packet;
+    }
     int64_t started = av_gettime_relative();
     result = av_read_frame(context, packet);
+    watched_packet = NULL;
     if (allocation_case)
         av_max_alloc(INT_MAX);
     int64_t elapsed = av_gettime_relative() - started;
@@ -179,6 +214,10 @@ int main(int argc, char **argv)
         CHECK(!packet->buf);
         CHECK(produce(1) == 1 && av_read_frame(context, second) == 0);
         check_packet(second, 7, jpeg, -1);
+    } else if (copy_qerror) {
+        CHECK(result == AVERROR(EIO));
+        CHECK(state.successful_dequeues == 6 && state.requeues == 5 && state.held == 1);
+        CHECK(device_unrefs == 1 && !packet->buf && !packet->data && !packet->size);
     } else if (!strcmp(scenario, "cancel") || !strcmp(scenario, "pollinterrupt")) {
         CHECK(result == AVERROR_EXIT && elapsed < 500000 && state.polls > 0);
     } else if (!strcmp(scenario, "draincancel")) {
@@ -203,6 +242,10 @@ int main(int argc, char **argv)
             CHECK(packet->size == 0 && packet->pts == INT64_C(6000000));
         } else {
             int size = jpeg ? -1 : !strcmp(format, "nv12") ? 384 : !strcmp(format, "yuyv422") ? 512 : 768;
+            if (jpeg || two)
+                CHECK(!state.held && state.requeues == state.successful_dequeues);
+            else if (!strcmp(scenario, "backlog"))
+                CHECK(state.held == 1 && state.requeues + 1 == state.successful_dequeues);
             check_packet(packet, expected, jpeg, size);
         }
         if (enabled && (!strcmp(scenario, "continuous") || two)) CHECK(state.dequeues == (two ? 2 : 6));
@@ -257,17 +300,17 @@ int main(int argc, char **argv)
             AVPacket *clone = av_packet_clone(packet);
             CHECK(clone);
             unsigned requeues_before_close = state.requeues;
+            unsigned retained_mappings = jpeg ? 0 : initial.mappings;
             avformat_close_input(&context);
             snapshot(&state);
-            /* Fail safely on the faulty provider before touching unmapped data
-             * or invoking its dangling release callback. */
-            CHECK(state.mappings == initial.mappings && state.mappings > 0);
+            /* Raw clones retain the mappings; compressed clones must not. */
+            CHECK(state.mappings == retained_mappings);
             CHECK(state.closes == 1 && state.streamoffs == 1 && !state.violations);
             check_packet(packet, expected, jpeg, -1);
             check_packet(clone, expected, jpeg, -1);
             av_packet_free(&packet);
             snapshot(&state);
-            CHECK(state.mappings == initial.mappings && state.requeues == requeues_before_close);
+            CHECK(state.mappings == retained_mappings && state.requeues == requeues_before_close);
             check_packet(clone, expected, jpeg, -1);
             av_packet_free(&clone);
             av_packet_free(&second);
@@ -293,10 +336,13 @@ int main(int argc, char **argv)
     av_packet_free(&second);
     av_packet_free(&packet);
     snapshot(&state);
-    CHECK(!state.violations && state.held == 0);
+    CHECK(!state.violations && state.held == (unsigned)copy_qerror);
     avformat_close_input(&context);
     snapshot(&state);
-    CHECK(!state.mappings && state.opens == 1 && state.closes == 1 && state.streamoffs == 1);
+    CHECK(!state.mappings && !state.held && !state.violations);
+    CHECK(state.opens == 1 && state.closes == 1 && state.streamoffs == 1);
+    if (copy_qerror)
+        CHECK(state.requeues == 5);
     printf("PASS %s %s %s dq=%u q=%u poll=%u elapsed_us=%"PRId64" libavdevice=%s\n",
            argv[1], scenario, format, state.dequeues, state.requeues, state.polls, elapsed, avdevice_configuration());
     return 0;

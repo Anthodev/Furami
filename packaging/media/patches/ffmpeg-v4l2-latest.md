@@ -1,6 +1,6 @@
 # Private FFmpeg V4L2 "latest frame" patch
 
-`ffmpeg-v4l2-latest.patch` modifies FFmpeg's `libavdevice/v4l2.c` to prefer recent completed frames. The bundled recipe currently targets FFmpeg 8.1.2. Read this note before updating that recipe or porting the patch.
+`ffmpeg-v4l2-latest.patch` modifies FFmpeg's `libavdevice/v4l2.c` to prefer recent completed frames. The bundled recipe currently targets FFmpeg 8.1.4. Read this note before updating that recipe or porting the patch.
 
 ## What it is (and is not)
 
@@ -23,24 +23,25 @@ The change separates mmap packet lifetime from capture-context lifetime. Rebasin
 - **Serialized DQ/QBUF/retire.** One mutex serializes `VIDIOC_DQBUF`, `VIDIOC_QBUF` and retirement, with queued-buffer accounting kept inside it.
 - **Bounded drain.** After obtaining the first completed buffer, each read attempts at most `buffers - 1` additional dequeues, using the actual granted `REQBUFS` count. Waiting for the first buffer remains interruptible; continuous arrivals cannot make the subsequent drain unbounded.
 - **Supported formats.** The enabled path supports single-planar NV12, YUYV, BGR3 and MJPEG; unsupported formats and multiplanar capture are rejected. The device is opened nonblocking.
-- **Preserved failure handling.** Keep cancellation, DQ/QBUF errors, buffer accounting and allocation rollback correct. Discarded frames add no payload copies; retain upstream's low-buffer copy fallback.
+- **Packet copy policy.** Upstream copies compressed packets into padded storage and promptly requeues their mmap buffers. Both paths retain that behavior and upstream's low-buffer copy fallback for raw video. A normal raw packet stays mmap-backed; a discarded candidate never gets copied.
+- **Preserved failure handling.** Keep cancellation, DQ/QBUF errors, buffer accounting and allocation rollback correct.
 
 ## Update / rebase steps
 
-1. **Fresh upstream source.** Take the new FFmpeg archive, not a reused provider tree.
+1. **Fresh upstream source.** Download the new FFmpeg archive and its detached signature. Verify the signature against the fingerprint in FFmpeg's [release verification instructions](https://ffmpeg.org/download.html#releases) before pinning the archive SHA256.
 2. **Rebase and preflight without compiling.** Against the unpacked new source, run the same check the recipe runs:
    ```sh
    git apply --check --whitespace=error /path/to/ffmpeg-v4l2-latest.patch
    ```
    Inspect the changed capture code even if this check passes. If needed, regenerate the patch against the new source and rerun the check; preserve every required behavior rather than dropping failed hunks or weakening application checks.
-3. **Bump the metadata.** Update the `ffmpeg` `version`, `url`, `archive` and `sha256` in [`../stack.lock.json`](../stack.lock.json), and the patch `sha256` in `sources.ffmpeg.patches[]`. Refresh `media_lock_sha256` in [`../../appimage/app.lock.json`](../../appimage/app.lock.json) and [`../../appimage/tool-closure.lock.json`](../../appimage/tool-closure.lock.json) to the new stack-lock hash.
+3. **Bump the metadata.** Update the `ffmpeg` `version`, `url` and `sha256` in [`../stack.lock.json`](../stack.lock.json), and the patch `sha256` in `sources.ffmpeg.patches[]`. Keep `ffmpeg.tar.xz` as the local cache name. Refresh `media_lock_sha256` in [`../../appimage/app.lock.json`](../../appimage/app.lock.json) and [`../../appimage/tool-closure.lock.json`](../../appimage/tool-closure.lock.json), along with the provider and renderer version checks.
 4. **Build a fresh provider.** Use the qualified media build flow in [`../README.md`](../README.md); do not reuse the previous provider. The build fails closed if the patched bytes, lock or receipt disagree.
 5. **Rebuild the application** against the new prefix through the documented AppImage flow, and re-check the source receipt/material outputs that flow records.
 6. **Regression on actual libraries.** With the new provider prefix and an empty output directory:
    ```sh
    python3 packaging/media/test-v4l2-latest.py --prefix /new/media/prefix --output /private/evidence/patched --mpv
    ```
-   Run this probe from the repository root. `--baseline` omits the private option and runs stock first-frame assertions; `--mpv` adds actual libmpv null-VO integration. Then run the pinned Rust campaign and native AppImage smoke, and finish with physical startup/restart and audio on/off checks on real hardware.
+   Run this probe from the repository root. Use `--baseline` with a stock build of the pinned FFmpeg to test without the private option. `--case close-held` isolates packet lifetime checks, including MJPEG surviving close with no capture mappings retained. `--mpv` adds actual libmpv null-VO integration. Then run the pinned Rust campaign and native AppImage smoke, and finish with physical startup/restart and audio on/off checks on real hardware.
 
 ## If upstream adopts an equivalent fix
 
@@ -48,4 +49,4 @@ Before removing the private option and patch, verify that the pinned upstream im
 
 ## Proof boundary
 
-The actual-library probes use a synthetic kernel adapter and do not open a physical V4L2 device, display or audio route. Native AppImage smoke separately exercises rendering, pause/resume and shutdown. The user reported successful tests on both the affected laptop and the local desktop. This is qualitative acceptance, not measured end-to-end latency or long-duration qualification.
+The actual-library probes use a synthetic kernel adapter and do not open a physical V4L2 device, display or audio route. Native AppImage smoke separately exercises rendering, pause/resume and shutdown. The user previously reported successful tests of the 8.1.2-based patch on both the affected laptop and the local desktop. That is qualitative acceptance of the earlier build, not qualification of 8.1.4.

@@ -4,7 +4,7 @@
 //! Effective scaler mapping: mpv 41f6a645068483470267271e1d09966ca3b9f413
 //! `video/out/vo_gpu_next.c::map_scaler`, libplacebo
 //! cee9b076f2c63104ccfd497fa79c39a867293ec4 `src/filters.c` / `src/filters.h`.
-//! The captured fixture provenance records the binary identity separately.
+//! The captured option fixtures retain the original build-G binary provenance.
 use crate::domain::render::{
     DitherMode, RendererProperty, RendererSettings, ScalerChoice, ScalerKernel,
 };
@@ -16,7 +16,7 @@ use std::{
 use thiserror::Error;
 
 const QUALIFIED_MPV_VERSION: &str = "v0.41.0";
-const QUALIFIED_FFMPEG_VERSION: &str = "8.1.2";
+const QUALIFIED_FFMPEG_VERSION: &str = "8.1.4";
 
 #[derive(Debug, Error)]
 pub enum RendererCatalogError {
@@ -656,11 +656,12 @@ mod boundary_tests {
     use super::*;
     #[test]
     fn version_query_requires_exact_unique_pinned_versions() {
-        const VERSION: &str = "mpv v0.41.0\nFFmpeg version: 8.1.2\n";
+        const VERSION: &str = "mpv v0.41.0\nFFmpeg version: 8.1.4\n";
         assert!(parse_versions(VERSION).is_ok());
         for (from, to, component) in [
             ("v0.41.0", "v0.41.01", "mpv"),
-            ("8.1.2", "8.1.20", "FFmpeg"),
+            ("8.1.4", "8.1.40", "FFmpeg"),
+            ("8.1.4", "8.1.2", "FFmpeg"),
         ] {
             assert!(matches!(parse_versions(&VERSION.replace(from, to)),
                 Err(RendererCatalogError::QualificationMismatch { component: actual, .. }) if actual == component));
@@ -668,12 +669,12 @@ mod boundary_tests {
         for text in [
             "",
             "mpv v0.41.0\n",
-            "FFmpeg version: 8.1.2\n",
-            "mpv v0.41.0\nmpv v0.41.0\nFFmpeg version: 8.1.2\n",
-            "mpv v0.41.0\nFFmpeg version: 8.1.2\nFFmpeg version: 8.1.2\n",
-            "mpv\nFFmpeg version: 8.1.2\n",
+            "FFmpeg version: 8.1.4\n",
+            "mpv v0.41.0\nmpv v0.41.0\nFFmpeg version: 8.1.4\n",
+            "mpv v0.41.0\nFFmpeg version: 8.1.4\nFFmpeg version: 8.1.4\n",
+            "mpv\nFFmpeg version: 8.1.4\n",
             "mpv v0.41.0\nFFmpeg version:\n",
-            "mpv v0.41.0\nFFmpeg version: 8.1.2 trailing\n",
+            "mpv v0.41.0\nFFmpeg version: 8.1.4 trailing\n",
         ] {
             assert!(matches!(
                 parse_versions(text),

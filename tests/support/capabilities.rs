@@ -1275,7 +1275,7 @@ mod tests {
         ));
     }
 
-    // FFmpeg 8.1.2 packs format flags into one token (e.g. "DEd"). Only a
+    // FFmpeg packs format flags into one token (e.g. "DEd"). Only a
     // demuxing device row proves an input-capable capture backend; mux-only,
     // non-device, and alias-mismatch rows must all be rejected.
     #[test]

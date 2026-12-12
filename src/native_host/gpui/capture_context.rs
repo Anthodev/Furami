@@ -316,17 +316,23 @@ pub(super) fn paint(
             .items_start()
             .gap(px(brume::GAP_SMALL))
     };
+    // Both columns anchor to the chrome box, which fills the viewport. The
+    // root must cover that box: a zero-height block-flow wrapper would resolve
+    // the bottom-anchored column against the window top instead.
     div()
+        .absolute()
+        .inset_0()
         .when(!children.is_empty(), |root| {
-            root.child(
+            root.child(debug_selector(
                 column()
                     .bottom(px(margin))
                     .w(px((width - RIGHT_RESERVE).max(1.)))
                     .children(children),
-            )
+                "capture-context-bottom-left",
+            ))
         })
         .when(!recovery.is_empty(), |root| {
-            root.child(
+            root.child(debug_selector(
                 column()
                     .top(px(below_ribbon()))
                     .w(incident_width(window.viewport_size().width))
@@ -336,8 +342,21 @@ pub(super) fn paint(
                     .border_color(brume::DIVIDER)
                     .bg(brume::MENU_SURFACE)
                     .children(recovery),
-            )
+                "capture-context-recovery",
+            ))
         })
+}
+
+/// Attach a layout probe selector in test builds only; a no-op otherwise, so
+/// the production scene carries no debug keys.
+#[cfg(test)]
+fn debug_selector(element: Div, selector: &'static str) -> Div {
+    element.debug_selector(move || selector.to_owned())
+}
+
+#[cfg(not(test))]
+fn debug_selector(element: Div, _selector: &'static str) -> Div {
+    element
 }
 
 fn incident_width(viewport_width: gpui::Pixels) -> gpui::Pixels {
@@ -672,5 +691,128 @@ mod tests {
         ] {
             assert_eq!(decode_recovery_key(key), None, "{key:?}");
         }
+    }
+}
+
+// The debug bounds probes rely on GPUI selector recording, which is disabled
+// without debug assertions even in test builds (release tests would panic).
+#[cfg(all(test, feature = "gpui-tests", debug_assertions))]
+mod layout_tests {
+    use super::*;
+    use crate::ui::projection::{Rate, RecoveryRow, Size as StatsSize, StreamStats};
+    use gpui::TestAppContext;
+
+    use crate::native_host::gpui::companion_view::CompanionView;
+
+    /// Build the production companion over a projector snapshot mutated by the
+    /// fixture, exactly like the interaction tests.
+    fn host_with(configure: impl FnOnce(&mut Snapshot)) -> Rc<RefCell<HostState>> {
+        let mut runtime = crate::ui::runtime::RuntimeCoordinator::for_companion_view_test();
+        let mut snapshot = runtime
+            .poll()
+            .ui_snapshot
+            .expect("initial capture projection");
+        configure(Rc::make_mut(&mut snapshot));
+        let mut host = HostState::new(runtime, None, "");
+        host.view.snapshot = Some(snapshot);
+        host.overlay_opacity = 1.;
+        host.started = true;
+        Rc::new(RefCell::new(host))
+    }
+
+    #[gpui::test]
+    fn gpui_host_capture_context_pins_stream_statistics_to_the_viewport_bottom_left(
+        cx: &mut TestAppContext,
+    ) {
+        let state = host_with(|snapshot| {
+            snapshot.product_phase = "Live".into();
+            snapshot.stream_stats = Some(StreamStats {
+                identity_text: "Fixture capture".into(),
+                input_policy: "auto".into(),
+                size: StatsSize {
+                    width: 1920,
+                    height: 1080,
+                },
+                rate: Rate {
+                    numerator: 60,
+                    denominator: 1,
+                    text: "60/1".into(),
+                },
+                resolved_input: "NV12".into(),
+                audio_enabled: false,
+                audio_input_label: String::new(),
+            });
+        });
+        let mailbox = Rc::clone(&state.borrow().companion_paint);
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        let viewport = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.viewport_size()
+        });
+        let margin = px(brume::WINDOW_MARGIN);
+        let bounds = cx
+            .debug_bounds("capture-context-bottom-left")
+            .expect("statistics column painted");
+        assert!(
+            (bounds.bottom() - (viewport.height - margin)).abs() < px(1.),
+            "statistics column bottom {:?} is not the viewport bottom {:?} minus margin {:?} (bounds {:?})",
+            bounds.bottom(),
+            viewport.height,
+            margin,
+            bounds
+        );
+        assert!(
+            (bounds.left() - margin).abs() < px(1.),
+            "statistics column left {:?} is not the margin {:?} (bounds {:?})",
+            bounds.left(),
+            margin,
+            bounds
+        );
+        assert!(
+            bounds.top() >= px(0.),
+            "statistics column starts above the viewport (bounds {:?})",
+            bounds
+        );
+    }
+
+    #[gpui::test]
+    fn gpui_host_capture_context_pins_recovery_below_the_ribbon(cx: &mut TestAppContext) {
+        let state = host_with(|snapshot| {
+            snapshot.product_phase = "Disconnected".into();
+            snapshot.recovery.stage = "Source lost".into();
+            snapshot.recovery.candidates.push(RecoveryRow {
+                key: "1:2:3".into(),
+                label: "Fixture source".into(),
+                detail: String::new(),
+                eligible: true,
+            });
+        });
+        let mailbox = Rc::clone(&state.borrow().companion_paint);
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let margin = px(brume::WINDOW_MARGIN);
+        let bounds = cx
+            .debug_bounds("capture-context-recovery")
+            .expect("recovery column painted");
+        assert!(
+            (bounds.top() - px(below_ribbon())).abs() < px(1.),
+            "recovery column top {:?} is not below the ribbon {:?} (bounds {:?})",
+            bounds.top(),
+            below_ribbon(),
+            bounds
+        );
+        assert!(
+            (bounds.left() - margin).abs() < px(1.),
+            "recovery column left {:?} is not the margin {:?} (bounds {:?})",
+            bounds.left(),
+            margin,
+            bounds
+        );
     }
 }

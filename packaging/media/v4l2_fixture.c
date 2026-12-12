@@ -56,6 +56,8 @@ static void complete(unsigned index)
                                         (unsigned char)sequence, (unsigned char)~sequence};
         memcpy(memory[index], comment, sizeof(comment));
         memcpy(memory[index] + sizeof(comment), fixture_jpeg + 2, sizeof(fixture_jpeg) - 2);
+        // Driver mappings do not guarantee decoder padding after bytesused.
+        memset(memory[index] + payload_size(), 0xa5, MAP_LENGTH - payload_size());
     } else {
         memset(memory[index], sequence & 255, payload_size());
     }
@@ -247,6 +249,8 @@ static int synthetic_ioctl(unsigned long request, void *argument)
             gate_armed = 0;
         }
         if (streaming && is_case("qerror") && stats.requeues++ == 0) return error(EIO);
+        // The last frame in the backlog survives the drain; fail only its QBUF.
+        if (streaming && is_case("copy-qerror") && ids[buffer->index] == count) return error(EIO);
         if (streaming && !is_case("qerror")) stats.requeues++;
         queued[buffer->index] = 1;
         if (streaming && (is_case("continuous") || is_case("two") || is_case("mpv")))

@@ -123,12 +123,10 @@ printf -v line '%q ' "$@"
 printf '%s\n' "$line" >> /build/evidence/linker-commands.txt
 final=0
 for argument in "$@"; do
-  case "$argument" in
-    /build/target/release/deps/furami-*|/build/target/release/furami) final=1 ;;
-  esac
+  if [[ "$argument" == '-Wl,-Map,/build/evidence/furami.link.map' ]]; then final=1; fi
 done
 if (( final )); then
-  args=('-Wl,-rpath,$ORIGIN/../lib' -Wl,-Map,/build/evidence/furami.link.map "$@" -fuse-ld=bfd)
+  args=('-Wl,-rpath,$ORIGIN/../lib' "$@" -fuse-ld=bfd)
   printf -v line '%q ' cc "${args[@]}"
   printf '%s\n' "$line" > /build/evidence/furami-link-args.txt
   exec cc "${args[@]}"
@@ -154,7 +152,8 @@ export SOURCE_DATE_EPOCH
 
 cargo metadata --offline --locked --format-version=1 \
   --filter-platform x86_64-unknown-linux-gnu > /build/evidence/cargo-metadata.json
-cargo build --release --offline --frozen --verbose > /build/evidence/cargo-build.log 2>&1 || {
+cargo rustc --release --offline --frozen --verbose --bin furami -- \
+  -C link-arg=-Wl,-Map,/build/evidence/furami.link.map > /build/evidence/cargo-build.log 2>&1 || {
   cat /build/evidence/cargo-build.log
   exit 1
 }

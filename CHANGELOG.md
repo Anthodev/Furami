@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-15
+
+### Features
+
+- feat(media): add experimental RIFE 4.6 frame generation ([ff16dd33](https://github.com/Anthodev/furami/commit/ff16dd33bf79b0bb9fe2e58bd0966e35ca9e9fa3)).
+
+### Build
+
+- chore(media): upgrade bundled FFmpeg to 9.1 ([66725e02](https://github.com/Anthodev/furami/commit/66725e0287f11908010ecde619ab16593c51d784)).
+
+Full changelog: [v2.2.1...v2.3.0](https://github.com/Anthodev/furami/compare/v2.2.1...v2.3.0)
+
 ## [2.2.1] - 2026-12-12
 
 ### Fixes

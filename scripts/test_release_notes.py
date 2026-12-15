@@ -31,11 +31,24 @@ class ReleaseNotesTests(unittest.TestCase):
         git('-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')
         return git, env, git('rev-parse', 'HEAD')
 
-    def notes_cli(self, root, env, tag, commit):
+    def notes_cli(self, root, env, tag, commit, *extra):
         return subprocess.run(
             [sys.executable, str(Path(release_notes.__file__).resolve()), '--tag', tag,
-             '--commit', commit, '--output', str(root / 'notes')],
+             '--commit', commit, '--output', str(root / 'notes'), *extra],
             cwd=root, env=env, capture_output=True, text=True)
+
+    def test_untagged_candidate_reads_only_the_requested_commit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            git, env, commit = self.git_fixture(root, '## [0.1.0]\nrelease candidate\n')
+            (root / 'CHANGELOG.md').write_text('## [0.1.0]\nuncommitted notes\n')
+            rejected = self.notes_cli(root, env, 'v0.1.0', 'HEAD', '--untagged')
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse((root / 'notes').exists())
+            result = self.notes_cli(root, env, 'v0.1.0', commit, '--untagged')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((root / 'notes').read_text(), 'release candidate\n')
+            self.assertEqual(git('tag', '--list'), '')
 
     def test_cli_reads_both_sections_from_tagged_commit_for_both_tag_kinds(self):
         for annotated in (False, True):

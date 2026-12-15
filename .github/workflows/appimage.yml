@@ -5,6 +5,10 @@ on:
     # Builds and uploads an Actions artifact only. Never publishes, even
     # when dispatched on a tag ref.
     inputs:
+      candidate_sha:
+        description: 'Full commit SHA; select a workflow ref that points to this commit'
+        type: string
+        required: true
       verify_reproducibility:
         description: 'Run the two-build reproducibility comparison (build-twice.py) instead of a single build'
         type: boolean
@@ -24,164 +28,89 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # ------------------------------------------------------------------
-  # Manual path: artifact only, no publication.
-  # ------------------------------------------------------------------
-  build-manual:
-    if: github.event_name == 'workflow_dispatch'
-    name: Build AppImage artifact (manual, not published)
-    runs-on: avrea-ubuntu-26.04-4-vcpu
-    timeout-minutes: 240
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            lld \
-            libgl1-mesa-dev \
-            libx11-dev \
-            libxcb1-dev \
-            libxcb-shape0-dev \
-            python3 podman crun binutils
-          podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
-          readelf --version
-
-      - name: Run offline behavioral suites
-        run: |
-          python3 -m unittest discover -s scripts -p 'test_*.py'
-          python3 -m unittest discover -s packaging/appimage -p '*_tests.py'
-          python3 -m unittest discover -s packaging/appimage -p 'test_*.py'
-          python3 -m unittest discover -s packaging/media -p build_tests.py
-          python3 -m unittest discover -s packaging/appimage-runtime -p build_tests.py
-
-      - name: Derive version from Cargo.toml
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          if [ -z "$version" ]; then
-            echo "Could not read version from Cargo.toml" >&2
-            exit 1
-          fi
-          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
-
-      - name: Build AppImage (cold frozen recipes)
-        env:
-          VERIFY_REPRODUCIBILITY: ${{ inputs.verify_reproducibility }}
-        run: |
-          if [ "$VERIFY_REPRODUCIBILITY" = "true" ]; then
-            # The comparison acquires the full checked source tree too.
-            python3 packaging/appimage/build-twice.py \
-              --version "$APP_VERSION" \
-              --output "$RUNNER_TEMP/appimage-out" \
-              --acquire-sources
-          else
-            python3 packaging/appimage/build.py \
-              --version "$APP_VERSION" \
-              --output "$RUNNER_TEMP/appimage-out" --acquire-sources
-          fi
-
-      - name: Verify release directory
-        run: |
-          extra=()
-          if [ "${{ inputs.verify_reproducibility }}" = "true" ]; then extra+=(--require-reproducibility); fi
-          python3 scripts/publish_candidate.py --check-only "${extra[@]}" \
-            --event-name "$GITHUB_EVENT_NAME" --tag "v$APP_VERSION" --candidate "$RUNNER_TEMP/appimage-out/release"
-
-      - name: Collect candidate build evidence
-        if: always()
-        run: |
-          mkdir -p "$RUNNER_TEMP/appimage-evidence"
-          python3 - <<'PY'
-          import importlib.util, os, pathlib
-          repo = pathlib.Path.cwd()
-          out = pathlib.Path(os.environ['RUNNER_TEMP']) / 'appimage-out'
-          dest = pathlib.Path(os.environ['RUNNER_TEMP']) / 'appimage-evidence'
-          spec = importlib.util.spec_from_file_location('furami_candidate_build', repo / 'packaging/appimage/build.py')
-          builder = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(builder)
-          builder.collect_evidence(out, dest, os.environ['GITHUB_SHA'])
-          for path in dest.rglob('*.json'):
-              print(str(path), path.read_text())
-          PY
-
-      - name: Upload diagnostic evidence separately
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: appimage-evidence-manual-${{ github.run_id }}
-          path: ${{ runner.temp }}/appimage-evidence/
-          if-no-files-found: warn
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: Furami-${{ env.APP_VERSION }}-x86_64-unpublished
-          path: ${{ runner.temp }}/appimage-out/release/
-          if-no-files-found: error
-
-  # ------------------------------------------------------------------
-  # Tag path: validate before any side effect.
-  # ------------------------------------------------------------------
   validate-release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    name: Validate release tag
+    name: Validate AppImage candidate
     runs-on: avrea-ubuntu-26.04-2-vcpu
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.notes.outputs.tag }}
     steps:
-      - name: Check out repository
+      - name: Verify the selected workflow ref matches the requested candidate
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          if [[ ! "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ || "$CANDIDATE_SHA" != "$GITHUB_SHA" || "$CANDIDATE_SHA" != "$GITHUB_WORKFLOW_SHA" ]]; then
+            echo "Requested full SHA must match both the selected ref ($GITHUB_SHA) and workflow commit ($GITHUB_WORKFLOW_SHA)." >&2
+            exit 1
+          fi
+
+      - name: Check out candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Extract release notes from tagged changelog
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-          EVENT_SHA: ${{ github.sha }}
+      - name: Validate version and extract notes from candidate commit
+        id: notes
         run: |
-          python3 scripts/release_notes.py \
-            --tag "$RELEASE_TAG" \
-            --commit "$EVENT_SHA" \
-            --output "$RUNNER_TEMP/release-notes.md"
-
-      - name: Check tag version matches Cargo.toml
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python3 - <<'PY'
-          import pathlib, sys, tomllib
-          sys.path.insert(0, 'scripts')
-          from publish_candidate import release_channel
-          import os
-          version = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version']
-          release_channel(os.environ['RELEASE_TAG'], version, 'push')
+          version="$(python3 - <<'PY'
+          import pathlib, tomllib
+          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
+          packages = tomllib.loads(pathlib.Path("Cargo.lock").read_text())["package"]
+          app = [entry for entry in packages if entry["name"] == "furami"]
+          if len(app) != 1 or app[0]["version"] != version:
+              raise SystemExit(f"Cargo.lock version mismatch for furami (Cargo.toml has {version})")
+          print(version)
           PY
+          )"
+          tag="v$version"
+          extra=()
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            if [ "$GITHUB_REF_NAME" != "$tag" ]; then
+              echo "Release tag $GITHUB_REF_NAME does not match Cargo version $version." >&2
+              exit 1
+            fi
+          else
+            extra+=(--untagged)
+          fi
+          python3 scripts/release_notes.py --tag "$tag" --commit "$GITHUB_SHA" \
+            --output "$RUNNER_TEMP/release-notes.md" "${extra[@]}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Require successful develop CI on the tagged commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/check_release_ci.py \
+            --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA"
 
       - name: Upload release notes
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-notes-${{ github.ref_name }}
+          name: release-notes-${{ steps.notes.outputs.tag }}
           path: ${{ runner.temp }}/release-notes.md
+          overwrite: true
           if-no-files-found: error
 
-  # ------------------------------------------------------------------
-  # Tag path: single frozen-recipe build; two-build comparison is manual dispatch only.
-  # ------------------------------------------------------------------
   build-release:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: validate-release
-    name: AppImage release build
+    name: Build and verify AppImage candidate
+    env:
+      RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
+      VERIFY_REPRODUCIBILITY: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_reproducibility }}
     runs-on: avrea-ubuntu-26.04-2-vcpu
     timeout-minutes: 300
     steps:
-      - name: Check out repository
+      - name: Check out candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install build dependencies
@@ -206,32 +135,26 @@ jobs:
           python3 -m unittest discover -s packaging/media -p build_tests.py
           python3 -m unittest discover -s packaging/appimage-runtime -p build_tests.py
 
-      - name: Build helper and release AppImage (single build)
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: >
-          python3 packaging/appimage/build.py
-          --release-tag "$RELEASE_TAG"
-          --version "${RELEASE_TAG#v}"
-          --output "$RUNNER_TEMP/appimage-out"
-          --acquire-sources
+      - name: Build helper and AppImage from frozen recipes
+        run: |
+          builder=build.py
+          if [ "$VERIFY_REPRODUCIBILITY" = "true" ]; then builder=build-twice.py; fi
+          python3 "packaging/appimage/$builder" --candidate-commit "$GITHUB_SHA" \
+            --version "${RELEASE_TAG#v}" --output "$RUNNER_TEMP/appimage-out" --acquire-sources
 
       - name: Verify release directory
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          python3 scripts/publish_candidate.py --check-only --require-rife-helper \
-            --event-name push --tag "$RELEASE_TAG" --candidate "$RUNNER_TEMP/appimage-out/release"
+          extra=()
+          if [ "$VERIFY_REPRODUCIBILITY" = "true" ]; then extra+=(--require-reproducibility); fi
+          python3 scripts/publish_candidate.py --check-only --require-rife-helper "${extra[@]}" \
+            --event-name "$GITHUB_EVENT_NAME" --tag "$RELEASE_TAG" --candidate "$RUNNER_TEMP/appimage-out/release"
 
       - name: Summarize failure blockers
         if: failure()
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           {
-            echo "## Release build failed for $RELEASE_TAG"
+            echo "## AppImage build failed for $RELEASE_TAG"
             echo "- Commit: $GITHUB_SHA"
-            echo "- Single-build release pipeline failed; see the failing step log."
             if [ -d "$RUNNER_TEMP/appimage-out" ]; then
               echo "- Output tree at failure:"
               find "$RUNNER_TEMP/appimage-out" -maxdepth 2 -type f | sed 's/^/  - /' || true
@@ -263,25 +186,27 @@ jobs:
               print(str(path), path.read_text())
           ready = out / 'release/release-ready.json'
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as stream:
-              stream.write('## Local candidate gates\\nCommit: ' + os.environ['GITHUB_SHA'] + '\\n')
-              stream.write('Reproducibility: not measured (single build)\\n')
+              stream.write('## Local candidate gates\nCommit: ' + os.environ['GITHUB_SHA'] + '\n')
+              if os.environ['VERIFY_REPRODUCIBILITY'] != 'true':
+                  stream.write('Reproducibility: not measured (single build)\n')
               if ready.is_file():
-                  stream.write('Clearance: ' + str(json.loads(ready.read_text()).get('ready')) + '\\n')
+                  stream.write('Clearance: ' + str(json.loads(ready.read_text()).get('ready')) + '\n')
           PY
 
       - name: Upload diagnostic evidence separately
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: appimage-evidence-${{ github.ref_name }}
+          name: appimage-evidence-${{ env.RELEASE_TAG }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/appimage-evidence/
           if-no-files-found: warn
 
       - name: Upload release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-candidate-${{ github.ref_name }}
+          name: ${{ github.event_name == 'push' && 'release-candidate' || 'unpublished-candidate' }}-${{ env.RELEASE_TAG }}
           path: ${{ runner.temp }}/appimage-out/release/
+          overwrite: true
           if-no-files-found: error
 
   # ------------------------------------------------------------------

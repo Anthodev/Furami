@@ -52,6 +52,11 @@ def accepted_criteria(criteria: dict) -> bool:
 
 
 def compare(args):
+    candidate = getattr(args, 'candidate_commit', None)
+    if candidate is not None and getattr(args, 'reassemble_from', None):
+        raise ValueError('--candidate-commit is only valid for a fresh build')
+    if candidate is not None:
+        builder.validate_candidate_commit(candidate)
     out = builder.checked_path(args.output, 'comparison output', new=True)
     # Only checked download inputs shared, never media/runtime/app binaries.
     cache = builder.checked_path(args.source_cache or Path.home() / '.cache/furami/appimage-inputs', 'source cache')
@@ -62,7 +67,6 @@ def compare(args):
         for selected_cache in (cache, runtime_cache):
             builder.private_cache_outside(selected_cache, (args.reassemble_from, out))
     out.mkdir(parents=True)
-    helper_tag = getattr(args, 'release_tag', None)
     for label in ('first', 'second'):
         if getattr(args, 'reassemble_from', None):
             builder.reassemble(args.reassemble_from / label, out / label, args.acquire_sources)
@@ -70,8 +74,8 @@ def compare(args):
             command = [sys.executable, str(HERE / 'build.py'), '--output', str(out / label),
                        '--source-cache', str(cache), '--jobs', str(args.jobs),
                        '--runtime-source-cache', str(runtime_cache)]
-            if helper_tag:
-                command += ['--release-tag', helper_tag]
+            if candidate is not None:
+                command += ['--candidate-commit', candidate]
             if args.version:
                 command += ['--version', args.version]
             if args.acquire_sources:
@@ -178,8 +182,10 @@ if __name__ == '__main__':
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--acquire-sources', action='store_true')
     parser.add_argument('--reassemble-from', type=Path)
-    parser.add_argument('--release-tag', help='build each side with the external RIFE helper assets')
+    parser.add_argument('--candidate-commit', help='full lowercase checked-out Git SHA; build each side with the external RIFE helper assets')
     args = parser.parse_args()
+    if args.reassemble_from and args.candidate_commit is not None:
+        parser.error('--candidate-commit is only valid for a fresh build')
     try:
         compare(args)
     except (OSError, ValueError, subprocess.SubprocessError) as error:

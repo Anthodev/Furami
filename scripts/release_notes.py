@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Extract release notes from the tagged CHANGELOG.md.
+"""Extract release notes from the candidate commit's CHANGELOG.md.
 
 Contract:
 - Strict tag format: vMAJOR.MINOR.PATCH, optionally suffixed by ``-rc.N``
   with ``N >= 1`` and no leading zero. Any other suffix (including build
   metadata), a trailing newline, or a leading zero is a refusal.
-- Only the exact tagged section is extracted: ``v0.1.0-rc.1`` reads
+- Only the exact version section is extracted: ``v0.1.0-rc.1`` reads
   ``## [0.1.0-rc.1]`` and never falls back to ``[Unreleased]`` or to a
   stable version section.
-- The CI-provided commit SHA must equal refs/tags/<tag>^{commit} (covers
-  lightweight and annotated tags).
-- The changelog is read from the tagged commit via ``git show``, never from
-  the working tree.
+- A tagged release must match refs/tags/<tag>^{commit} (lightweight or
+  annotated). An untagged rehearsal must name a full commit SHA.
+- The changelog is read from that commit via ``git show``, never from the
+  working tree.
 - The section heading must match ``## [<version>]`` exactly (optional date
   suffix); 1.2.0 must not match 1.20.0.
 - The body runs to the next level-two heading outside fenced code blocks.
@@ -159,11 +159,10 @@ def resolve_tag(tag: str, expected_commit: str) -> str:
     return peeled
 
 
-def tagged_changelog(tag: str, commit: str, path: str) -> str:
-    resolved = resolve_tag(tag, commit)
-    text = _git("show", f"{resolved}:{path}")
+def candidate_changelog(commit: str, path: str) -> str:
+    text = _git("show", f"{commit}:{path}")
     if not text:
-        raise ReleaseNotesError(f"{path} in {resolved} is empty")
+        raise ReleaseNotesError(f"{path} in {commit} is empty")
     return text
 
 
@@ -175,15 +174,21 @@ def main(argv: list[str] | None = None) -> int:
         help="release tag, e.g. v1.2.0 or v1.2.0-rc.1",
     )
     parser.add_argument("--commit", required=True, help="commit SHA the build/publish runs on")
+    parser.add_argument("--untagged", action="store_true", help="extract notes for an unpublished candidate")
     parser.add_argument("--changelog-path", default="CHANGELOG.md")
     parser.add_argument("--output", required=True, help="path of the notes file to write")
     args = parser.parse_args(argv)
 
     try:
-        version = args.tag[1:]
-        notes = extract_release_notes(
-            tagged_changelog(args.tag, args.commit, args.changelog_path), version
-        )
+        commit = args.commit
+        if args.untagged:
+            if not TAG_RE.fullmatch(args.tag):
+                raise ReleaseNotesError(f"tag '{args.tag}' is not a release tag")
+            if not re.fullmatch(r"[0-9a-f]{40}", commit) or _git("rev-parse", f"{commit}^{{commit}}") != commit:
+                raise ReleaseNotesError("candidate must be a full commit SHA")
+        else:
+            commit = resolve_tag(args.tag, commit)
+        notes = extract_release_notes(candidate_changelog(commit, args.changelog_path), args.tag[1:])
     except ReleaseNotesError as exc:
         print(f"release notes: {exc}", file=sys.stderr)
         return 1

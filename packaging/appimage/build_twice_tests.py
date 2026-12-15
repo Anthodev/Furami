@@ -209,3 +209,42 @@ class ComparisonTests(unittest.TestCase):
                 command = invocation.args[0]
                 self.assertEqual(command[command.index('--runtime-source-cache') + 1], str(args.runtime_source_cache))
                 self.assertNotIn('--release-tag', command)
+                self.assertNotIn('--candidate-commit', command)
+
+    def test_candidate_commit_is_validated_and_forwarded_to_both_builds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'out'
+            commit = 'a' * 40
+            args = type('Args', (), {
+                'output': root, 'source_cache': Path(temporary) / 'cache',
+                'runtime_source_cache': Path(temporary) / 'private-runtime',
+                'jobs': 2, 'version': '0.1.0', 'acquire_sources': False,
+                'candidate_commit': commit})()
+            criteria = self.criteria()
+            criteria['payload_files_modes_symlinks'] = False
+            verdict = {'status': 'mismatch', 'criteria': criteria}
+            with patch.object(comparison.builder, 'validate_candidate_commit') as validate, \
+                    patch.object(comparison.subprocess, 'run') as runs, \
+                    patch.object(comparison, 'compare_outputs', return_value=verdict):
+                with self.assertRaisesRegex(ValueError, 'independent build mismatch'):
+                    comparison.compare(args)
+            validate.assert_called_once_with(commit)
+            self.assertEqual(len(runs.call_args_list), 2)
+            for invocation in runs.call_args_list:
+                command = invocation.args[0]
+                self.assertEqual(command[command.index('--candidate-commit') + 1], commit)
+                self.assertNotIn('--release-tag', command)
+
+    def test_candidate_commit_with_reassembly_refuses_before_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            parent = root / 'cold'
+            parent.mkdir()
+            args = type('Args', (), {
+                'output': root / 'new', 'reassemble_from': parent,
+                'candidate_commit': 'a' * 40,
+                'source_cache': root / 'cache',
+                'runtime_source_cache': root / 'runtime-cache'})()
+            with self.assertRaisesRegex(ValueError, 'only valid for a fresh build'):
+                comparison.compare(args)
+            self.assertFalse((root / 'new').exists())

@@ -18,6 +18,71 @@ builder = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(builder)
 
 
+class CandidateCommitTests(unittest.TestCase):
+    def detached_repo(self, root):
+        repo = root / 'repo'
+        (repo / 'packaging/rife').mkdir(parents=True)
+        (repo / 'packaging/rife/helper.cpp').write_text('int main() { return 0; }\n')
+        (repo / 'Cargo.toml').write_text('[package]\nversion = "1.0.0"\n')
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+        subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Test',
+                        '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], check=True)
+        head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+        subprocess.run(['git', '-C', str(repo), 'checkout', '-q', '--detach', head], check=True)
+        return repo, head
+
+    def test_detached_exact_head_clean_passes_and_mismatch_or_dirty_refuses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo, head = self.detached_repo(Path(directory))
+            other = '0' * 40 if head != '0' * 40 else '1' * 40
+            with patch.object(builder, 'REPO', repo):
+                builder.validate_candidate_commit(head)
+                with self.assertRaisesRegex(ValueError, 'differs from the checked-out HEAD'):
+                    builder.validate_candidate_commit(other)
+                (repo / 'packaging/rife/helper.cpp').write_text('dirty\n')
+                with self.assertRaisesRegex(ValueError, 'RIFE release helper recipe differs'):
+                    builder.validate_candidate_commit(head)
+
+    def test_malformed_candidate_refuses_before_git(self):
+        with patch.object(builder.subprocess, 'check_output', side_effect=AssertionError('must not execute')):
+            for candidate in ('', 'A' * 40, 'a' * 39, 'a' * 41, 'g' * 40, 'a' * 40 + '\n'):
+                with self.subTest(candidate=candidate), self.assertRaisesRegex(ValueError, 'full lowercase Git SHA'):
+                    builder.validate_candidate_commit(candidate)
+
+    def test_build_rejects_bad_candidate_before_costly_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, head = self.detached_repo(root)
+            other = '0' * 40 if head != '0' * 40 else '1' * 40
+            output = root / 'out'
+            args = SimpleNamespace(output=output, version=None, candidate_commit=other)
+            with patch.object(builder, 'REPO', repo), \
+                    patch.object(builder, 'module', side_effect=AssertionError('must not execute')):
+                with self.assertRaisesRegex(ValueError, 'differs from the checked-out HEAD'):
+                    builder.build(args)
+                args.candidate_commit = 'A' * 40
+                with self.assertRaisesRegex(ValueError, 'full lowercase Git SHA'):
+                    builder.build(args)
+                (repo / 'packaging/rife/helper.cpp').write_text('dirty\n')
+                args.candidate_commit = head
+                with self.assertRaisesRegex(ValueError, 'RIFE release helper recipe differs'):
+                    builder.build(args)
+            self.assertFalse(output.exists())
+
+    def test_cli_rejects_candidate_with_reassembly_before_work(self):
+        for name in ('build.py', 'build-twice.py'):
+            with self.subTest(script=name):
+                result = subprocess.run([
+                    sys.executable, str(builder.HERE / name),
+                    '--output', '/tmp/unused-candidate-reassembly-output',
+                    '--reassemble-from', '/tmp/unused-candidate-reassembly-parent',
+                    '--candidate-commit', 'a' * 40,
+                ], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('--candidate-commit is only valid for a fresh build', result.stderr)
+
+
 class ReassemblyIsolationTests(unittest.TestCase):
     def test_overlapping_or_existing_output_refuses_without_running_commands(self):
         with tempfile.TemporaryDirectory() as directory:

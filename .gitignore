@@ -8,8 +8,8 @@ __pycache__/
 # Local environment values.
 .env
 
-# graft's local graph cache — regenerable, not committed (run `graft build`).
-/graft/
+# trail's local graph cache — regenerable, not committed (run `trail build`).
+/.trail/cache/
 .ignore
 
 # Local planning and hardware qualification helpers.

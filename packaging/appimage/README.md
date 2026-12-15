@@ -153,6 +153,25 @@ The log-folder action opens the folder through `xdg-open`, so it uses whatever t
 
 GPUI uses X11 directly (XWayland in a Wayland session). A single `override_redirect` companion overlays the managed Furami window. Verify on the target compositor that it stays aligned during resize and fullscreen, that no border or shadow surrounds the overlay, and that the visible controls receive pointer input while the cutouts pass input to the underlying window. Exercise native keyboard input in both directions across the playback surface and the controls; a window being mapped or drawn does not prove that it actually receives the keys.
 
+## Release rehearsal and pre-tag CI
+
+After pushing a release-prep commit to `develop`, check CI for that exact SHA before pushing or moving its release tag:
+
+```sh
+candidate_sha=$(jj log -r develop --no-graph -T commit_id)
+python3 scripts/check_release_ci.py --repository Anthodev/furami --commit "$candidate_sha"
+```
+
+The check requires the latest `ci.yml` run for that SHA from a push to `develop` to have completed successfully. A green run on a different commit or a PR run does not count. The tag workflow repeats the check before building.
+
+To rehearse the release without creating a tag, dispatch `appimage.yml` on a ref that points to the candidate:
+
+```sh
+gh workflow run appimage.yml --ref develop -f candidate_sha="$candidate_sha"
+```
+
+If the ref advances before dispatch, validation refuses the mismatched SHA. The default manual run uses the tag build's runner, helper build, source acquisition and candidate audit. It uploads release notes and an `unpublished-candidate-*` artifact; it has no publication job or write token. It checks the complete internal release directory, not the final public upload, and does not guarantee byte identity with a later build.
+
 ## Reproducibility comparison
 
 Tagged releases — stable and pre-release alike — compile the image **once** from the frozen recipes and are published without a comparison. The two-build comparison is an explicit manual dispatch only: its `verify_reproducibility` input defaults to `false` (single build), selecting `true` runs `build-twice.py`, and a manual dispatch never publishes.
@@ -162,7 +181,7 @@ python3 packaging/appimage/build-twice.py \
   --output /absolute/new-comparison --acquire-sources --jobs 2
 ```
 
-This path performs two complete cold builds in fresh containers and output roots. Only hash-verified downloads are shared. It compares actual image bytes, extracted content/modes/symlinks, source runtime, generated C++/headers and actual source-material archives. Unexplained executable, payload or source differences fail.
+This path performs two complete cold builds in fresh containers and output roots. Only hash-verified downloads are shared. It compares actual image bytes, extracted content/modes/symlinks, source runtime, generated C++/headers and actual source-material archives. Unexplained executable, payload or source differences fail. The external helper is audited in each candidate; the comparison does not separately assert that the two helper binaries are identical.
 
 The comparator reuses the runtime recipe's narrow proof for Clang temporary-object names in raw link-map metadata and the derived manifest checksum. It also records the pinned appimagetool's known 16-byte `.digest_md5` metadata write if that is the only image difference. Original bytes and hashes are retained. Such a result is `documented_metadata_variance`, with `byte_identity=false`, never `identical`. No executable instructions or payload bytes are normalized. Passing comparison exposes the second candidate at `OUTPUT/release/` and adds `reproducibility.json` to its checksum set. That receipt is optional evidence, not a tag-release requirement: a candidate without it makes no reproducibility claim, and one with it is always strictly validated.
 

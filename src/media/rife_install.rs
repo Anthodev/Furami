@@ -198,7 +198,7 @@ pub fn write_helper_trust(
     let helper = release().ok_or(RifeInstallError::NoRelease)?.assets[0];
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut sha256 = [0; 64];
-    for (hex, byte) in sha256.chunks_exact_mut(2).zip(helper.sha256) {
+    for (hex, byte) in sha256.as_chunks_mut::<2>().0.iter_mut().zip(helper.sha256) {
         hex[0] = HEX[usize::from(byte >> 4)];
         hex[1] = HEX[usize::from(byte & 0x0f)];
     }

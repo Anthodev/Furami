@@ -4431,12 +4431,29 @@ mod reply_tests {
 
     #[test]
     fn frame_generation_active_pins_device_filter_and_temporal_options_with_unforced_provenance() {
+        use crate::media::{frame_generation, rife_install};
+
         let rate = FrameRate::new(60000, 1001).unwrap();
-        let backend = generation_backend(FrameGenerationMode::Twice, rate);
+        let mut backend = backend();
         let BackendInput::Capture(input) = &backend.input else {
             unreachable!("capture fixture")
         };
+        backend.frame_generation = Some(
+            frame_generation::plan_for_capture(
+                FrameGenerationMode::Twice,
+                &frame_generation::fixture_inventory(&[[0x11; 16], [0x22; 16]]),
+                Some([0x22; 16]),
+                CaptureMode {
+                    rate,
+                    ..input.requested().mode
+                },
+                &rife_install::fixture_install(),
+            )
+            .unwrap(),
+        );
         let filter = backend.frame_generation.as_ref().unwrap().filter_spec();
+        let uuid = "22222222-2222-2222-2222-222222222222";
+        assert!(filter.contains(&format!("device={uuid}:")));
         let (options, source) = input_options(&backend);
         let options: Vec<_> = options
             .iter()
@@ -4445,7 +4462,7 @@ mod reply_tests {
         assert_eq!(
             &options[..6],
             &[
-                ("vulkan-device", "11111111-1111-1111-1111-111111111111"),
+                ("vulkan-device", uuid),
                 ("vf", filter.as_str()),
                 ("untimed", "no"),
                 ("correct-pts", "yes"),

@@ -59,7 +59,26 @@ pub(crate) struct FrameGeneration {
     pub requested: FrameGenerationMode,
     pub status: FrameGenerationStatus,
     pub rows: Vec<FrameGenerationRow>,
+    pub gpu_selector: Option<FrameGenerationGpuSelector>,
     pub install: RifeInstall,
+}
+
+pub(crate) const FRAME_GENERATION_GPU_OFF_HINT: &str =
+    "Set Frame generation to Off before changing the Vulkan GPU.";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrameGenerationGpuSelector {
+    pub candidates: Vec<FrameGenerationGpu>,
+    pub selected: Option<[u8; 16]>,
+    pub enabled: bool,
+    pub requires_off: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct FrameGenerationGpu {
+    pub uuid: [u8; 16],
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

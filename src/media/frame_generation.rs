@@ -79,6 +79,8 @@ pub enum FrameGenerationUnavailable {
     MissingGpu,
     /// More than one eligible adapter, with no explicit device choice.
     AmbiguousGpu,
+    /// An explicitly selected adapter is no longer in the inventory.
+    SelectedGpuMissing,
     /// The probe snapshot no longer matches the live capture/source.
     StaleProbe,
     /// The resolved capture tuple is outside the admitted formats and rates.
@@ -107,6 +109,7 @@ impl FrameGenerationUnavailable {
             Self::ProbeFailed => "probe_failed",
             Self::MissingGpu => "missing_gpu",
             Self::AmbiguousGpu => "ambiguous_gpu",
+            Self::SelectedGpuMissing => "selected_gpu_missing",
             Self::StaleProbe => "stale_probe",
             Self::IncompatibleCapture => "incompatible_capture",
             Self::MissingInstall => "missing_install",
@@ -126,6 +129,7 @@ impl FrameGenerationUnavailable {
             Self::ProbeFailed => "GPU probe failed",
             Self::MissingGpu => "No physical Vulkan GPU found",
             Self::AmbiguousGpu => "More than one Vulkan adapter found",
+            Self::SelectedGpuMissing => "The selected Vulkan GPU is no longer available",
             Self::StaleProbe => "RIFE availability check is out of date",
             Self::IncompatibleCapture => "Capture mode is not compatible",
             Self::MissingInstall => "Install RIFE 4.6 to use frame generation",
@@ -265,7 +269,7 @@ fn push_hex(output: &mut String, bytes: &[u8]) {
 }
 
 /// Canonical lowercase hyphenated UUID.
-fn uuid_string(uuid: [u8; 16]) -> String {
+pub(crate) fn uuid_string(uuid: [u8; 16]) -> String {
     let mut text = String::with_capacity(36);
     push_hex(&mut text, &uuid[..4]);
     for part in [&uuid[4..6], &uuid[6..8], &uuid[8..10], &uuid[10..]] {
@@ -288,6 +292,10 @@ pub struct GpuCandidate {
 }
 
 impl GpuCandidate {
+    pub(crate) const fn uuid(&self) -> [u8; 16] {
+        self.uuid
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -301,7 +309,45 @@ pub struct GpuInventory {
 }
 
 impl GpuInventory {
-    pub(crate) fn unique_device(&self) -> Result<&GpuCandidate, FrameGenerationUnavailable> {
+    /// Adapters offered in the selector: entries whose UUID is shared with
+    /// another enumerated adapter cannot be addressed uniquely and are omitted.
+    pub(crate) fn candidates(&self) -> Vec<&GpuCandidate> {
+        self.candidates
+            .iter()
+            .filter(|candidate| self.uuid_count(candidate.uuid) == 1)
+            .collect()
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        explicit_uuid: Option<[u8; 16]>,
+    ) -> Result<&GpuCandidate, FrameGenerationUnavailable> {
+        match explicit_uuid {
+            Some(uuid) => {
+                let mut matches = self
+                    .candidates
+                    .iter()
+                    .filter(|candidate| candidate.uuid == uuid);
+                let first = matches
+                    .next()
+                    .ok_or(FrameGenerationUnavailable::SelectedGpuMissing)?;
+                if matches.next().is_some() {
+                    return Err(FrameGenerationUnavailable::AmbiguousGpu);
+                }
+                Ok(first)
+            }
+            None => self.unique_device(),
+        }
+    }
+
+    fn uuid_count(&self, uuid: [u8; 16]) -> usize {
+        self.candidates
+            .iter()
+            .filter(|candidate| candidate.uuid == uuid)
+            .count()
+    }
+
+    fn unique_device(&self) -> Result<&GpuCandidate, FrameGenerationUnavailable> {
         match self.candidates.as_slice() {
             [candidate] => Ok(candidate),
             [] => Err(FrameGenerationUnavailable::MissingGpu),
@@ -344,6 +390,7 @@ pub(crate) fn capture_admitted(capture: CaptureMode) -> bool {
 pub(crate) fn plan_for_capture(
     mode: FrameGenerationMode,
     inventory: &GpuInventory,
+    explicit_uuid: Option<[u8; 16]>,
     capture: CaptureMode,
     install: &VerifiedRifeInstall,
 ) -> Result<FrameGenerationPlan, FrameGenerationUnavailable> {
@@ -352,7 +399,7 @@ pub(crate) fn plan_for_capture(
     }
     FrameGenerationPlan::new(
         mode,
-        inventory.unique_device()?.uuid,
+        inventory.resolve(explicit_uuid)?.uuid,
         capture.rate,
         install.clone(),
     )
@@ -471,21 +518,22 @@ fn candidate(instance: &ash::Instance, device: vk::PhysicalDevice) -> Option<Gpu
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_inventory(uuids: &[[u8; 16]]) -> GpuInventory {
+    GpuInventory {
+        candidates: uuids
+            .iter()
+            .map(|&uuid| GpuCandidate {
+                uuid,
+                name: "Test GPU".into(),
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::super::rife_install::fixture_install;
-    use super::*;
-
-    fn inventory(uuids: &[[u8; 16]]) -> GpuInventory {
-        GpuInventory {
-            candidates: uuids
-                .iter()
-                .map(|&uuid| GpuCandidate {
-                    uuid,
-                    name: "Test GPU".into(),
-                })
-                .collect(),
-        }
-    }
+    use super::{fixture_inventory as inventory, *};
 
     fn capture(fourcc: [u8; 4], width: u32, height: u32, num: u32, den: u32) -> CaptureMode {
         CaptureMode {
@@ -591,6 +639,7 @@ mod tests {
                 let plan = plan_for_capture(
                     mode,
                     &inventory,
+                    None,
                     capture(*b"NV12", 1280, 720, num, den),
                     &install,
                 )
@@ -605,6 +654,7 @@ mod tests {
                 plan_for_capture(
                     FrameGenerationMode::Twice,
                     &inventory,
+                    None,
                     capture(*b"NV12", 1280, 720, num, den),
                     &install,
                 ),
@@ -621,6 +671,7 @@ mod tests {
             plan_for_capture(
                 FrameGenerationMode::Twice,
                 &inventory,
+                None,
                 capture(fourcc, width, height, 60, 1),
                 &install,
             )
@@ -645,14 +696,108 @@ mod tests {
         for mode in [FrameGenerationMode::Twice, FrameGenerationMode::Quadruple] {
             let capture = capture(*b"NV12", 1280, 720, 60, 1);
             assert_eq!(
-                plan_for_capture(mode, &inventory(&[]), capture, &install),
+                plan_for_capture(mode, &inventory(&[]), None, capture, &install),
                 Err(FrameGenerationUnavailable::MissingGpu)
             );
             assert_eq!(
-                plan_for_capture(mode, &inventory(&[[1; 16], [2; 16]]), capture, &install),
+                plan_for_capture(
+                    mode,
+                    &inventory(&[[1; 16], [2; 16]]),
+                    None,
+                    capture,
+                    &install
+                ),
                 Err(FrameGenerationUnavailable::AmbiguousGpu)
             );
+            let second = [2; 16];
+            let plan = plan_for_capture(
+                mode,
+                &inventory(&[[1; 16], second]),
+                Some(second),
+                capture,
+                &install,
+            )
+            .unwrap();
+            assert_eq!(plan.device_uuid(), second);
+            assert!(
+                plan.filter_spec()
+                    .contains(&format!("device={}", plan.uuid_string()))
+            );
+            assert_eq!(
+                plan_for_capture(
+                    mode,
+                    &inventory(&[[1; 16]]),
+                    Some(second),
+                    capture,
+                    &install
+                ),
+                Err(FrameGenerationUnavailable::SelectedGpuMissing)
+            );
         }
+    }
+
+    #[test]
+    fn frame_generation_rejects_duplicate_device_uuids_and_keeps_unique_choice() {
+        let install = fixture_install();
+        let capture = capture(*b"NV12", 1280, 720, 60, 1);
+        let duplicated = [1; 16];
+        let unique = [3; 16];
+
+        let ambiguous = inventory(&[duplicated, duplicated, unique]);
+        assert_eq!(ambiguous.candidates().len(), 1);
+        assert_eq!(ambiguous.candidates()[0].uuid(), unique);
+        assert_eq!(
+            plan_for_capture(
+                FrameGenerationMode::Twice,
+                &ambiguous,
+                None,
+                capture,
+                &install
+            ),
+            Err(FrameGenerationUnavailable::AmbiguousGpu)
+        );
+        assert_eq!(
+            plan_for_capture(
+                FrameGenerationMode::Twice,
+                &ambiguous,
+                Some(duplicated),
+                capture,
+                &install
+            ),
+            Err(FrameGenerationUnavailable::AmbiguousGpu)
+        );
+        let plan = plan_for_capture(
+            FrameGenerationMode::Twice,
+            &ambiguous,
+            Some(unique),
+            capture,
+            &install,
+        )
+        .unwrap();
+        assert_eq!(plan.device_uuid(), unique);
+
+        let only_duplicates = inventory(&[duplicated, duplicated]);
+        assert!(only_duplicates.candidates().is_empty());
+        assert_eq!(
+            plan_for_capture(
+                FrameGenerationMode::Twice,
+                &only_duplicates,
+                None,
+                capture,
+                &install
+            ),
+            Err(FrameGenerationUnavailable::AmbiguousGpu)
+        );
+        assert_eq!(
+            plan_for_capture(
+                FrameGenerationMode::Twice,
+                &only_duplicates,
+                Some(duplicated),
+                capture,
+                &install
+            ),
+            Err(FrameGenerationUnavailable::AmbiguousGpu)
+        );
     }
 
     #[test]
@@ -703,6 +848,10 @@ mod tests {
             (FrameGenerationUnavailable::ProbeFailed, "probe_failed"),
             (FrameGenerationUnavailable::MissingGpu, "missing_gpu"),
             (FrameGenerationUnavailable::AmbiguousGpu, "ambiguous_gpu"),
+            (
+                FrameGenerationUnavailable::SelectedGpuMissing,
+                "selected_gpu_missing",
+            ),
             (FrameGenerationUnavailable::StaleProbe, "stale_probe"),
             (
                 FrameGenerationUnavailable::IncompatibleCapture,

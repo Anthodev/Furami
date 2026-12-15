@@ -547,36 +547,8 @@ where
     }
 
     pub(crate) fn frame_generation(&self) -> (FrameGenerationMode, FrameGenerationStatus) {
-        if let Some(opening) = &self.frame_generation_opening
-            && self.model.pending_open_key() == Some(opening.key)
-        {
-            if let Some((_, plan)) = &opening.selected {
-                return (plan.mode(), FrameGenerationStatus::Starting);
-            }
-            return (
-                FrameGenerationMode::Off,
-                self.frame_generation_notice.map_or(
-                    FrameGenerationStatus::Off,
-                    FrameGenerationStatus::Unavailable,
-                ),
-            );
-        }
-        if let Some(lease) = &self.lease
-            && !lease.stopping
-            && !lease.owner_stopped
-            && !lease.blocked
-            && let Some(plan) = &lease.frame_generation
-        {
-            return (plan.mode(), lease.frame_generation_status);
-        }
-        if let Some(lease) = &self.lease
-            && lease.verified
-            && !lease.stopping
-            && !lease.owner_stopped
-            && !lease.blocked
-            && lease.frame_generation.is_some()
-        {
-            return (FrameGenerationMode::Off, FrameGenerationStatus::Off);
+        if let Some((plan, status)) = self.frame_generation_effect() {
+            return (plan.mode(), status);
         }
         (
             FrameGenerationMode::Off,
@@ -585,6 +557,30 @@ where
                 FrameGenerationStatus::Unavailable,
             ),
         )
+    }
+
+    pub(crate) fn frame_generation_device_uuid(&self) -> Option<[u8; 16]> {
+        self.frame_generation_effect()
+            .map(|(plan, _)| plan.device_uuid())
+    }
+
+    fn frame_generation_effect(&self) -> Option<(&FrameGenerationPlan, FrameGenerationStatus)> {
+        if let Some(opening) = &self.frame_generation_opening
+            && self.model.pending_open_key() == Some(opening.key)
+        {
+            return opening
+                .selected
+                .as_ref()
+                .map(|(_, plan)| (plan, FrameGenerationStatus::Starting));
+        }
+        let lease = self
+            .lease
+            .as_ref()
+            .filter(|lease| !lease.stopping && !lease.owner_stopped && !lease.blocked)?;
+        Some((
+            lease.frame_generation.as_ref()?,
+            lease.frame_generation_status,
+        ))
     }
 
     fn carried_frame_generation(&self) -> Option<(FrameGenerationSource, FrameGenerationPlan)> {

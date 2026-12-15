@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, Role, SharedString, Stateful, Window, div,
+    AnyElement, App, Context, Div, FocusHandle, Pixels, Role, SharedString, Stateful, Window, div,
     prelude::*, px,
 };
 
@@ -116,7 +116,12 @@ impl SettingsMenu {
         if section == Section::Root {
             return self.playback.focus_targets(state);
         }
-        let mut targets = vec![FocusTarget::plain(&self.back)];
+        let back = if section == Section::FrameGeneration {
+            self.frame_generation.back_target(&self.back)
+        } else {
+            FocusTarget::plain(&self.back)
+        };
+        let mut targets = vec![back];
         match section {
             Section::Index => targets.extend(self.entries.iter().map(FocusTarget::plain)),
             Section::Capture | Section::Audio => targets.extend(device_settings::focus_targets(
@@ -151,30 +156,51 @@ impl SettingsMenu {
         &mut self,
         state: &Rc<RefCell<HostState>>,
         (popup, section): (Popup, Section),
+        height: Pixels,
         navigate: &Navigate,
         regions: &HitRegions,
         cx: &mut Context<CompanionView>,
     ) -> AnyElement {
+        let viewport = div()
+            .id(section.invoker())
+            .max_h(height)
+            .overflow_y_scroll()
+            .p(px(brume::EDGE));
         if section == Section::Root {
             let on_settings = to_section(navigate, Section::Index);
-            return playback_menu::paint(
-                &self.playback,
+            return viewport
+                .child(playback_menu::paint(
+                    &self.playback,
+                    state,
+                    &MenuInputs {
+                        popup,
+                        on_settings: &on_settings,
+                    },
+                    regions,
+                    cx,
+                ))
+                .into_any_element();
+        }
+        let header = self.header(section, regions, navigate);
+        if section == Section::FrameGeneration {
+            self.devices.close_open_choice();
+            return frame_generation::paint(
+                &self.frame_generation,
                 state,
-                &MenuInputs {
-                    popup,
-                    on_settings: &on_settings,
-                },
+                popup,
                 regions,
                 cx,
+                viewport
+                    .flex()
+                    .flex_col()
+                    .gap(px(brume::GAP))
+                    .child(header.flex_shrink_0()),
+                height,
             )
             .into_any_element();
         }
         let snapshot = state.borrow().view.snapshot.clone();
-        if section != Section::FrameGeneration {
-            self.frame_generation.close_choice();
-        } else {
-            self.devices.close_open_choice();
-        }
+        self.frame_generation.close_choice();
         let body = match section {
             Section::Index => self.index(snapshot.as_deref(), regions, navigate),
             Section::Capture | Section::Audio => device_settings::paint(
@@ -185,13 +211,6 @@ impl SettingsMenu {
                 regions,
                 cx,
             ),
-            Section::FrameGeneration => div().child(frame_generation::paint(
-                &self.frame_generation,
-                state,
-                popup,
-                regions,
-                cx,
-            )),
             Section::Preferences => div().child(preferences_page::paint(
                 &self.preferences,
                 state,
@@ -199,14 +218,17 @@ impl SettingsMenu {
                 regions,
                 cx,
             )),
-            Section::Root => unreachable!(),
+            Section::Root | Section::FrameGeneration => unreachable!(),
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(brume::GAP))
-            .child(self.header(section, regions, navigate))
-            .child(body)
+        viewport
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(brume::GAP))
+                    .child(header)
+                    .child(body),
+            )
             .into_any_element()
     }
 

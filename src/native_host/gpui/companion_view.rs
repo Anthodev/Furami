@@ -755,6 +755,7 @@ impl Render for CompanionView {
                 let body = menu.paint(
                     &self.state,
                     (popup, section),
+                    height,
                     &Self::menu_navigation(popup, cx),
                     &regions,
                     cx,
@@ -772,14 +773,7 @@ impl Render for CompanionView {
                         .border_color(brume::DIVIDER)
                         .bg(brume::MENU_SURFACE)
                         .children(panel.as_ref().map(|panel| measure_panel(Rc::clone(panel))))
-                        .child(
-                            div()
-                                .id(section.invoker())
-                                .max_h(height)
-                                .overflow_y_scroll()
-                                .p(px(brume::EDGE))
-                                .child(body),
-                        ),
+                        .child(body),
                 );
             }
         }
@@ -1202,7 +1196,145 @@ mod tests {
 mod interaction_tests {
     use super::*;
     use crate::ui::projection::{IntervalRange, Rate, RateRow, Rational, Selection};
-    use gpui::TestAppContext;
+    use gpui::{Keystroke, PlatformInput, TestAppContext, VisualTestContext};
+
+    fn activate_with_enter(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let keystroke = Keystroke::parse("enter").unwrap();
+            // The test keystroke helper only sends key down; GPUI buttons
+            // synthesize a click when the same activation key is released.
+            window.dispatch_keystroke(keystroke.clone(), cx);
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    fn assert_visible_in(cx: &mut VisualTestContext, item: &'static str, viewport: &'static str) {
+        let item_bounds = cx.debug_bounds(item).expect("focused item painted");
+        let viewport_bounds = cx.debug_bounds(viewport).expect("viewport painted");
+        assert!(
+            item_bounds.top() >= viewport_bounds.top() - px(1.)
+                && item_bounds.bottom() <= viewport_bounds.bottom() + px(1.),
+            "{item}: {item_bounds:?} is clipped vertically by {viewport}: {viewport_bounds:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn gpui_host_frame_generation_gpu_keyboard_selects_second_adapter(cx: &mut TestAppContext) {
+        let (runtime, cleanup) =
+            crate::ui::runtime::CaptureRuntime::for_frame_generation_gpu_test();
+        let mut runtime = RuntimeCoordinator::Capture(runtime);
+        let snapshot = runtime
+            .poll()
+            .ui_snapshot
+            .expect("verified capture projection");
+        let original_attempt = snapshot.generation.clone();
+        let mut host = HostState::new(runtime, None, "");
+        host.view.snapshot = Some(snapshot);
+        host.overlay_opacity = 1.;
+        host.started = true;
+        host.chrome
+            .reconcile(true, host.view.snapshot.as_deref(), Instant::now());
+        host.chrome
+            .open_popup(Section::FrameGeneration.invoker(), Instant::now());
+        let popup = host.chrome.popup().expect("frame generation popup");
+        let mailbox = Rc::clone(&host.companion_paint);
+        let state = Rc::new(RefCell::new(host));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        // The open mode disclosure clips the GPU trigger, and two GPU rows
+        // don't fit in the nested list viewport at this height.
+        cx.simulate_resize(gpui::size(px(480.), px(140.)));
+        let gpu_trigger = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let targets = view.read(cx).focus_targets(cx);
+            let [back, _, gpu_trigger] = targets.as_slice() else {
+                panic!("expected Back, Frame generation, and Vulkan GPU");
+            };
+            assert!(gpu_trigger.handle.is_rendered(window));
+            back.handle.focus(window, cx);
+            window.draw(cx).clear(cx);
+            gpu_trigger.handle.clone()
+        });
+
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(view.read(cx).focus_targets(cx)[1].handle.is_focused(window));
+        });
+        activate_with_enter(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(view.read(cx).focus_targets(cx).len(), 4);
+        });
+        cx.simulate_keystrokes("tab tab");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(gpu_trigger.is_focused(window));
+        });
+        #[cfg(debug_assertions)]
+        assert_visible_in(cx, "frameGenerationGpuSelector", "frameGenerationViewport");
+
+        activate_with_enter(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            // The mode list closes while the two GPU choices enter the Tab chain.
+            let targets = view.read(cx).focus_targets(cx);
+            assert_eq!(targets.len(), 5);
+            assert!(gpu_trigger.is_focused(window));
+            assert!(targets[4].handle.is_rendered(window));
+        });
+        cx.simulate_keystrokes("tab tab");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(view.read(cx).focus_targets(cx)[4].handle.is_focused(window));
+        });
+        #[cfg(debug_assertions)]
+        {
+            let second = "frameGenerationGpuSelector_row_02020202-0202-0202-0202-020202020202";
+            assert_visible_in(cx, second, "frameGenerationGpuChoices");
+            assert_visible_in(cx, second, "frameGenerationViewport");
+        }
+
+        activate_with_enter(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let targets = view.read(cx).focus_targets(cx);
+            assert_eq!(targets.len(), 3);
+            assert!(gpu_trigger.is_focused(window));
+            let state = state.borrow();
+            assert_eq!(state.chrome.popup(), Some(popup));
+            let snapshot = state.view.snapshot.as_ref().unwrap();
+            let generation = &snapshot.frame_generation;
+            assert_eq!(
+                generation.gpu_selector.as_ref().unwrap().selected,
+                Some([2; 16]),
+            );
+            assert_eq!(
+                generation.requested,
+                crate::media::frame_generation::FrameGenerationMode::Off,
+            );
+            assert_eq!(snapshot.generation, original_attempt);
+            assert!(snapshot.intent_error.is_none());
+        });
+        #[cfg(debug_assertions)]
+        assert_visible_in(cx, "frameGenerationGpuSelector", "frameGenerationViewport");
+
+        activate_with_enter(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(view.read(cx).focus_targets(cx).len(), 5);
+        });
+        cx.simulate_keystrokes("escape");
+        let mut host = state.borrow_mut();
+        assert_ne!(host.chrome.popup(), Some(popup));
+        assert_eq!(host.chrome.popup(), None);
+        let RuntimeCoordinator::Capture(runtime) = &mut host.runtime else {
+            unreachable!("capture fixture");
+        };
+        cleanup(runtime);
+    }
 
     #[gpui::test]
     fn gpui_host_companion_escape_editing_preserves_selector_and_outside_closes(

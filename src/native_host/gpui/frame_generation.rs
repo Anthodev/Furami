@@ -20,11 +20,16 @@ use std::{
     rc::Rc,
 };
 
-use gpui::{App, Context, Div, FocusHandle, WeakEntity, div, prelude::*, px};
+use gpui::{
+    App, Context, Div, FocusHandle, Pixels, ScrollHandle, Stateful, WeakEntity, div, prelude::*, px,
+};
 
 use crate::{
-    media::frame_generation::{FrameGenerationMode, FrameGenerationStatus},
-    ui::projection::{FrameGeneration, RifeInstall},
+    media::frame_generation::{FrameGenerationMode, FrameGenerationStatus, uuid_string},
+    ui::projection::{
+        FRAME_GENERATION_GPU_OFF_HINT, FrameGeneration, FrameGenerationGpu,
+        FrameGenerationGpuSelector, RifeInstall,
+    },
 };
 
 #[cfg(test)]
@@ -36,12 +41,13 @@ use super::{
     companion_view::CompanionView,
     controls::{self, Activate, HitRegions},
     device_settings::{self, LabelVariant},
-    top_chrome::FocusTarget,
+    top_chrome::{FocusTarget, apply_reveal},
 };
 
 /// Stable element identities.
 pub(super) const FRAME_GENERATION_SELECTOR_ID: &str = "frameGenerationSelector";
 pub(super) const FRAME_GENERATION_GPU_ID: &str = "frameGenerationGpu";
+const GPU_SELECTOR_ID: &str = "frameGenerationGpuSelector";
 pub(super) const FRAME_GENERATION_PROBING_ID: &str = "frameGenerationProbing";
 pub(super) const FRAME_GENERATION_STATUS_ID: &str = "frameGenerationStatus";
 pub(super) const FRAME_GENERATION_NOTE_ID: &str = "frameGenerationNote";
@@ -50,10 +56,18 @@ const INSTALL_ID: &str = "frameGenerationInstall";
 const INSTALL_STATUS_ID: &str = "frameGenerationInstallStatus";
 
 const TRIGGER_ACCESSIBLE: &str = "Frame generation";
+const GPU_LABEL: &str = "Vulkan GPU";
 const GPU_PREFIX: &str = "GPU: ";
 const PROBING_NOTE: &str = "Detecting GPUs…";
 const NOTE: &str = "Frame generation can add video latency; audio is unchanged.";
 const FOUR_TIMES_NOTE: &str = "4× buffers more frames and can add more latency than 2×.";
+
+// Direct children of the page's scroll viewport, in paint order. GPU choices
+// are a separate item so revealing them cannot clip their viewport behind the trigger.
+const HEADER_ITEM: usize = 0;
+const MODE_ITEM: usize = 1;
+const GPU_TRIGGER_ITEM: usize = 2;
+const GPU_CHOICES_ITEM: usize = 3;
 
 /// One dispatch captured at paint time, with the tokens and mode rendered in
 /// that frame.
@@ -64,18 +78,31 @@ enum Intent {
         probe_generation: String,
         mode: FrameGenerationMode,
     },
+    SelectGpu {
+        state_token: String,
+        probe_generation: String,
+        uuid: [u8; 16],
+    },
     Install {
         state_token: String,
         probe_generation: String,
     },
 }
 
-/// Page state owned by the companion: the trigger focus handle, one node per
-/// rendered mode row, and the disclosure flag shared with the activation
-/// closures so a selection collapses its own list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Mode,
+    Gpu,
+}
+
+/// Page state owned by the companion. Both selectors share one disclosure,
+/// so opening either list collapses the other.
 pub(super) struct FrameGenerationPage {
-    open: Rc<Cell<bool>>,
+    open: Rc<Cell<Option<Choice>>>,
     selector: FocusHandle,
+    gpu_selector: FocusHandle,
+    scroll: ScrollHandle,
+    gpu_scroll: ScrollHandle,
     install: FocusHandle,
     rows: RefCell<HashMap<String, FocusHandle>>,
 }
@@ -85,19 +112,34 @@ impl FrameGenerationPage {
         Self {
             open: Rc::default(),
             selector: cx.focus_handle(),
+            gpu_selector: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            gpu_scroll: ScrollHandle::new(),
             install: cx.focus_handle(),
             rows: RefCell::default(),
         }
     }
 
-    fn is_open(&self) -> bool {
-        self.open.get()
+    pub(super) fn back_target(&self, handle: &FocusHandle) -> FocusTarget {
+        FocusTarget::scroll_item(handle, &self.scroll, HEADER_ITEM)
+    }
+
+    fn trigger_target(&self, choice: Choice) -> FocusTarget {
+        let (handle, index) = match choice {
+            Choice::Mode => (&self.selector, MODE_ITEM),
+            Choice::Gpu => (&self.gpu_selector, GPU_TRIGGER_ITEM),
+        };
+        FocusTarget::scroll_item(handle, &self.scroll, index)
+    }
+
+    fn is_open(&self, choice: Choice) -> bool {
+        self.open.get() == Some(choice)
     }
 
     /// Collapse the list. The parent calls this when the popup closes or its
     /// identity is replaced, and when another section paints.
     pub(super) fn close_choice(&self) {
-        self.open.set(false);
+        self.open.set(None);
     }
 }
 
@@ -129,12 +171,45 @@ fn status_lines(generation: &FrameGeneration) -> Vec<String> {
 
 /// The GPU of the requested mode, when the probe named exactly one card.
 fn gpu_line(generation: &FrameGeneration) -> Option<String> {
+    if generation.gpu_selector.is_some() {
+        return None;
+    }
     generation
         .rows
         .iter()
         .find(|row| row.mode == generation.requested)
         .and_then(|row| row.gpu_name.as_deref())
         .map(|name| format!("{GPU_PREFIX}{name}"))
+}
+
+fn gpu_caption(selector: &FrameGenerationGpuSelector, candidate: &FrameGenerationGpu) -> String {
+    if candidate.name.is_empty() {
+        return uuid_string(candidate.uuid);
+    }
+    if selector
+        .candidates
+        .iter()
+        .any(|other| other.uuid != candidate.uuid && other.name == candidate.name)
+    {
+        // Put the identifier first so a long model name cannot hide it.
+        format!("{} · {}", uuid_string(candidate.uuid), candidate.name)
+    } else {
+        candidate.name.clone()
+    }
+}
+
+fn selected_gpu_caption(selector: &FrameGenerationGpuSelector) -> String {
+    match selector.selected {
+        Some(uuid) => selector
+            .candidates
+            .iter()
+            .find(|candidate| candidate.uuid == uuid)
+            .map_or_else(
+                || "Selected GPU no longer available".into(),
+                |candidate| gpu_caption(selector, candidate),
+            ),
+        None => "Choose a Vulkan GPU".into(),
+    }
 }
 
 /// Mode row key: the report token is stable across probe results.
@@ -194,6 +269,15 @@ fn select_intent(generation: &FrameGeneration, mode: FrameGenerationMode) -> Opt
     })
 }
 
+fn select_gpu_intent(generation: &FrameGeneration, uuid: [u8; 16]) -> Option<Intent> {
+    let (state_token, probe_generation) = intent_tokens(generation)?;
+    Some(Intent::SelectGpu {
+        state_token,
+        probe_generation,
+        uuid,
+    })
+}
+
 fn install_intent(generation: &FrameGeneration) -> Option<Intent> {
     if !matches!(generation.install, RifeInstall::Available { .. }) {
         return None;
@@ -226,6 +310,16 @@ impl HostState {
                         .set_frame_generation(state_token, probe_generation, *mode);
                 self.consume(update);
             }
+            Intent::SelectGpu {
+                state_token,
+                probe_generation,
+                uuid,
+            } => {
+                let update =
+                    self.runtime
+                        .select_frame_generation_gpu(state_token, probe_generation, *uuid);
+                self.consume(update);
+            }
             Intent::Install {
                 state_token,
                 probe_generation,
@@ -244,8 +338,8 @@ fn intent_activation(
     host: Rc<RefCell<HostState>>,
     view: WeakEntity<CompanionView>,
     popup: Popup,
-    open: Rc<Cell<bool>>,
-    trigger: FocusHandle,
+    open: Rc<Cell<Option<Choice>>>,
+    trigger: FocusTarget,
     intent: Intent,
 ) -> Activate {
     Rc::new(move |_source, window, cx| {
@@ -253,10 +347,9 @@ fn intent_activation(
         if !dispatched {
             return;
         }
-        if open.get() {
-            open.set(false);
-        }
-        trigger.focus(window, cx);
+        open.set(None);
+        trigger.handle.focus(window, cx);
+        apply_reveal(&trigger);
         let _ = view.update(cx, |_, cx| cx.notify());
     })
 }
@@ -267,7 +360,9 @@ fn trigger_activation(
     host: Rc<RefCell<HostState>>,
     view: WeakEntity<CompanionView>,
     popup: Popup,
-    open: Rc<Cell<bool>>,
+    open: Rc<Cell<Option<Choice>>>,
+    choice: Choice,
+    trigger: FocusTarget,
 ) -> Activate {
     Rc::new(move |_source, _window, cx| {
         let state = host.borrow();
@@ -275,7 +370,8 @@ fn trigger_activation(
             return;
         }
         drop(state);
-        open.set(!open.get());
+        open.set((open.get() != Some(choice)).then_some(choice));
+        apply_reveal(&trigger);
         let _ = view.update(cx, |_, cx| cx.notify());
     })
 }
@@ -303,16 +399,37 @@ pub(super) fn focus_targets(
         .copied()
         .any(|mode| row_enabled(&snapshot.frame_generation, mode));
     if any_enabled {
-        targets.push(FocusTarget::plain(&page.selector));
-        if page.is_open() {
+        targets.push(page.trigger_target(Choice::Mode));
+        if page.is_open(Choice::Mode) {
             for mode in FrameGenerationMode::ALL
                 .iter()
                 .copied()
                 .filter(|mode| row_enabled(&snapshot.frame_generation, *mode))
             {
-                targets.push(FocusTarget::plain(
+                targets.push(FocusTarget::scroll_item(
                     &device_settings::DeviceSettings::handle_row(&page.rows, &row_key(mode), cx),
+                    &page.scroll,
+                    MODE_ITEM,
                 ));
+            }
+        }
+    }
+    let gpu_selector = snapshot.frame_generation.gpu_selector.as_ref();
+    if let Some(selector) = gpu_selector
+        && selector.enabled
+    {
+        targets.push(page.trigger_target(Choice::Gpu));
+        if page.is_open(Choice::Gpu) {
+            for (index, candidate) in selector.candidates.iter().enumerate() {
+                let focus = device_settings::DeviceSettings::handle_row(
+                    &page.rows,
+                    &uuid_string(candidate.uuid),
+                    cx,
+                );
+                targets.push(
+                    FocusTarget::scroll_item(&focus, &page.gpu_scroll, index)
+                        .within(&page.scroll, GPU_CHOICES_ITEM),
+                );
             }
         }
     }
@@ -320,7 +437,14 @@ pub(super) fn focus_targets(
         snapshot.frame_generation.install,
         RifeInstall::Available { .. }
     ) {
-        targets.push(FocusTarget::plain(&page.install));
+        let details_item = GPU_TRIGGER_ITEM
+            + usize::from(gpu_selector.is_some())
+            + usize::from(gpu_selector.is_some_and(|gpu| gpu.enabled) && page.is_open(Choice::Gpu));
+        targets.push(FocusTarget::scroll_item(
+            &page.install,
+            &page.scroll,
+            details_item,
+        ));
     }
     targets
 }
@@ -345,51 +469,8 @@ fn four_times_note() -> gpui::Stateful<Div> {
 
 // ── Painting ────────────────────────────────────────────────────────────────
 
-/// Render the page body. The parent owns the header, panel and section
-/// choice; this never maps or positions a window.
-pub(super) fn paint(
-    page: &FrameGenerationPage,
-    host: &Rc<RefCell<HostState>>,
-    popup: Popup,
-    regions: &HitRegions,
-    cx: &mut Context<CompanionView>,
-) -> Div {
-    let weak = cx.weak_entity();
-    let state = host.borrow();
-    let Some(snapshot) = state.view.snapshot.as_deref() else {
-        return div();
-    };
-    let generation = &snapshot.frame_generation;
-
-    let keys: Vec<String> = FrameGenerationMode::ALL
-        .iter()
-        .copied()
-        .map(row_key)
-        .collect();
-    device_settings::DeviceSettings::retain_rows(&page.rows, &keys);
-
-    let any_enabled = FrameGenerationMode::ALL
-        .iter()
-        .copied()
-        .any(|mode| row_enabled(generation, mode));
-    if !any_enabled && page.is_open() {
-        page.open.set(false);
-    }
-
-    let trigger = device_settings::choice_trigger(
-        FRAME_GENERATION_SELECTOR_ID,
-        TRIGGER_ACCESSIBLE,
-        generation.requested.label().to_owned(),
-        any_enabled,
-        page.is_open(),
-        &page.selector,
-        regions,
-        any_enabled.then(|| {
-            trigger_activation(Rc::clone(host), weak.clone(), popup, Rc::clone(&page.open))
-        }),
-    );
-
-    let mut list = div()
+fn choice_list() -> Div {
+    div()
         .w_full()
         .flex()
         .flex_col()
@@ -398,7 +479,160 @@ pub(super) fn paint(
         .rounded(px(brume::RADIUS_SURFACE))
         .border_1()
         .border_color(brume::DIVIDER)
-        .bg(brume::MENU_SURFACE);
+        .bg(brume::MENU_SURFACE)
+}
+
+fn paint_gpu_selector(
+    page: &FrameGenerationPage,
+    host: &Rc<RefCell<HostState>>,
+    popup: Popup,
+    regions: &HitRegions,
+    cx: &mut Context<CompanionView>,
+    (generation, selector): (&FrameGeneration, &FrameGenerationGpuSelector),
+    list_height: Pixels,
+) -> (Div, Option<Stateful<Div>>) {
+    let open = page.is_open(Choice::Gpu);
+    let weak = cx.weak_entity();
+    let trigger = device_settings::choice_trigger(
+        GPU_SELECTOR_ID,
+        GPU_LABEL,
+        selected_gpu_caption(selector),
+        selector.enabled,
+        open,
+        &page.gpu_selector,
+        regions,
+        selector.enabled.then(|| {
+            trigger_activation(
+                Rc::clone(host),
+                weak.clone(),
+                popup,
+                Rc::clone(&page.open),
+                Choice::Gpu,
+                page.trigger_target(Choice::Gpu),
+            )
+        }),
+    )
+    .debug_selector(|| GPU_SELECTOR_ID.to_owned());
+    let control = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(brume::GAP_SMALL))
+        .child(device_settings::label(GPU_LABEL, LabelVariant::Secondary).w_full())
+        .child(trigger)
+        .when(selector.requires_off, |body| {
+            body.child(
+                device_settings::label(FRAME_GENERATION_GPU_OFF_HINT, LabelVariant::Note).w_full(),
+            )
+        });
+    let list = open.then(|| {
+        choice_list()
+            .children(selector.candidates.iter().map(|candidate| {
+                let key = uuid_string(candidate.uuid);
+                let name = format!("{GPU_SELECTOR_ID}_row_{key}");
+                let id = format!(
+                    "{}:{}:{name}",
+                    generation.state_token, generation.probe_generation
+                );
+                let focus = device_settings::DeviceSettings::handle_row(&page.rows, &key, cx);
+                let activate = select_gpu_intent(generation, candidate.uuid).map(|intent| {
+                    intent_activation(
+                        Rc::clone(host),
+                        weak.clone(),
+                        popup,
+                        Rc::clone(&page.open),
+                        page.trigger_target(Choice::Gpu),
+                        intent,
+                    )
+                });
+                device_settings::choice_option(
+                    (id, name),
+                    gpu_caption(selector, candidate),
+                    String::new(),
+                    selector.selected == Some(candidate.uuid),
+                    selector.enabled,
+                    &focus,
+                    regions,
+                    activate,
+                )
+                .debug_selector(|| format!("{GPU_SELECTOR_ID}_row_{key}"))
+            }))
+            .id("frameGenerationGpuChoices")
+            .debug_selector(|| "frameGenerationGpuChoices".to_owned())
+            .flex_shrink_0()
+            .max_h(list_height)
+            .overflow_y_scroll()
+            .track_scroll(&page.gpu_scroll)
+    });
+    (control, list)
+}
+
+/// Append the page directly to its scroll viewport, after the parent's header.
+pub(super) fn paint(
+    page: &FrameGenerationPage,
+    host: &Rc<RefCell<HostState>>,
+    popup: Popup,
+    regions: &HitRegions,
+    cx: &mut Context<CompanionView>,
+    viewport: Stateful<Div>,
+    height: Pixels,
+) -> Stateful<Div> {
+    let viewport = viewport
+        .debug_selector(|| "frameGenerationViewport".to_owned())
+        .track_scroll(&page.scroll);
+    let weak = cx.weak_entity();
+    let state = host.borrow();
+    let Some(snapshot) = state.view.snapshot.as_deref() else {
+        return viewport;
+    };
+    let generation = &snapshot.frame_generation;
+
+    let gpu_selector = generation.gpu_selector.as_ref();
+    let keys: Vec<String> = FrameGenerationMode::ALL
+        .into_iter()
+        .map(row_key)
+        .chain(
+            gpu_selector
+                .into_iter()
+                .flat_map(|selector| &selector.candidates)
+                .map(|candidate| uuid_string(candidate.uuid)),
+        )
+        .collect();
+    device_settings::DeviceSettings::retain_rows(&page.rows, &keys);
+
+    let any_enabled = FrameGenerationMode::ALL
+        .iter()
+        .copied()
+        .any(|mode| row_enabled(generation, mode));
+    if (!any_enabled && page.is_open(Choice::Mode))
+        || (gpu_selector.is_none_or(|selector| !selector.enabled) && page.is_open(Choice::Gpu))
+    {
+        page.close_choice();
+    }
+    let mode_open = page.is_open(Choice::Mode);
+
+    let trigger = device_settings::choice_trigger(
+        FRAME_GENERATION_SELECTOR_ID,
+        TRIGGER_ACCESSIBLE,
+        generation.requested.label().to_owned(),
+        any_enabled,
+        mode_open,
+        &page.selector,
+        regions,
+        any_enabled.then(|| {
+            trigger_activation(
+                Rc::clone(host),
+                weak.clone(),
+                popup,
+                Rc::clone(&page.open),
+                Choice::Mode,
+                page.trigger_target(Choice::Mode),
+            )
+        }),
+    );
+
+    let mut list = choice_list();
     for mode in FrameGenerationMode::ALL.iter().copied() {
         let enabled = row_enabled(generation, mode);
         let selected = mode == generation.requested;
@@ -417,7 +651,7 @@ pub(super) fn paint(
                     weak.clone(),
                     popup,
                     Rc::clone(&page.open),
-                    page.selector.clone(),
+                    page.trigger_target(Choice::Mode),
                     intent,
                 )
             });
@@ -465,18 +699,32 @@ pub(super) fn paint(
         .w_full()
     });
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(brume::GAP))
+    let mode = page_group()
         .child(device_settings::label("Frame generation", LabelVariant::Secondary).w_full())
         .child(trigger)
-        .when(page.is_open(), |body| body.child(list))
+        .when(mode_open, |body| body.child(list))
         .when(
-            !page.is_open() && generation.requested == FrameGenerationMode::Quadruple,
+            !mode_open && generation.requested == FrameGenerationMode::Quadruple,
             |body| body.child(four_times_note()),
-        )
+        );
+    let mut viewport = viewport.child(mode);
+    if let Some(selector) = gpu_selector {
+        // A nested list no taller than the outer viewport can be revealed
+        // there in one step; its own handle then reveals the focused option.
+        let list_height =
+            (height - px(2. * brume::EDGE)).clamp(px(1.), px(brume::POPUP_MAX_LIST_HEIGHT));
+        let (control, choices) = paint_gpu_selector(
+            page,
+            host,
+            popup,
+            regions,
+            cx,
+            (generation, selector),
+            list_height,
+        );
+        viewport = viewport.child(control).children(choices);
+    }
+    let details = page_group()
         .children(install)
         .when_some(install_status(&generation.install), |body, text| {
             body.child(
@@ -507,7 +755,17 @@ pub(super) fn paint(
             device_settings::label(NOTE, LabelVariant::Note)
                 .id(FRAME_GENERATION_NOTE_ID)
                 .w_full(),
-        )
+        );
+    viewport.child(details)
+}
+
+fn page_group() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .gap(px(brume::GAP))
 }
 
 /// Inert projection used by the other GPUI test snapshots: every mode
@@ -520,6 +778,7 @@ pub(super) fn test_projection() -> FrameGeneration {
         state_token: "state:1".into(),
         probe_generation: "1".into(),
         probing: false,
+        gpu_selector: None,
         install: RifeInstall::Installed,
         rows: FrameGenerationMode::ALL
             .iter()
@@ -593,6 +852,33 @@ mod tests {
         assert_eq!(gpu_line(&value).as_deref(), Some("GPU: Test GPU"));
         // The GPU line never implies an effective mode.
         assert_eq!(status_lines(&value)[1], "Effective: Off");
+    }
+
+    #[test]
+    fn frame_generation_gpu_caption_distinguishes_identically_named_adapters() {
+        let selector = FrameGenerationGpuSelector {
+            candidates: vec![
+                FrameGenerationGpu {
+                    uuid: [1; 16],
+                    name: "Identical GPU".into(),
+                },
+                FrameGenerationGpu {
+                    uuid: [2; 16],
+                    name: "Identical GPU".into(),
+                },
+            ],
+            selected: Some([2; 16]),
+            enabled: true,
+            requires_off: false,
+        };
+        assert_eq!(
+            gpu_caption(&selector, &selector.candidates[0]),
+            "01010101-0101-0101-0101-010101010101 · Identical GPU",
+        );
+        assert_eq!(
+            selected_gpu_caption(&selector),
+            "02020202-0202-0202-0202-020202020202 · Identical GPU",
+        );
     }
 
     #[test]

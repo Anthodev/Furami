@@ -192,6 +192,9 @@ impl FrameGenerationProbe {
     }
 
     fn inventory(&self) -> Result<&GpuInventory, FrameGenerationUnavailable> {
+        if self.worker.is_some() {
+            return Err(FrameGenerationUnavailable::StaleProbe);
+        }
         self.result
             .as_ref()
             .ok_or(FrameGenerationUnavailable::StaleProbe)?
@@ -432,6 +435,7 @@ impl RifeInstallState {
 struct ProductUi {
     catalog: capture_catalog::Model,
     frame_generation_probe: FrameGenerationProbe,
+    frame_generation_gpu: Option<[u8; 16]>,
     rife_install: RifeInstallState,
     bootstrap_runner: Option<GateRunner>,
     partial: Option<PartialDraft>,
@@ -464,6 +468,7 @@ impl Default for ProductUi {
         Self {
             catalog: capture_catalog::Model::default(),
             frame_generation_probe: FrameGenerationProbe::default(),
+            frame_generation_gpu: None,
             rife_install: RifeInstallState::default(),
             bootstrap_runner: None,
             partial: None,
@@ -1416,7 +1421,10 @@ impl CaptureRuntime {
         }
         self.ui.selected = partial.source;
         if source_context.is_some() {
-            self.ui.frame_generation_probe = FrameGenerationProbe::default();
+            self.ui.frame_generation_probe = FrameGenerationProbe {
+                generation: self.ui.frame_generation_probe.generation,
+                ..FrameGenerationProbe::default()
+            };
             self.ui.rife_install = RifeInstallState::default();
         }
         if let Some((binding, _)) = source_context {
@@ -1752,7 +1760,11 @@ impl CaptureRuntime {
             .and_then(|applied| applied.settings().video.resolved_mode());
         let probe = &self.ui.frame_generation_probe;
         let rife = &self.ui.rife_install;
-        let gpu = probe.inventory().and_then(GpuInventory::unique_device);
+        let selected = engine
+            .and_then(Engine::frame_generation_device_uuid)
+            .or(self.ui.frame_generation_gpu);
+        let inventory = probe.inventory();
+        let gpu = inventory.and_then(|inventory| inventory.resolve(selected));
         let availability = rife.verified_install().and_then(|_| {
             gpu?;
             if capture.is_some_and(|capture| !frame_generation::capture_admitted(capture)) {
@@ -1763,6 +1775,27 @@ impl CaptureRuntime {
         let pending = rife.busy() || probe.worker.is_some();
         let unavailable = availability.err();
         let (requested, status) = engine.map(Engine::frame_generation).unwrap_or_default();
+        let gpu_selector = inventory.ok().and_then(|inventory| {
+            let candidates = inventory.candidates();
+            // A missing explicit choice must be replaceable even if only
+            // one adapter remains. It is never replaced automatically.
+            let unresolved = gpu.is_err() && (selected.is_some() || !candidates.is_empty());
+            let show = candidates.len() > 1 || unresolved;
+            show.then(|| projection::FrameGenerationGpuSelector {
+                candidates: candidates
+                    .iter()
+                    .map(|candidate| projection::FrameGenerationGpu {
+                        uuid: candidate.uuid(),
+                        name: candidate.name().to_owned(),
+                    })
+                    .collect(),
+                selected,
+                enabled: !candidates.is_empty()
+                    && requested == FrameGenerationMode::Off
+                    && capture.is_some(),
+                requires_off: requested != FrameGenerationMode::Off && !candidates.is_empty(),
+            })
+        });
         let rows = FrameGenerationMode::ALL
             .into_iter()
             .map(|mode| {
@@ -1789,6 +1822,7 @@ impl CaptureRuntime {
             requested,
             status,
             rows,
+            gpu_selector,
             install: rife.projection(self.persistence.mutations_open()),
         }
     }
@@ -2333,6 +2367,91 @@ impl CaptureRuntime {
             .map_err(|reason| ("stale_probe", reason.label().into()))
     }
 
+    pub(crate) fn select_frame_generation_gpu(
+        &mut self,
+        state_token: &str,
+        probe_generation: &str,
+        uuid: [u8; 16],
+    ) -> UiUpdate {
+        match self.admit_frame_generation_gpu(state_token, probe_generation, uuid) {
+            Ok(()) => {
+                self.ui.error = None;
+                self.dirty = true;
+            }
+            Err((code, message)) => {
+                self.ui_reject(
+                    code,
+                    "selectFrameGenerationGpu",
+                    "frameGenerationGpu",
+                    message,
+                );
+            }
+        }
+        self.poll()
+    }
+
+    fn admit_frame_generation_gpu(
+        &mut self,
+        state_token: &str,
+        probe_generation: &str,
+        uuid: [u8; 16],
+    ) -> Result<(), (&'static str, String)> {
+        self.frame_generation_intent_guard(state_token, probe_generation)?;
+        if self.ui.resolving.is_some() {
+            return Err(("busy", CommandRejection::ApplyInProgress.to_string()));
+        }
+        let engine = self.engine.as_ref().ok_or_else(|| {
+            (
+                "unavailable",
+                CommandRejection::PlaybackUnavailable.to_string(),
+            )
+        })?;
+        let expected = engine.model().state_identity();
+        if self.ui.state_identity != Some(expected) {
+            return Err(("stale_state", CommandRejection::StaleState.to_string()));
+        }
+        if engine.frame_generation().0 != FrameGenerationMode::Off {
+            return Err((
+                "requires_off",
+                projection::FRAME_GENERATION_GPU_OFF_HINT.into(),
+            ));
+        }
+        let capture = engine
+            .effect_capture(expected)
+            .map_err(|reason| ("unavailable", reason.to_string()))?;
+        if capture.settings().video.resolved_mode().is_none() {
+            return Err((
+                "unavailable",
+                FrameGenerationUnavailable::IncompatibleCapture
+                    .label()
+                    .into(),
+            ));
+        }
+        self.ui
+            .frame_generation_probe
+            .inventory()
+            .and_then(|inventory| inventory.resolve(Some(uuid)))
+            .map_err(|reason| {
+                let code = match reason {
+                    FrameGenerationUnavailable::StaleProbe => "stale_probe",
+                    FrameGenerationUnavailable::SelectedGpuMissing => "unknown_gpu",
+                    _ => "unavailable",
+                };
+                (code, reason.label().into())
+            })?;
+        if self.ui.frame_generation_gpu != Some(uuid) {
+            // Invalidate mode intents rendered against the previous GPU even
+            // though the applied capture and probe did not change.
+            self.ui.state_sequence = self
+                .ui
+                .state_sequence
+                .checked_add(1)
+                .ok_or_else(|| ("stale_state", CommandRejection::StaleState.to_string()))?;
+            self.ui.frame_generation_gpu = Some(uuid);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_frame_generation(
         &mut self,
         state_token: &str,
@@ -2398,7 +2517,15 @@ impl CaptureRuntime {
             None
         } else {
             let plan = self.ui.rife_install.verified_install().and_then(|install| {
-                frame_generation::plan_for_capture(mode, probe.inventory()?, capture, install)
+                frame_generation::plan_for_capture(
+                    mode,
+                    probe.inventory()?,
+                    engine
+                        .frame_generation_device_uuid()
+                        .or(self.ui.frame_generation_gpu),
+                    capture,
+                    install,
+                )
             });
             Some(plan.map_err(|reason| error("unavailable", reason.label().into()))?)
         };
@@ -6757,6 +6884,178 @@ mod tests {
             .unwrap();
 
         cleanup(&mut runtime);
+    }
+
+    fn frame_generation_gpu_fixture() -> (CaptureRuntime, mpsc::Receiver<Driver>, Driver) {
+        let (mut runtime, drivers) = product_runtime();
+        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
+        let driver = complete_profile_source(&mut runtime, &drivers, initial, None);
+        runtime.ui.frame_generation_probe.generation = 3;
+        runtime.ui.frame_generation_probe.result =
+            Some(Ok(frame_generation::fixture_inventory(&[[1; 16], [2; 16]])));
+        runtime.ui.rife_install.snapshot = Some(RifeInstallSnapshot {
+            downloadable: true,
+            install: Ok(Some(rife_install::fixture_install())),
+        });
+        runtime.dirty = true;
+        (runtime, drivers, driver)
+    }
+
+    #[cfg(feature = "gpui-tests")]
+    impl CaptureRuntime {
+        pub(crate) fn for_frame_generation_gpu_test() -> (Self, impl FnOnce(&mut Self)) {
+            let (runtime, drivers, driver) = frame_generation_gpu_fixture();
+            (runtime, move |runtime| {
+                assert!(drivers.try_recv().is_err());
+                cleanup(runtime);
+                assert!(driver.destroyed.recv().is_ok());
+                // Keep the mock backend's event sender alive for the whole UI test.
+                drop(driver);
+            })
+        }
+    }
+
+    #[test]
+    fn frame_generation_gpu_choice_refuses_stale_and_missing_without_reopening_capture() {
+        let (mut runtime, drivers, driver) = frame_generation_gpu_fixture();
+        let original = runtime.poll().ui_snapshot.unwrap();
+        let menu = &original.frame_generation;
+        let first = [1; 16];
+        let second = [2; 16];
+        assert!(
+            menu.rows
+                .iter()
+                .filter(|row| row.mode != FrameGenerationMode::Off)
+                .all(|row| !row.enabled
+                    && row.unavailable == Some(FrameGenerationUnavailable::AmbiguousGpu))
+        );
+        let selector = menu.gpu_selector.as_ref().unwrap();
+        assert_eq!(selector.selected, None);
+        assert!(selector.enabled);
+
+        for (state, probe, uuid, expected) in [
+            (
+                "state:0",
+                menu.probe_generation.as_str(),
+                second,
+                "stale_state",
+            ),
+            (menu.state_token.as_str(), "2", second, "stale_probe"),
+            (
+                menu.state_token.as_str(),
+                menu.probe_generation.as_str(),
+                [3; 16],
+                "unknown_gpu",
+            ),
+        ] {
+            let update = runtime.select_frame_generation_gpu(state, probe, uuid);
+            let snapshot = update.ui_snapshot.unwrap();
+            assert_eq!(snapshot.intent_error.as_ref().unwrap().code, expected);
+            assert_eq!(
+                snapshot
+                    .frame_generation
+                    .gpu_selector
+                    .as_ref()
+                    .unwrap()
+                    .selected,
+                None,
+            );
+        }
+
+        let update =
+            runtime.select_frame_generation_gpu(&menu.state_token, &menu.probe_generation, second);
+        assert!(!update.release_native && !update.create_native);
+        assert!(drivers.try_recv().is_err());
+        let chosen = update.ui_snapshot.unwrap();
+        let chosen_menu = &chosen.frame_generation;
+        assert_eq!(chosen.generation, original.generation);
+        assert_eq!(chosen.applied, original.applied);
+        assert_eq!(chosen_menu.requested, FrameGenerationMode::Off);
+        assert_eq!(
+            chosen_menu.gpu_selector.as_ref().unwrap().selected,
+            Some(second),
+        );
+        assert!(chosen_menu.rows.iter().all(|row| row.enabled));
+
+        let stale_mode = runtime.set_frame_generation(
+            &menu.state_token,
+            &menu.probe_generation,
+            FrameGenerationMode::Twice,
+        );
+        let rejected = stale_mode.ui_snapshot.unwrap();
+        assert_eq!(rejected.intent_error.as_ref().unwrap().code, "stale_state");
+
+        runtime.ui.frame_generation_probe.generation = 4;
+        runtime.ui.frame_generation_probe.result =
+            Some(Ok(frame_generation::fixture_inventory(&[first])));
+        runtime.dirty = true;
+        let missing = runtime.poll().ui_snapshot.unwrap();
+        let missing_menu = &missing.frame_generation;
+        let selector = missing_menu.gpu_selector.as_ref().unwrap();
+        assert_eq!(selector.selected, Some(second));
+        assert!(
+            selector.enabled,
+            "the only remaining adapter can be chosen explicitly",
+        );
+        assert!(
+            missing_menu
+                .rows
+                .iter()
+                .filter(|row| row.mode != FrameGenerationMode::Off)
+                .all(|row| !row.enabled
+                    && row.unavailable == Some(FrameGenerationUnavailable::SelectedGpuMissing))
+        );
+        let refused = runtime.set_frame_generation(
+            &missing_menu.state_token,
+            &missing_menu.probe_generation,
+            FrameGenerationMode::Twice,
+        );
+        assert!(!refused.create_native && !refused.release_native);
+        let rejected = refused.ui_snapshot.unwrap();
+        assert_eq!(rejected.intent_error.as_ref().unwrap().code, "unavailable");
+
+        runtime.ui.frame_generation_probe.generation = 5;
+        runtime.ui.frame_generation_probe.result =
+            Some(Ok(frame_generation::fixture_inventory(&[first, second])));
+        runtime.dirty = true;
+        let ready = runtime.poll().ui_snapshot.unwrap();
+        let ready = &ready.frame_generation;
+        let opening = runtime.set_frame_generation(
+            &ready.state_token,
+            &ready.probe_generation,
+            FrameGenerationMode::Twice,
+        );
+        assert_eq!(
+            runtime
+                .engine
+                .as_ref()
+                .unwrap()
+                .frame_generation_device_uuid(),
+            Some(second),
+        );
+        let driver = complete_profile_source(&mut runtime, &drivers, opening, Some(driver));
+        let active = runtime.ui.snapshot.as_ref().unwrap().clone();
+        let active = &active.frame_generation;
+        let selector = active.gpu_selector.as_ref().unwrap();
+        assert!(selector.requires_off);
+        assert!(!selector.enabled);
+        let refused = runtime.select_frame_generation_gpu(
+            &active.state_token,
+            &active.probe_generation,
+            first,
+        );
+        let rejected = refused.ui_snapshot.unwrap();
+        assert_eq!(rejected.intent_error.as_ref().unwrap().code, "requires_off");
+        assert_eq!(
+            runtime
+                .engine
+                .as_ref()
+                .unwrap()
+                .frame_generation_device_uuid(),
+            Some(second),
+        );
+        cleanup(&mut runtime);
+        driver.destroyed.recv().unwrap();
     }
 
     #[test]

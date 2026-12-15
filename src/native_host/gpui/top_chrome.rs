@@ -184,6 +184,18 @@ impl FocusTarget {
             inner: None,
         }
     }
+
+    pub(super) fn scroll_item(handle: &FocusHandle, scroll: &ScrollHandle, index: usize) -> Self {
+        Self {
+            inner: Some((scroll.clone(), index)),
+            ..Self::plain(handle)
+        }
+    }
+
+    pub(super) fn within(mut self, scroll: &ScrollHandle, index: usize) -> Self {
+        self.outer = Some((scroll.clone(), index));
+        self
+    }
 }
 
 /// Nudge the owning scroll view so the focused target is fully visible.

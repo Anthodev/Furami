@@ -104,7 +104,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.validate-release.outputs.tag }}
       VERIFY_REPRODUCIBILITY: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_reproducibility }}
-    runs-on: avrea-ubuntu-26.04-2-vcpu
+    runs-on: avrea-ubuntu-26.04-4-vcpu
     timeout-minutes: 300
     steps:
       - name: Check out candidate
@@ -135,12 +135,131 @@ jobs:
           python3 -m unittest discover -s packaging/media -p build_tests.py
           python3 -m unittest discover -s packaging/appimage-runtime -p build_tests.py
 
+      - name: Cache verified application inputs
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: ${{ runner.temp }}/furami-cache/app-inputs
+          key: furami-app-inputs-v1-${{ hashFiles('Cargo.lock', 'packaging/appimage/app.lock.json', 'packaging/media/stack.lock.json') }}
+          restore-keys: |
+            furami-app-inputs-v1-
+
+      - name: Cache verified media and tool inputs
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: |
+            ${{ runner.temp }}/furami-cache/media-sources
+            ${{ runner.temp }}/furami-cache/tool
+          key: furami-media-tool-inputs-v1-${{ hashFiles('packaging/media/stack.lock.json', 'packaging/appimage/stage.py') }}
+          restore-keys: |
+            furami-media-tool-inputs-v1-
+
+      - name: Cache verified runtime inputs
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: ${{ runner.temp }}/furami-cache/runtime-sources
+          key: furami-runtime-sources-v1-${{ hashFiles('packaging/appimage-runtime/runtime.lock.json', 'packaging/appimage-runtime/alpine-source.lock.json') }}
+          restore-keys: |
+            furami-runtime-sources-v1-
+
+      - name: Cache verified compliance sources
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: ${{ runner.temp }}/furami-cache/compliance
+          key: furami-compliance-sources-v1-${{ hashFiles('packaging/appimage/ubuntu-terms.lock.json', 'packaging/appimage/sources.lock.json', 'packaging/media/build-apt-closure.json') }}
+          restore-keys: |
+            furami-compliance-sources-v1-
+
+      - name: Cache verified RIFE sources (reproducibility mode)
+        if: env.VERIFY_REPRODUCIBILITY == 'true'
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: ${{ runner.temp }}/furami-cache/rife-sources
+          key: furami-rife-sources-v1-${{ hashFiles('packaging/rife/sources.lock') }}
+
+      - name: Cache frozen media provider
+        if: env.VERIFY_REPRODUCIBILITY != 'true'
+        id: cache-media-provider
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: ${{ runner.temp }}/furami-cache/media-provider
+          key: furami-media-provider-v1-${{ hashFiles('packaging/media/**') }}
+
+      - name: Cache frozen runtime provider
+        if: env.VERIFY_REPRODUCIBILITY != 'true'
+        id: cache-runtime-provider
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: ${{ runner.temp }}/furami-cache/runtime-provider
+          key: furami-runtime-provider-v1-${{ hashFiles('packaging/appimage-runtime/**') }}
+
+      - name: Cache frozen RIFE helper provider
+        if: env.VERIFY_REPRODUCIBILITY != 'true'
+        id: cache-rife-provider
+        uses: avrea-com/cache@d4db4f4d36c12c3aae0b682b715927e181b44226 # v1
+        with:
+          path: |
+            ${{ runner.temp }}/furami-cache/rife-provider
+            ${{ runner.temp }}/furami-cache/rife-sources
+          key: furami-rife-provider-v1-${{ hashFiles('packaging/rife/**', 'packaging/media/stack.lock.json', 'packaging/media/build-apt-closure.json', 'packaging/appimage/app-container-build.sh', 'packaging/appimage/rife_asset.py', 'LICENSE') }}
+
       - name: Build helper and AppImage from frozen recipes
         run: |
+          cache_root="$RUNNER_TEMP/furami-cache"
+          mkdir -p \
+            "$cache_root/app-inputs" \
+            "$cache_root/media-sources" \
+            "$cache_root/runtime-sources" \
+            "$cache_root/rife-sources" \
+            "$cache_root/compliance" \
+            "$cache_root/tool"
+          args=(
+            --candidate-commit "$GITHUB_SHA"
+            --version "${RELEASE_TAG#v}"
+            --output "$RUNNER_TEMP/appimage-out"
+            --source-cache "$cache_root/app-inputs"
+            --media-source-cache "$cache_root/media-sources"
+            --runtime-source-cache "$cache_root/runtime-sources"
+            --rife-source-cache "$cache_root/rife-sources"
+            --compliance-cache "$cache_root/compliance"
+            --tool-cache "$cache_root/tool"
+            --jobs 4
+            --acquire-sources
+          )
           builder=build.py
-          if [ "$VERIFY_REPRODUCIBILITY" = "true" ]; then builder=build-twice.py; fi
-          python3 "packaging/appimage/$builder" --candidate-commit "$GITHUB_SHA" \
-            --version "${RELEASE_TAG#v}" --output "$RUNNER_TEMP/appimage-out" --acquire-sources
+          reuse_media=false
+          reuse_runtime=false
+          reuse_rife=false
+          if [ "$VERIFY_REPRODUCIBILITY" = "true" ]; then
+            builder=build-twice.py
+          else
+            if [ -f "$cache_root/media-provider/manifest.json" ]; then
+              args+=(--media-output "$cache_root/media-provider")
+              reuse_media=true
+            fi
+            if [ -f "$cache_root/runtime-provider/manifest.json" ]; then
+              args+=(--runtime-build "$cache_root/runtime-provider")
+              reuse_runtime=true
+            fi
+            if [ -f "$cache_root/rife-provider/manifest.json" ]; then
+              args+=(--rife-build "$cache_root/rife-provider")
+              reuse_rife=true
+            fi
+          fi
+          python3 "packaging/appimage/$builder" "${args[@]}"
+          if [ "$VERIFY_REPRODUCIBILITY" != "true" ]; then
+            if [ "$reuse_media" = "false" ]; then
+              rm -rf "$cache_root/media-provider"
+              cp -a "$RUNNER_TEMP/appimage-out/media" "$cache_root/media-provider"
+            fi
+            if [ "$reuse_runtime" = "false" ]; then
+              rm -rf "$cache_root/runtime-provider"
+              cp -a "$RUNNER_TEMP/appimage-out/runtime" "$cache_root/runtime-provider"
+            fi
+            if [ "$reuse_rife" = "false" ]; then
+              rm -rf "$cache_root/rife-provider"
+              cp -a "$RUNNER_TEMP/appimage-out/rife/rife/provider" "$cache_root/rife-provider"
+            fi
+          fi
 
       - name: Verify release directory
         run: |

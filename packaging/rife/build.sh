@@ -24,7 +24,7 @@ while read -r sha name url; do
     [[ -z $sha || $sha == \#* ]] && continue
     cached="$cache/$sha"
     if [[ ! -e $cached ]]; then
-        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --output "$work/fetch" "$url"
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 600 --retry 2 --output "$work/fetch" "$url"
         verify "$sha" "$work/fetch" || { echo "Invalid source: $name" >&2; exit 1; }
         # The final cache name is published only after the entire file was copied.
         temp=$(mktemp -- "$cache/.fetch.XXXXXXXX")

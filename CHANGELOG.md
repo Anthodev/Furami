@@ -8,6 +8,11 @@
 
 - fix(media): allow GPU selection for RIFE frame generation ([a472b949](https://github.com/Anthodev/furami/commit/a472b94966f3cbd4a918aff12c39d5d3207676ea)). Choose a Vulkan GPU instead of being blocked from enabling frame generation when multiple adapters are detected.
 
+### Build
+
+- ci(release): gate tags on develop CI and unify AppImage dry-run ([9c26e232](https://github.com/Anthodev/furami/commit/9c26e23209b4bd4a6ee59af4cbdd6c8f6b15a7fc)). Require a green `develop` CI run for the exact tagged commit before publishing and merge manual dry-runs into the AppImage workflow.
+- Optimize CI and AppImage workflows on 4-vCPU Avrea runners with native Avrea caching (`sccache` in CI; `avrea-com/cache` for verified inputs and frozen media, runtime and RIFE helper providers), strict SHA-256 RIFE provider reuse (`--rife-build`), and curl timeouts on RIFE source fetches.
+
 Full changelog: [v2.3.0...v2.3.1](https://github.com/Anthodev/furami/compare/v2.3.0...v2.3.1)
 
 ## [2.3.0] - 2026-12-15

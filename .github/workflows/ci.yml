@@ -14,10 +14,13 @@ permissions:
 jobs:
   linux:
     name: Build, test and lint (Avrea Ubuntu 26.04 x86_64)
-    runs-on: avrea-ubuntu-26.04-2-vcpu
-    # Match the pinned AppImage compiler's GNU BFD linker selection.
+    runs-on: avrea-ubuntu-26.04-4-vcpu-8gb
+    # Match the pinned AppImage compiler's GNU BFD linker selection and route
+    # rustc compilations through Avrea's pre-configured WebDAV sccache.
     env:
       RUSTFLAGS: "-Clinker-features=-lld -Clink-arg=-fuse-ld=bfd"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -48,6 +51,15 @@ jobs:
           toolchain: 1.100.1
           components: clippy, rustfmt
 
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: "v0.18.0"
+
+      - name: Start sccache server
+        # Avrea runners pre-configure SCCACHE_WEBDAV_ENDPOINT and ~/.cargo/config.toml.
+        run: sccache --start-server
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -60,3 +72,7 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --all-targets --features gpui-tests -- -D warnings
+
+      - name: Show sccache statistics
+        if: always()
+        run: sccache --show-stats

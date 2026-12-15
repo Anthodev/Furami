@@ -174,3 +174,14 @@ for library in "$PREFIX/bin/mpv" "$PREFIX/lib/libmpv.so"; do
     }
   done
 done
+
+# Tar archives carry original uid/gid; rootless Podman maps some extracted
+# directories to subordinate host IDs. Retain only the static-link audit input
+# (work/placebo-build/build.ninja) and remove the rest inside the same user
+# namespace before the host inspects or caches the provider directory.
+[[ -f "$WORK/placebo-build/build.ninja" ]] || { echo 'libplacebo build.ninja missing' >&2; exit 1; }
+install -m 0644 "$WORK/placebo-build/build.ninja" /tmp/placebo-build.ninja
+cd /
+rm -rf "$WORK"
+install -Dm0644 /tmp/placebo-build.ninja "$WORK/placebo-build/build.ninja"
+rm -f /tmp/placebo-build.ninja

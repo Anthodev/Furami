@@ -61,10 +61,21 @@ def compare(args):
     # Only checked download inputs shared, never media/runtime/app binaries.
     cache = builder.checked_path(args.source_cache or Path.home() / '.cache/furami/appimage-inputs', 'source cache')
     runtime_cache = builder.checked_path(args.runtime_source_cache or Path.home() / '.cache/furami/appimage-runtime', 'runtime source cache')
+    extra_caches = []
+    for attr, flag, label in (
+            ('media_source_cache', '--media-source-cache', 'media source cache'),
+            ('rife_source_cache', '--rife-source-cache', 'RIFE source cache'),
+            ('compliance_cache', '--compliance-cache', 'compliance source cache'),
+            ('tool_cache', '--tool-cache', 'tool cache')):
+        value = getattr(args, attr, None)
+        if value is not None:
+            checked = builder.checked_path(value, label)
+            builder.private_cache_outside(checked, (out,))
+            extra_caches.append((flag, checked))
     builder.private_cache_outside(runtime_cache, (out,))
     if getattr(args, 'reassemble_from', None):
         args.reassemble_from, out = builder.reassembly_pair_paths(args.reassemble_from, out)
-        for selected_cache in (cache, runtime_cache):
+        for selected_cache in (cache, runtime_cache, *(item[1] for item in extra_caches)):
             builder.private_cache_outside(selected_cache, (args.reassemble_from, out))
     out.mkdir(parents=True)
     for label in ('first', 'second'):
@@ -74,6 +85,8 @@ def compare(args):
             command = [sys.executable, str(HERE / 'build.py'), '--output', str(out / label),
                        '--source-cache', str(cache), '--jobs', str(args.jobs),
                        '--runtime-source-cache', str(runtime_cache)]
+            for flag, checked in extra_caches:
+                command += [flag, str(checked)]
             if candidate is not None:
                 command += ['--candidate-commit', candidate]
             if args.version:
@@ -178,7 +191,11 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--version')
     parser.add_argument('--source-cache', type=Path)
+    parser.add_argument('--media-source-cache', type=Path)
     parser.add_argument('--runtime-source-cache', type=Path)
+    parser.add_argument('--rife-source-cache', type=Path)
+    parser.add_argument('--compliance-cache', type=Path)
+    parser.add_argument('--tool-cache', type=Path)
     parser.add_argument('--jobs', type=int, default=2)
     parser.add_argument('--acquire-sources', action='store_true')
     parser.add_argument('--reassemble-from', type=Path)

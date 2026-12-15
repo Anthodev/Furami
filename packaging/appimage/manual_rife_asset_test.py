@@ -57,6 +57,8 @@ class RifeAssetTests(unittest.TestCase):
         (recipe / 'sources.lock').write_bytes(lock)
         provider = root / 'provider'
         (provider / 'licenses').mkdir(parents=True)
+        (provider / 'furami-rife-helper').write_bytes(
+            b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\0\x3e\0' + bytes(44))
         (provider / 'sources.lock').write_bytes(lock)
         notices = {
             'furami': 'furami license',
@@ -156,6 +158,64 @@ class RifeAssetTests(unittest.TestCase):
                     rife.material_members()
                 with self.assertRaisesRegex(ValueError, 'not a regular file'):
                     rife.create_materials(materials, provider, cache, 1700000000)
+
+    def test_provider_manifest_roundtrip_and_tamper_refusal(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            recipe, provider, _ = self.fixture(root)
+            with patch.object(rife, 'REPO', root), patch.object(rife, 'RECIPE', recipe):
+                receipt = rife.write_provider_manifest(provider)
+                self.assertEqual(receipt['schema'], 1)
+                self.assertEqual(set(receipt['files_sha256']), set(rife.PROVIDER_FILES))
+                self.assertEqual(rife.verify_provider(provider), receipt)
+
+                # Tampered binary fails closed.
+                helper = provider / 'furami-rife-helper'
+                original_helper = helper.read_bytes()
+                helper.write_bytes(original_helper[:-1] + b'\x01')
+                with self.assertRaisesRegex(ValueError, 'artifact mismatch: furami-rife-helper'):
+                    rife.verify_provider(provider)
+                helper.write_bytes(original_helper)
+
+                # Changed local recipe input invalidates cached provider.
+                cpp = recipe / 'helper.cpp'
+                original_cpp = cpp.read_bytes()
+                cpp.write_bytes(b'modified helper source\n')
+                with self.assertRaisesRegex(ValueError, 'inputs differ from checkout'):
+                    rife.verify_provider(provider)
+                cpp.write_bytes(original_cpp)
+
+                # Unexpected extra file fails closed.
+                extra = provider / 'unexpected.txt'
+                extra.write_bytes(b'extra')
+                with self.assertRaisesRegex(ValueError, 'file set does not match'):
+                    rife.verify_provider(provider)
+                extra.unlink()
+
+                # Symlink inside provider fails closed.
+                outside = root / 'outside.txt'
+                outside.write_bytes(b'outside')
+                notice = provider / 'licenses/furami.txt'
+                saved_notice = notice.read_bytes()
+                notice.unlink()
+                notice.symlink_to(outside)
+                with self.assertRaisesRegex(ValueError, 'must not contain symlinks'):
+                    rife.verify_provider(provider)
+                notice.unlink()
+                notice.write_bytes(saved_notice)
+                self.assertEqual(rife.verify_provider(provider), receipt)
+
+    def test_ensure_sources_accepts_verified_cache_without_network_and_rejects_corrupt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            recipe, _, cache = self.fixture(root)
+            with patch.object(rife, 'REPO', root), patch.object(rife, 'RECIPE', recipe), \
+                    patch.object(rife.urllib.request, 'urlopen', side_effect=AssertionError('unexpected network call')):
+                rife.ensure_sources(cache)
+                first_sha = next(rife.source_entries())[1]
+                (cache / first_sha).write_bytes(b'corrupted')
+                with self.assertRaisesRegex(ValueError, 'SHA256 mismatch'):
+                    rife.ensure_sources(cache)
 
 
 if __name__ == '__main__':

@@ -116,6 +116,10 @@ def build(args):
     if args.version and args.version != version:
         raise ValueError(f'version {args.version} differs from Cargo version {version}')
     candidate_commit = args.candidate_commit
+    rife_build_arg = getattr(args, 'rife_build', None)
+    rife_source_cache_arg = getattr(args, 'rife_source_cache', None)
+    if rife_build_arg is not None and candidate_commit is None:
+        raise ValueError('--rife-build requires --candidate-commit')
     if candidate_commit is not None:
         validate_candidate_commit(candidate_commit)
     if not 1 <= args.jobs <= 4:
@@ -131,6 +135,7 @@ def build(args):
         'runtime': checked_path(args.runtime_source_cache or Path.home() / '.cache/furami/appimage-runtime', 'runtime source cache'),
         'compliance': checked_path(args.compliance_cache or cache / 'compliance', 'compliance source cache'),
         'tool': checked_path(args.tool_cache or Path.home() / '.cache/furami-qualification', 'tool cache'),
+        'rife': checked_path(rife_source_cache_arg or cache / 'rife', 'RIFE source cache'),
     }
     if any(value == out or value.is_relative_to(out) for value in caches.values()):
         raise ValueError('source caches must be outside output')
@@ -142,6 +147,8 @@ def build(args):
     stack = json.loads((REPO / 'packaging/media/stack.lock.json').read_text())
     media = checked_path(args.media_output, 'media provider') if args.media_output else out / 'media'
     runtime = checked_path(args.runtime_build, 'runtime provider') if args.runtime_build else out / 'runtime'
+    rife_recipe = module(HERE / 'rife_asset.py', 'furami_rife_asset') if candidate_commit is not None else None
+    rife_build = checked_path(rife_build_arg, 'RIFE helper provider') if rife_build_arg else None
     # Reject stale providers before spending resources on app compilation.
     if args.media_output:
         app_recipe.verify_media(media, stack)
@@ -155,6 +162,8 @@ def build(args):
             path = runtime / relative
             if Path(relative).is_absolute() or '..' in Path(relative).parts or path.is_symlink() or not path.is_file() or stage_recipe.digest(path) != expected:
                 raise ValueError(f'runtime provider artifact mismatch: {relative}')
+    if rife_build is not None:
+        rife_recipe.verify_provider(rife_build)
     out.mkdir(parents=True)
     if not args.media_output:
         subprocess.run([sys.executable, str(REPO / 'packaging/media/build.py'), str(media), '--source-cache', str(caches['media'])], check=True)
@@ -169,9 +178,15 @@ def build(args):
                    '--output', str(app), '--source-cache', str(caches['app'])]
     helper = None
     if candidate_commit is not None:
-        rife = module(HERE / 'rife_asset.py', 'furami_rife_asset')
-        rife_cache = caches['app'] / 'rife'
-        provider = app_recipe.build_rife_helper(media, out / 'rife', caches['app'], rife_cache, stack)
+        rife = rife_recipe
+        rife_cache = caches['rife']
+        if rife_build is not None:
+            rife.ensure_sources(rife_cache)
+            (out / 'rife').mkdir(parents=True)
+            provider = rife_build
+        else:
+            provider = app_recipe.build_rife_helper(media, out / 'rife', caches['app'], rife_cache, stack)
+            rife.write_provider_manifest(provider)
         binary = provider / 'furami-rife-helper'
         trust = rife.identity(binary, version)
         materials = out / 'rife' / rife.MATERIALS
@@ -433,9 +448,11 @@ if __name__ == '__main__':
     parser.add_argument('--candidate-commit', help='full lowercase checked-out Git SHA; builds and pins its external RIFE helper asset')
     parser.add_argument('--media-output', type=Path)
     parser.add_argument('--runtime-build', type=Path)
+    parser.add_argument('--rife-build', type=Path)
     parser.add_argument('--source-cache', type=Path)
     parser.add_argument('--media-source-cache', type=Path)
     parser.add_argument('--runtime-source-cache', type=Path)
+    parser.add_argument('--rife-source-cache', type=Path)
     parser.add_argument('--compliance-cache', type=Path)
     parser.add_argument('--tool-cache', type=Path)
     parser.add_argument('--jobs', type=int, default=2)
@@ -446,6 +463,8 @@ if __name__ == '__main__':
         if args.reassemble_from:
             if args.candidate_commit is not None:
                 parser.error('--candidate-commit is only valid for a fresh build')
+            if args.rife_build is not None:
+                parser.error('--rife-build is only valid for a fresh build')
             reassemble(args.reassemble_from, args.output, args.acquire_sources)
         else:
             build(args)

@@ -82,6 +82,191 @@ class CandidateCommitTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('--candidate-commit is only valid for a fresh build', result.stderr)
 
+    def test_cli_rejects_rife_build_with_reassembly_before_work(self):
+        result = subprocess.run([
+            sys.executable, str(builder.HERE / 'build.py'),
+            '--output', '/tmp/unused-rife-reassembly-output',
+            '--reassemble-from', '/tmp/unused-rife-reassembly-parent',
+            '--rife-build', '/tmp/unused-rife-provider',
+        ], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--rife-build is only valid for a fresh build', result.stderr)
+
+    def test_build_rejects_rife_build_without_candidate_commit_before_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo, _ = self.detached_repo(root)
+            output = root / 'out'
+            args = SimpleNamespace(output=output, version=None, candidate_commit=None,
+                                   rife_build=root / 'rife-provider', jobs=2)
+            with patch.object(builder, 'REPO', repo), \
+                    patch.object(builder, 'module', side_effect=AssertionError('must not execute')):
+                with self.assertRaisesRegex(ValueError, '--rife-build requires --candidate-commit'):
+                    builder.build(args)
+            self.assertFalse(output.exists())
+
+    def test_build_rejects_tampered_rife_build_upfront_and_reuses_valid_provider(self):
+        rife = builder.module(builder.HERE / 'rife_asset.py', 'test_rife_build_reuse')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'repo'
+            (repo / 'packaging/rife').mkdir(parents=True)
+            (repo / 'packaging/appimage').mkdir(parents=True)
+            (repo / 'packaging/media').mkdir(parents=True)
+            (repo / 'Cargo.toml').write_text('[package]\nversion = "1.0.0"\n')
+            (repo / 'LICENSE').write_bytes(b'furami license')
+            (repo / 'packaging/appimage/app-container-build.sh').write_bytes(b'#!/bin/sh\n')
+            stack = {
+                'source_date_epoch': 1700000000,
+                'sources': {
+                    'mpv': {'archive': 'mpv.tar.gz', 'sha256': '0' * 64},
+                    'libplacebo': {'archive': 'libplacebo.tar.gz', 'sha256': '1' * 64},
+                    'ffmpeg': {'archive': 'ffmpeg.tar.gz', 'sha256': '2' * 64},
+                },
+            }
+            (repo / 'packaging/media/stack.lock.json').write_text(json.dumps(stack))
+            (repo / 'packaging/media/build-apt-closure.json').write_text('{}\n')
+            for relative in rife.RECIPE_FILES:
+                if relative != 'sources.lock':
+                    (repo / 'packaging/rife' / relative).write_bytes(('recipe ' + relative).encode())
+
+            def license_tar(text):
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode='w:gz') as archive:
+                    data = text.encode()
+                    info = tarfile.TarInfo('upstream/LICENSE.txt')
+                    info.size = len(data)
+                    archive.addfile(info, io.BytesIO(data))
+                return buf.getvalue()
+
+            rife_cache = root / 'rife-cache'
+            rife_cache.mkdir()
+            upstream = {
+                'rife/LICENSE': b'rife license',
+                'glslang.tar.gz': license_tar('glslang license'),
+                'ncnn.tar.gz': license_tar('ncnn license'),
+            }
+            lock_lines = []
+            for relative, data in upstream.items():
+                checksum = hashlib.sha256(data).hexdigest()
+                (rife_cache / checksum).write_bytes(data)
+                lock_lines.append(f'{checksum} {relative} https://example.invalid/{relative}\n')
+            lock_bytes = ''.join(lock_lines).encode()
+            (repo / 'packaging/rife/sources.lock').write_bytes(lock_bytes)
+
+            subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+            subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(repo), '-c', 'user.name=Test',
+                            '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], check=True)
+            head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+            subprocess.run(['git', '-C', str(repo), 'checkout', '-q', '--detach', head], check=True)
+
+            provider = root / 'rife-provider'
+            (provider / 'licenses').mkdir(parents=True)
+            (provider / 'furami-rife-helper').write_bytes(
+                b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\0\x3e\0' + bytes(44))
+            (provider / 'sources.lock').write_bytes(lock_bytes)
+            for label, text in (('furami', 'furami license'), ('glslang', 'glslang license'),
+                                ('ncnn', 'ncnn license'), ('rife-ncnn-vulkan', 'rife license')):
+                (provider / 'licenses' / f'{label}.txt').write_bytes(text.encode())
+
+            with patch.object(rife, 'REPO', repo), patch.object(rife, 'RECIPE', repo / 'packaging/rife'):
+                rife.write_provider_manifest(provider)
+
+            media_dir = root / 'media-provider'
+            media_dir.mkdir()
+            runtime_dir = root / 'runtime-provider'
+            runtime_dir.mkdir()
+            (repo / 'packaging/appimage-runtime').mkdir(parents=True)
+            (repo / 'packaging/appimage-runtime/runtime.lock.json').write_bytes(b'{}')
+            runtime_lock_sha = hashlib.sha256(b'{}').hexdigest()
+            (runtime_dir / 'manifest.json').write_text(json.dumps({
+                'lock_sha256': runtime_lock_sha, 'files_sha256': {}}))
+
+            fake_app = SimpleNamespace(
+                verify_media=lambda media, st: None,
+                build_rife_helper=lambda *a, **kw: (_ for _ in ()).throw(AssertionError('must not rebuild RIFE')),
+            )
+            fake_stage = SimpleNamespace(digest=lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest())
+            fake_audit = SimpleNamespace(audit=lambda image, prov, out: {'component_registry': {}})
+            fake_sources = SimpleNamespace(
+                obtain=lambda entry, cache, req: None,
+                dump=lambda path, obj: Path(path).write_text(json.dumps(obj, sort_keys=True) + '\n'),
+            )
+
+            def fake_module(path, name):
+                if path.name == 'build-app.py':
+                    return fake_app
+                if path.name == 'stage.py':
+                    return fake_stage
+                if path.name == 'audit.py':
+                    return fake_audit
+                if path.name == 'sources.py':
+                    return fake_sources
+                if path.name == 'rife_asset.py':
+                    return rife
+                raise AssertionError('unexpected module: ' + str(path))
+
+            # Tampered provider fails upfront before creating output directory.
+            bad_out = root / 'bad-out'
+            bad_args = SimpleNamespace(
+                output=bad_out, version='1.0.0', candidate_commit=head, jobs=2,
+                media_output=media_dir, runtime_build=runtime_dir, rife_build=provider,
+                source_cache=root / 'app-cache', media_source_cache=root / 'media-cache',
+                runtime_source_cache=root / 'rt-cache', rife_source_cache=rife_cache,
+                compliance_cache=root / 'comp-cache', tool_cache=root / 'tool-cache',
+                acquire_sources=False,
+            )
+            real_run = subprocess.run
+
+            def forbid_build_run(cmd, **kw):
+                if cmd and cmd[0] == 'git':
+                    return real_run(cmd, **kw)
+                raise AssertionError('must not run: ' + str(cmd))
+
+            helper_bytes = (provider / 'furami-rife-helper').read_bytes()
+            (provider / 'furami-rife-helper').write_bytes(helper_bytes[:-1] + b'\xff')
+            with patch.object(builder, 'REPO', repo), \
+                    patch.object(rife, 'REPO', repo), \
+                    patch.object(rife, 'RECIPE', repo / 'packaging/rife'), \
+                    patch.object(builder, 'module', side_effect=fake_module), \
+                    patch.object(builder.shutil, 'which', return_value='/usr/bin/fake'), \
+                    patch.object(builder.subprocess, 'run', side_effect=forbid_build_run):
+                with self.assertRaisesRegex(ValueError, 'artifact mismatch: furami-rife-helper'):
+                    builder.build(bad_args)
+            self.assertFalse(bad_out.exists())
+            (provider / 'furami-rife-helper').write_bytes(helper_bytes)
+
+            # Valid provider skips build_rife_helper, emits trust.json + materials, passes --rife-helper-trust.
+            good_out = root / 'good-out'
+            good_args = SimpleNamespace(**{**bad_args.__dict__, 'output': good_out})
+            commands = []
+
+            def capture_build_run(cmd, **kw):
+                if cmd and cmd[0] == 'git':
+                    return real_run(cmd, **kw)
+                commands.append(cmd)
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(builder, 'REPO', repo), \
+                    patch.object(builder, 'HERE', repo / 'packaging/appimage'), \
+                    patch.object(rife, 'REPO', repo), \
+                    patch.object(rife, 'RECIPE', repo / 'packaging/rife'), \
+                    patch.object(builder, 'module', side_effect=fake_module), \
+                    patch.object(builder.shutil, 'which', return_value='/usr/bin/fake'), \
+                    patch.object(builder.subprocess, 'run', side_effect=capture_build_run), \
+                    patch.object(builder, 'finalize', return_value=good_out / 'release') as mocked_finalize:
+                result = builder.build(good_args)
+            self.assertEqual(result, good_out / 'release')
+            self.assertTrue((good_out / 'rife/trust.json').is_file())
+            self.assertTrue((good_out / 'rife' / rife.MATERIALS).is_file())
+            app_cmd = next(cmd for cmd in commands if Path(cmd[1]).name == 'build-app.py')
+            self.assertIn('--rife-helper-trust', app_cmd)
+            self.assertIn(str(good_out / 'rife/trust.json'), app_cmd)
+            provenance = mocked_finalize.call_args.args[1]
+            self.assertEqual(provenance['rife_helper']['binary'], str(provider / 'furami-rife-helper'))
+            self.assertEqual(provenance['source_caches']['rife'], str(rife_cache))
+
 
 class ReassemblyIsolationTests(unittest.TestCase):
     def test_overlapping_or_existing_output_refuses_without_running_commands(self):

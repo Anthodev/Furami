@@ -30,14 +30,16 @@ python3 packaging/appimage/build.py \
   --output /absolute/new-output \
   --media-output /absolute/media-build \
   --runtime-build /absolute/runtime-build \
+  --rife-build /absolute/rife-provider \
   --source-cache /absolute/app-input-cache \
   --media-source-cache /absolute/media-input-cache \
   --runtime-source-cache /absolute/runtime-input-cache \
+  --rife-source-cache /absolute/rife-input-cache \
   --tool-cache /absolute/appimagetool-cache \
   --jobs 2
 ```
 
-Media input is a build root containing `manifest.json`, `prefix/` and the locked APT receipts, not just a prefix. Runtime input is a build root containing `manifest.json`, `runtime-x86_64`, notices and relink materials, not just a binary. Every declared input artifact is checked against its frozen lock/receipt. Modified-libfuse demonstration outputs are rejected as canonical providers.
+Media input is a build root containing `manifest.json`, `prefix/` and the locked APT receipts, not just a prefix. Runtime input is a build root containing `manifest.json`, `runtime-x86_64`, notices and relink materials, not just a binary. RIFE input (`--rife-build`, valid only with `--candidate-commit`) is a provider directory containing `manifest.json`, `furami-rife-helper`, `sources.lock` and `licenses/*.txt`; every input and output hash is checked against the current checkout before reuse. Every declared input artifact is checked against its frozen lock/receipt. Modified-libfuse demonstration outputs are rejected as canonical providers.
 
 `--acquire-sources` explicitly requests missing checked source/relink inputs. Omit it for the local smoke image: unavailable large source inputs are recorded, not silently downloaded. Cold CI release builds use it. `--compliance-cache` controls the corresponding-source cache; `--source-cache` controls pinned Rust/Cargo crate inputs. Download cache entries are rechecked before reuse.
 

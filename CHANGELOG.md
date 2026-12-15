@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-15
+
+### Fixes
+
+- fix(media): allow GPU selection for RIFE frame generation ([a472b949](https://github.com/Anthodev/furami/commit/a472b94966f3cbd4a918aff12c39d5d3207676ea)). Choose a Vulkan GPU instead of being blocked from enabling frame generation when multiple adapters are detected.
+
+Full changelog: [v2.3.0...v2.3.1](https://github.com/Anthodev/furami/compare/v2.3.0...v2.3.1)
+
 ## [2.3.0] - 2026-12-15
 
 ### Features

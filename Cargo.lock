@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "furami"
-version = "2.3.1"
+version = "2.3.2"
 dependencies = [
  "ash",
  "async-io",

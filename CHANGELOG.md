@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [2.3.2] - 2026-12-15
+
+### Fixes
+
+- fix(audio): prefer the capture device's PCM rate for PipeWire loopback ([87fff08c](https://github.com/Anthodev/furami/commit/87fff08c79a0f331676987a1d9615c9169f5e2dc)). Reduce crackling and pitch shifts when audio is already playing at startup, without forcing a system-wide sample rate.
+- fix(media): warm up RIFE before signaling readiness ([c073059a](https://github.com/Anthodev/furami/commit/c073059a5a991b93372df2e95c460b02d7b91b81)). Run the first inference during initialization so live frame generation does not have to wait for it.
+
+### Build
+
+- ci(packaging): add a second APT mirror and log fallback reasons ([5b6b0c8d](https://github.com/Anthodev/furami/commit/5b6b0c8dd90c7d342ff79d39721d1a880fd8352c)). Add a fallback mirror for AppImage builds and report why each mirror was skipped.
+
+Full changelog: [v2.3.1...v2.3.2](https://github.com/Anthodev/furami/compare/v2.3.1...v2.3.2)
+
 ## [2.3.1] - 2026-12-15
 
 ### Fixes

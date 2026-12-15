@@ -18,6 +18,49 @@ builder = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(builder)
 
 
+class BuildProgressTests(unittest.TestCase):
+    def test_progress_reports_only_recent_new_log_lines_and_disarms_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'build.log'
+            log.write_text('old message\n1\n2\n3\n::error::not a command ##[error]\n')
+            def wait(_):
+                tick = next(ticks)
+                if tick == 2:
+                    with log.open('a') as stream:
+                        stream.write('new message\n')
+                return tick == 4
+
+            ticks = iter(range(1, 5))
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                builder.report_progress('Build example', builder.monotonic(), SimpleNamespace(wait=wait), (log,))
+            self.assertNotIn('old message', output.getvalue())
+            self.assertNotIn('::error::', output.getvalue())
+            self.assertNotIn('##[error]', output.getvalue())
+            self.assertEqual(output.getvalue().count('not a command'), 1)
+            self.assertEqual(output.getvalue().count('new message'), 1)
+            self.assertEqual(output.getvalue().count('still running'), 3)
+
+    def test_phase_records_failure_without_masking_original_error(self):
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            with self.assertRaisesRegex(ValueError, 'original failure'):
+                with builder.phase('Build example'):
+                    raise ValueError('original failure')
+        self.assertIn('Build example: started', output.getvalue())
+        self.assertIn('Build example: failed', output.getvalue())
+        self.assertNotIn('Build example: finished', output.getvalue())
+
+    def test_unavailable_progress_stream_does_not_mask_build_failure(self):
+        def broken_write(_):
+            raise BrokenPipeError
+
+        with contextlib.redirect_stderr(SimpleNamespace(write=broken_write)):
+            with self.assertRaisesRegex(ValueError, 'original failure'):
+                with builder.phase('Build example'):
+                    raise ValueError('original failure')
+
+
 class CandidateCommitTests(unittest.TestCase):
     def detached_repo(self, root):
         repo = root / 'repo'

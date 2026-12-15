@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build one frozen x86_64 AppImage and emit independently audited release assets."""
 import argparse
+from contextlib import contextmanager
 import importlib.util
 import hashlib
 import json
@@ -10,11 +11,62 @@ import re
 import shutil
 import subprocess
 import sys
+from threading import Event, Thread
+from time import monotonic
 import tomllib
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 MAX_LOG_BYTES = 8 * 1024 * 1024
+
+def progress_message(message):
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def report_progress(name, started, stop, logs):
+    previous = {}
+    while not stop.wait(30):
+        progress_message(f'[appimage] {name}: still running ({monotonic() - started:.1f}s)')
+        for log in logs:
+            try:
+                with log.open('rb') as stream:
+                    size = stream.seek(0, os.SEEK_END)
+                    offset = previous.get(log, 0)
+                    if offset == size:
+                        continue
+                    stream.seek(max(0, size - 4096, offset if offset < size else 0))
+                    tail = stream.read(size - stream.tell()).decode('utf-8', errors='replace')
+            except OSError:
+                continue
+            previous[log] = size
+            for line in tail.splitlines()[-4:]:
+                # Do not let subprocess data become a GitHub Actions command.
+                text = ''.join(c for c in line if c.isprintable())[:500]
+                text = text.replace('::', ': :').replace('##[', '# #[')
+                progress_message(f'[appimage:{log.name}] {text}')
+
+
+@contextmanager
+def phase(name, *logs):
+    started = monotonic()
+    progress_message(f'[appimage] {name}: started')
+    stop = Event()
+    reporter = None
+    if os.environ.get('FURAMI_BUILD_PROGRESS') == '1':
+        reporter = Thread(target=report_progress, args=(name, started, stop, logs), daemon=True)
+        reporter.start()
+    result = 'failed'
+    try:
+        yield
+        result = 'finished'
+    finally:
+        if reporter is not None:
+            stop.set()
+            reporter.join()
+        progress_message(f'[appimage] {name}: {result} ({monotonic() - started:.1f}s)')
 
 
 def module(path, name):
@@ -151,7 +203,8 @@ def build(args):
     rife_build = checked_path(rife_build_arg, 'RIFE helper provider') if rife_build_arg else None
     # Reject stale providers before spending resources on app compilation.
     if args.media_output:
-        app_recipe.verify_media(media, stack)
+        with phase('Verify cached media provider'):
+            app_recipe.verify_media(media, stack)
     if args.runtime_build:
         receipt = json.loads((runtime / 'manifest.json').read_text())
         if receipt.get('lock_sha256') != stage_recipe.digest(REPO / 'packaging/appimage-runtime/runtime.lock.json'):
@@ -166,13 +219,16 @@ def build(args):
         rife_recipe.verify_provider(rife_build)
     out.mkdir(parents=True)
     if not args.media_output:
-        subprocess.run([sys.executable, str(REPO / 'packaging/media/build.py'), str(media), '--source-cache', str(caches['media'])], check=True)
+        with phase('Build media provider', media / 'build.log'):
+            subprocess.run([sys.executable, str(REPO / 'packaging/media/build.py'), str(media), '--source-cache', str(caches['media'])], check=True)
     if not args.runtime_build:
-        subprocess.run([sys.executable, str(REPO / 'packaging/appimage-runtime/build.py'), str(runtime), '--source-cache', str(caches['runtime'])], check=True)
+        with phase('Build runtime provider', runtime / 'build.log'):
+            subprocess.run([sys.executable, str(REPO / 'packaging/appimage-runtime/build.py'), str(runtime), '--source-cache', str(caches['runtime'])], check=True)
     # Core source archives required for actual notices, reverified on every read.
-    for name in ('mpv', 'libplacebo', 'ffmpeg'):
-        entry = stack['sources'][name]
-        sources_recipe.obtain(entry, caches['media'], True)
+    with phase('Acquire media notice sources'):
+        for name in ('mpv', 'libplacebo', 'ffmpeg'):
+            entry = stack['sources'][name]
+            sources_recipe.obtain(entry, caches['media'], True)
     app = out / 'app'
     app_command = [sys.executable, str(HERE / 'build-app.py'), '--media-output', str(media),
                    '--output', str(app), '--source-cache', str(caches['app'])]
@@ -181,22 +237,26 @@ def build(args):
         rife = rife_recipe
         rife_cache = caches['rife']
         if rife_build is not None:
-            rife.ensure_sources(rife_cache)
-            (out / 'rife').mkdir(parents=True)
+            with phase('Acquire sources for cached RIFE provider'):
+                rife.ensure_sources(rife_cache)
+                (out / 'rife').mkdir(parents=True)
             provider = rife_build
         else:
-            provider = app_recipe.build_rife_helper(media, out / 'rife', caches['app'], rife_cache, stack)
-            rife.write_provider_manifest(provider)
+            with phase('Build RIFE helper provider', out / 'rife/build.log'):
+                provider = app_recipe.build_rife_helper(media, out / 'rife', caches['app'], rife_cache, stack)
+                rife.write_provider_manifest(provider)
         binary = provider / 'furami-rife-helper'
         trust = rife.identity(binary, version)
         materials = out / 'rife' / rife.MATERIALS
-        rife.create_materials(materials, provider, rife_cache, stack['source_date_epoch'])
+        with phase('Archive RIFE helper sources'):
+            rife.create_materials(materials, provider, rife_cache, stack['source_date_epoch'])
         trust_path = out / 'rife' / 'trust.json'
         sources_recipe.dump(trust_path, trust)
         helper = {'binary': str(binary), 'materials': str(materials), 'trust': trust,
                   'materials_sha256': stage_recipe.digest(materials)}
         app_command += ['--rife-helper-trust', str(trust_path)]
-    subprocess.run(app_command, check=True)
+    with phase('Build Furami application', app / 'first/build.log', app / 'first/evidence/cargo-build.log'):
+        subprocess.run(app_command, check=True)
     stage = out / 'stage'
     provenance = {'schema': 1, 'media': str(media), 'app': str(app), 'runtime': str(runtime), 'stage': str(stage),
                   'version': version, 'source_caches': {key: str(value) for key, value in caches.items()},
@@ -206,13 +266,16 @@ def build(args):
     if helper:
         provenance['rife_helper'] = helper
     sources_recipe.dump(out / 'provenance.json', provenance)
-    subprocess.run([sys.executable, str(HERE / 'stage.py'), '--media-output', str(media), '--app-build', str(app),
-                    '--runtime-build', str(runtime), '--media-source-cache', str(caches['media']), '--output', str(stage),
-                    '--tool-cache', str(caches['tool']), '--version', version], check=True)
+    with phase('Assemble AppImage', stage / 'ubuntu-apt.log'):
+        subprocess.run([sys.executable, str(HERE / 'stage.py'), '--media-output', str(media), '--app-build', str(app),
+                        '--runtime-build', str(runtime), '--media-source-cache', str(caches['media']), '--output', str(stage),
+                        '--tool-cache', str(caches['tool']), '--version', version], check=True)
     image = stage / f'Furami-v{version}-Linux-x64.AppImage'
     audited = out / 'audit'
-    audited_result = audit_recipe.audit(image, provenance, audited)
-    return finalize(out, provenance, audited_result, image, caches, args.acquire_sources)
+    with phase('Audit AppImage'):
+        audited_result = audit_recipe.audit(image, provenance, audited)
+    with phase('Acquire compliance materials and finalize release assets'):
+        return finalize(out, provenance, audited_result, image, caches, args.acquire_sources)
 
 
 def finalize(out, provenance, audited_result, image, caches, acquire_sources):

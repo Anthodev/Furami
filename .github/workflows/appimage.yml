@@ -203,6 +203,11 @@ jobs:
           key: furami-rife-provider-v1-${{ hashFiles('packaging/rife/**', 'packaging/media/stack.lock.json', 'packaging/media/build-apt-closure.json', 'packaging/appimage/app-container-build.sh', 'packaging/appimage/rife_asset.py', 'LICENSE') }}
 
       - name: Build helper and AppImage from frozen recipes
+        env:
+          FURAMI_BUILD_PROGRESS: '1'
+          MEDIA_EXACT_CACHE_HIT: ${{ steps.cache-media-provider.outputs.cache-hit }}
+          RUNTIME_EXACT_CACHE_HIT: ${{ steps.cache-runtime-provider.outputs.cache-hit }}
+          RIFE_EXACT_CACHE_HIT: ${{ steps.cache-rife-provider.outputs.cache-hit }}
         run: |
           cache_root="$RUNNER_TEMP/furami-cache"
           mkdir -p \
@@ -245,17 +250,24 @@ jobs:
               reuse_rife=true
             fi
           fi
-          python3 "packaging/appimage/$builder" "${args[@]}"
+          printf 'AppImage builder: %s\n' "$builder"
+          printf 'Media provider: exact cache hit=%s, reuse=%s\n' "${MEDIA_EXACT_CACHE_HIT:-none}" "$reuse_media"
+          printf 'Runtime provider: exact cache hit=%s, reuse=%s\n' "${RUNTIME_EXACT_CACHE_HIT:-none}" "$reuse_runtime"
+          printf 'RIFE provider: exact cache hit=%s, reuse=%s\n' "${RIFE_EXACT_CACHE_HIT:-none}" "$reuse_rife"
+          python3 -u "packaging/appimage/$builder" "${args[@]}"
           if [ "$VERIFY_REPRODUCIBILITY" != "true" ]; then
             if [ "$reuse_media" = "false" ]; then
+              echo 'Preparing media provider for cache upload'
               rm -rf "$cache_root/media-provider"
               cp -a "$RUNNER_TEMP/appimage-out/media" "$cache_root/media-provider"
             fi
             if [ "$reuse_runtime" = "false" ]; then
+              echo 'Preparing runtime provider for cache upload'
               rm -rf "$cache_root/runtime-provider"
               cp -a "$RUNNER_TEMP/appimage-out/runtime" "$cache_root/runtime-provider"
             fi
             if [ "$reuse_rife" = "false" ]; then
+              echo 'Preparing RIFE provider for cache upload'
               rm -rf "$cache_root/rife-provider"
               cp -a "$RUNNER_TEMP/appimage-out/rife/rife/provider" "$cache_root/rife-provider"
             fi

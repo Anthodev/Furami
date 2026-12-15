@@ -103,7 +103,23 @@ def compare_deliverables(first, second):
     return left
 
 
-def build(output, cache):
+def prepare_apt_deb_cache(path, *other_paths):
+    if (not path.is_absolute() or ":" in str(path) or ".." in path.parts
+            or any(part.is_symlink() for part in (path, *path.parents))):
+        raise ValueError("APT deb cache must be absolute, mount-safe and contain no symlinks")
+    path = path.resolve()
+    checkout = LOCK_PATH.resolve().parents[2]
+    for other in (checkout, *other_paths):
+        other = other.resolve()
+        if path.is_relative_to(other) or other.is_relative_to(path):
+            raise ValueError("APT deb cache must be disjoint from checkout, outputs and other caches")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return path
+
+
+def build(output, cache, apt_deb_cache=None):
+    if apt_deb_cache is not None:
+        apt_deb_cache = prepare_apt_deb_cache(apt_deb_cache, output, cache)
     lock_bytes = LOCK_PATH.read_bytes()
     lock = json.loads(lock_bytes)
     check_lock(lock)
@@ -111,7 +127,7 @@ def build(output, cache):
     lock_sha256 = hashlib.sha256(lock_bytes).hexdigest()
     recipes = {name: sha256(LOCK_PATH.parent / name) for name in
                ("build.py", "container-build.sh", "build-device-check.sh",
-                "build-apt-closure.json", "source-patches.py")}
+                "build-apt-closure.json", "source-patches.py", "apt-archives.sh")}
     closure = LOCK_PATH.parent / lock["apt_closure"]["file"]
     if sha256(closure) != lock["apt_closure"]["sha256"]:
         raise ValueError("APT closure file SHA256 differs from stack lock")
@@ -137,8 +153,10 @@ def build(output, cache):
                "--env", f"APT_CLOSURE_SHA256={lock['apt_closure']['sha256']}",
                "--env", f"APT_INSTALLED_SHA256={lock['apt_closure']['installed_sha256']}",
                "--env", f"APT_DEBS_SHA256={lock['apt_closure']['downloaded_debs_sha256']}",
-               "--env", f"FURAMI_BUILD_JOBS={os.environ.get('FURAMI_BUILD_JOBS', '2')}",
-               lock["container"], "bash", "packaging/media/container-build.sh"]
+               "--env", f"FURAMI_BUILD_JOBS={os.environ.get('FURAMI_BUILD_JOBS', '2')}"]
+    if apt_deb_cache is not None:
+        command += ["--volume", f"{apt_deb_cache}:/apt-deb-cache"]
+    command += [lock["container"], "bash", "packaging/media/container-build.sh"]
     with (output / "build.log").open("w") as transcript:
         result = subprocess.run(command, stdout=transcript, stderr=subprocess.STDOUT, check=False)
     if result.returncode:
@@ -163,8 +181,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="new output directory; prefix and configuration records written here")
     parser.add_argument("--source-cache", type=Path, help="optional shared verified download cache")
+    parser.add_argument("--apt-deb-cache", type=Path, help="dedicated absolute APT archive cache directory")
     args = parser.parse_args()
     try:
-        build(args.output.resolve(), (args.source_cache or args.output / "sources").resolve())
+        build(args.output.resolve(), (args.source_cache or args.output / "sources").resolve(), args.apt_deb_cache)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

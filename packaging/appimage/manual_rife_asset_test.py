@@ -40,6 +40,7 @@ class RifeAssetTests(unittest.TestCase):
         (root / 'packaging/appimage/app-container-build.sh').write_bytes(b'#!/bin/sh\n')
         (root / 'packaging/media').mkdir(parents=True)
         (root / 'packaging/media/stack.lock.json').write_bytes(b'{}\n')
+        (root / 'packaging/media/apt-archives.sh').write_bytes(b'#!/bin/bash\n')
         (root / 'packaging/media/build-apt-closure.json').write_bytes(b'{}\n')
         cache = root / 'cache'
         cache.mkdir()
@@ -84,6 +85,7 @@ class RifeAssetTests(unittest.TestCase):
                     'furami/LICENSE',
                     'furami/packaging/appimage/app-container-build.sh',
                     'furami/packaging/media/stack.lock.json',
+                    'furami/packaging/media/apt-archives.sh',
                     'furami/packaging/media/build-apt-closure.json',
                 })
                 self.assertEqual(set(rife.local_inputs()), expected)

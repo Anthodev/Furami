@@ -169,6 +169,7 @@ class CandidateCommitTests(unittest.TestCase):
             }
             (repo / 'packaging/media/stack.lock.json').write_text(json.dumps(stack))
             (repo / 'packaging/media/build-apt-closure.json').write_text('{}\n')
+            (repo / 'packaging/media/apt-archives.sh').write_text('#!/bin/bash\n')
             for relative in rife.RECIPE_FILES:
                 if relative != 'sources.lock':
                     (repo / 'packaging/rife' / relative).write_bytes(('recipe ' + relative).encode())

@@ -26,11 +26,10 @@ HEX = re.compile(r"[0-9a-f]{64}\Z")
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 RUST_VERSION = "1.100.1"
 RUST_TARGET = "x86_64-unknown-linux-gnu"
-PATCH_SPEC = importlib.util.spec_from_file_location("furami_app_media_patches", STACK_LOCK.with_name("source-patches.py"))
-source_patches = importlib.util.module_from_spec(PATCH_SPEC)
-PATCH_SPEC.loader.exec_module(source_patches)
-
-
+MEDIA_BUILD_SPEC = importlib.util.spec_from_file_location("furami_app_media_build", STACK_LOCK.with_name("build.py"))
+media_build = importlib.util.module_from_spec(MEDIA_BUILD_SPEC)
+MEDIA_BUILD_SPEC.loader.exec_module(media_build)
+source_patches = media_build.source_patches
 def sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -362,7 +361,7 @@ def input_hashes():
               REPOSITORY / "assets/logo.svg",
               *sorted((REPOSITORY / "assets/icons").rglob("*")),
               HERE / "build-app.py", HERE / "app-container-build.sh",
-              STACK_LOCK.with_name("source-patches.py"),
+              STACK_LOCK.with_name("source-patches.py"), STACK_LOCK.with_name("apt-archives.sh"),
               *(STACK_LOCK.parent / relative for relative in patches),
               *sorted((REPOSITORY / "src").rglob("*"))]
     if any(path.is_symlink() for path in inputs):
@@ -456,13 +455,17 @@ def container_command(media, cache, stack, workspace, build):
             "--env", f"FURAMI_BUILD_JOBS={os.environ.get('FURAMI_BUILD_JOBS', '2')}"]
 
 
-def build_rife_helper(media, build, ca_cache, rife_cache, stack):
+def build_rife_helper(media, build, ca_cache, rife_cache, stack, apt_deb_cache=None):
+    if apt_deb_cache is not None:
+        apt_deb_cache = media_build.prepare_apt_deb_cache(apt_deb_cache, media, build, ca_cache, rife_cache)
     build.mkdir(parents=True)
     (build / "evidence").mkdir(parents=True, exist_ok=True)
     rife_cache.mkdir(parents=True, exist_ok=True)
     ca_cache.mkdir(parents=True, exist_ok=True)
     obtain(stack["sources"]["ca_certificates"], ca_cache)
     command = container_command(media, ca_cache, stack, REPOSITORY, build)
+    if apt_deb_cache is not None:
+        command += ["--volume", f"{apt_deb_cache}:/apt-deb-cache"]
     command += ["--volume", f"{rife_cache}:/rife-sources", stack["container"],
                 "bash", "packaging/appimage/app-container-build.sh", "rife-helper"]
     log_path = build / "build.log"
@@ -474,7 +477,7 @@ def build_rife_helper(media, build, ca_cache, rife_cache, stack):
     return build / "rife/provider"
 
 
-def run_build(media, output, cache, stack, label, inputs, rife_helper=None):
+def run_build(media, output, cache, stack, label, inputs, rife_helper=None, apt_deb_cache=None):
     build = output / label
     build.mkdir()
     workspace = output / f"{label}-workspace"
@@ -488,9 +491,13 @@ def run_build(media, output, cache, stack, label, inputs, rife_helper=None):
     if rife_helper:
         for field in ("url", "bytes", "sha256"):
             command += ["--env", f"FURAMI_RIFE_HELPER_{field.upper()}={rife_helper[field]}"]
-    command += [stack["container"], "bash", "packaging/appimage/app-container-build.sh"]
+    invocation = [stack["container"], "bash", "packaging/appimage/app-container-build.sh"]
     log_path = build / "build.log"
-    receipt = {"schema": 1, "command": command}
+    receipt = {"schema": 1, "command": command + invocation}
+    if apt_deb_cache is not None:
+        command += ["--volume", f"{apt_deb_cache}:/apt-deb-cache"]
+        receipt["apt_deb_cache_mount"] = "/apt-deb-cache"
+    command += invocation
     (evidence / "container-command.json").write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     with log_path.open("w") as log:
         result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
@@ -504,7 +511,9 @@ def run_build(media, output, cache, stack, label, inputs, rife_helper=None):
     return binary
 
 
-def build_app(media, output, cache, rife_helper=None):
+def build_app(media, output, cache, rife_helper=None, apt_deb_cache=None):
+    if apt_deb_cache is not None:
+        apt_deb_cache = media_build.prepare_apt_deb_cache(apt_deb_cache, media, output, cache)
     app_lock = json.loads(APP_LOCK.read_text())
     stack = json.loads(STACK_LOCK.read_text())
     if (app_lock.get("schema") != 1 or app_lock.get("rust_version") != RUST_VERSION
@@ -548,7 +557,7 @@ def build_app(media, output, cache, rife_helper=None):
         receipt["rife_helper"] = rife_helper
     snapshot_inputs(output, before)
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
-    first = run_build(media, output, cache, stack, "first", before, rife_helper)
+    first = run_build(media, output, cache, stack, "first", before, rife_helper, apt_deb_cache)
     if before != input_hashes() or media_before != sha256(media / "manifest.json"):
         raise ValueError("source inputs changed during build")
     for relative, expected in before.items():
@@ -629,11 +638,13 @@ if __name__ == "__main__":
     parser.add_argument("--media-output", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source-cache", type=Path)
+    parser.add_argument("--apt-deb-cache", type=Path, help="dedicated absolute APT archive cache directory")
     parser.add_argument("--rife-helper-trust", type=Path)
     args = parser.parse_args()
     try:
         build_app(args.media_output.resolve(), args.output.resolve(),
                   (args.source_cache or args.output / "sources").resolve(),
-                  json.loads(args.rife_helper_trust.read_text()) if args.rife_helper_trust else None)
+                  json.loads(args.rife_helper_trust.read_text()) if args.rife_helper_trust else None,
+                  args.apt_deb_cache)
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(str(error))

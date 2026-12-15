@@ -6,6 +6,9 @@ mkdir -p /build/evidence /build/bin /build/rust /build/vendor /build/cargo-home 
 
 # Reuse media recipe's direct requests; prove exact transitive versions and bytes
 # against same stack.lock.json closure. No separately floating APT dependencies.
+source /workspace/packaging/media/apt-archives.sh
+furami_apt_check_package_receipt /out/apt-direct-packages.txt
+mapfile -t packages < <(furami_apt_packages)
 mkdir -p /tmp/noble-ca
 printf '%s  %s\n' "$CA_CERT_SHA256" /sources/ca-certificates.deb |
   sha256sum --check --status || { echo 'verified CA archive checksum mismatch' >&2; exit 1; }
@@ -22,16 +25,14 @@ Components: main universe
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
 apt-get update -o APT::Update::Error-Mode=any
-mapfile -t packages < /out/apt-direct-packages.txt
-(( ${#packages[@]} > 0 ))
-apt-get install --yes --no-install-recommends --download-only "${packages[@]}"
+furami_apt_download "${packages[@]}"
 find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -type f -print0 |
   sort -z | xargs -0 -r sha256sum > /build/evidence/apt-debs.sha256
-apt-get install --yes --no-install-recommends "${packages[@]}"
+printf '%s  %s\n' "$APT_DEBS_SHA256" /build/evidence/apt-debs.sha256 | sha256sum --check --status
+apt-get install --yes --no-install-recommends --no-download -- "${packages[@]}"
 dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > /build/evidence/apt-installed.tsv
 printf '%s  %s\n' "$APT_CLOSURE_SHA256" /workspace/packaging/media/build-apt-closure.json | sha256sum --check --status
 printf '%s  %s\n' "$APT_INSTALLED_SHA256" /build/evidence/apt-installed.tsv | sha256sum --check --status
-printf '%s  %s\n' "$APT_DEBS_SHA256" /build/evidence/apt-debs.sha256 | sha256sum --check --status
 
 if [[ "${1:-}" == rife-helper ]]; then
   export CURL_CA_BUNDLE=/tmp/noble-ca/bundle.pem

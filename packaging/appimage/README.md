@@ -43,6 +43,8 @@ Media input is a build root containing `manifest.json`, `prefix/` and the locked
 
 `--acquire-sources` explicitly requests missing checked source/relink inputs. Omit it for the local smoke image: unavailable large source inputs are recorded, not silently downloaded. Cold CI release builds use it. `--compliance-cache` controls the corresponding-source cache; `--source-cache` controls pinned Rust/Cargo crate inputs. Download cache entries are rechecked before reuse.
 
+Single-build AppImage CI also shares a separate Avrea cache for the locked Ubuntu `.deb` files across the media, RIFE, application and staging containers. APT still resolves packages against the signed, pinned Ubuntu snapshot. The build compares that plan with the locked SHA-256 receipt and rechecks every archive before installation. It can fetch the exact archive from kernel.org and falls back to the snapshot when the mirror cannot supply it; a wrong digest is fatal. The mirror supplies bytes, not package metadata or versions. The two-build reproducibility job does not restore this cache.
+
 Compilation mounts an allowlist-only copy of the immutable application snapshot at `/workspace` read-only and writes generated artifacts separately under `/build`. The host checkout is not mounted and ignored developer artifacts are never imported.
 
 Each fresh application build writes `app/build-inputs.json` and `app/source-snapshot/` before compilation. They bind source files, recipes, locked Cargo archives and the media receipt, which are rechecked after compilation. `app/first/evidence/container-command.json` records the build invocation. Diagnostic uploads retain allowlisted JSON and a bounded application build log; they exclude provider binaries and private bootstrap caches.

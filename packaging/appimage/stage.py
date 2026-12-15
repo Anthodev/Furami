@@ -1084,6 +1084,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--tool-cache", type=Path, default=Path.home() / ".cache/furami-qualification")
+    parser.add_argument("--apt-deb-cache", type=Path, help="dedicated absolute APT archive cache directory")
     parser.add_argument("--capture-ubuntu-only", action="store_true",
                         help="record frozen Ubuntu ELF ownership, source and notice facts without building an image")
     parser.add_argument("--in-container", action="store_true", help=argparse.SUPPRESS)
@@ -1095,6 +1096,8 @@ def main():
         raise ValueError("unsafe image version")
     media, app, runtime, out = (p.resolve() for p in (args.media_output, args.app_build, args.runtime_build, args.output))
     if args.in_container:
+        if args.apt_deb_cache is not None:
+            parser.error("--apt-deb-cache is only valid on the host")
         if not args.capture_ubuntu_only:
             if args.runtime_linked_sources is None or not args.runtime_linked_sources.is_absolute():
                 raise ValueError("container staging requires the explicit source-only linked-input mount")
@@ -1107,6 +1110,7 @@ def main():
     lock = json.loads(STACK_LOCK.read_text())
     cache = args.tool_cache.resolve()
     release_mounts = []
+    cache_exclusions = [media, app, runtime, out, cache]
     if not args.capture_ubuntu_only:
         runtime_manifest = json.loads((runtime / "manifest.json").read_text())
         runtime_lock = json.loads((REPO / "packaging/appimage-runtime/runtime.lock.json").read_text())
@@ -1114,11 +1118,16 @@ def main():
         linked_sources = Path(runtime_manifest["linked_source_closure"]["local_cache_path"]).resolve()
         if ":" in str(linked_sources):
             raise ValueError("runtime linked source path must be mount-safe")
+        cache_exclusions.extend((linked_sources, args.media_source_cache))
+    if args.apt_deb_cache is not None:
+        apt_cache = app_build.media_build.prepare_apt_deb_cache(args.apt_deb_cache, *cache_exclusions)
+        release_mounts += ["--volume", f"{apt_cache}:/apt-deb-cache"]
+    if not args.capture_ubuntu_only:
         tool = cached_download(cache, "appimagetool-1.9.1-x86_64.AppImage", TOOL_URL, TOOL_SHA256)
         tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
-        release_mounts = ["--volume", f"{linked_sources}:/runtime-linked-sources:ro",
-                          "--volume", f"{args.media_source_cache.resolve()}:/media-sources:ro",
-                          "--volume", f"{tool}:/tool/appimagetool:ro"]
+        release_mounts += ["--volume", f"{linked_sources}:/runtime-linked-sources:ro",
+                           "--volume", f"{args.media_source_cache.resolve()}:/media-sources:ro",
+                           "--volume", f"{tool}:/tool/appimagetool:ro"]
     ca = lock["sources"]["ca_certificates"]
     trust = cached_download(cache, ca["archive"], ca["url"], ca["sha256"])
     base_origin = base_image_provenance(media_manifest["container"])

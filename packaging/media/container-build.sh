@@ -26,24 +26,15 @@ Components: main universe
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
 apt-get update -o APT::Update::Error-Mode=any
-# The signed package closure and direct package list also feed the AppImage build.
-packages=(
-  ca-certificates curl build-essential binutils nasm python3-py7zr lld cmake ninja-build meson pkg-config python3 python3-jinja2
-  git libvulkan-dev glslang-dev libgl-dev libegl-dev libx11-dev libxext-dev libxrandr-dev
-  libxss-dev libxpresent-dev libxinerama-dev libxcursor-dev libxi-dev libxrender-dev libxcb1-dev libxcb-randr0-dev
-  libxcb-present-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinerama0-dev libxcb-xinput-dev
-  libxcb-xkb-dev libxcb-keysyms1-dev libxcb-util-dev libxcb-image0-dev libxcb-icccm4-dev
-  libxcb-render0-dev libxcb-render-util0-dev libxcb-shape0-dev libxcb-sync-dev
-  libxcb-cursor-dev libxkbcommon-dev libxkbcommon-x11-dev libpulse-dev libasound2-dev
-  libwayland-dev wayland-protocols libdrm-dev libgbm-dev libfontconfig1-dev libfreetype-dev
-  libharfbuzz-dev libass-dev libpcre2-dev libzstd-dev zlib1g-dev libdouble-conversion-dev
-  libglib2.0-dev libdbus-1-dev libx11-xcb-dev libv4l-dev
-)
+source /workspace/packaging/media/apt-archives.sh
+mapfile -t packages < <(furami_apt_packages)
 printf '%s\n' "${packages[@]}" > /out/apt-direct-packages.txt
-apt-get install --yes --no-install-recommends --download-only "${packages[@]}"
+furami_apt_download "${packages[@]}"
 find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -type f -print0 |
   sort -z | xargs -0 -r sha256sum > /out/apt-debs.sha256
-apt-get install --yes --no-install-recommends "${packages[@]}"
+printf '%s  %s\n' "$APT_DEBS_SHA256" /out/apt-debs.sha256 |
+  sha256sum --check --status || { echo 'APT transitive .deb SHA256 closure changed' >&2; exit 1; }
+apt-get install --yes --no-install-recommends --no-download -- "${packages[@]}"
 dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > /out/apt-installed.tsv
 apt-cache policy libvulkan-dev glslang-dev libxss-dev libxpresent-dev > /out/apt-policy.txt
 
@@ -55,8 +46,6 @@ printf '%s  %s\n' "$APT_CLOSURE_SHA256" /workspace/packaging/media/build-apt-clo
   sha256sum --check --status || { echo 'named APT package closure changed' >&2; exit 1; }
 printf '%s  %s\n' "$APT_INSTALLED_SHA256" /out/apt-installed.tsv |
   sha256sum --check --status || { echo 'APT package/version closure changed' >&2; exit 1; }
-printf '%s  %s\n' "$APT_DEBS_SHA256" /out/apt-debs.sha256 |
-  sha256sum --check --status || { echo 'APT transitive .deb SHA256 closure changed' >&2; exit 1; }
 
 # Media sources were SHA256-verified by build.py before read-only mounting.
 mkdir -p "$WORK/ffmpeg" "$WORK/libplacebo/3rdparty/Vulkan-Headers" "$WORK/mpv"

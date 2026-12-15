@@ -68,6 +68,7 @@ def local_inputs():
     files = {'furami/LICENSE': REPO / 'LICENSE',
              'furami/packaging/appimage/app-container-build.sh': REPO / 'packaging/appimage/app-container-build.sh',
              'furami/packaging/media/stack.lock.json': REPO / 'packaging/media/stack.lock.json',
+             'furami/packaging/media/apt-archives.sh': REPO / 'packaging/media/apt-archives.sh',
              'furami/packaging/media/build-apt-closure.json': REPO / 'packaging/media/build-apt-closure.json'}
     for relative in RECIPE_FILES:
         files['furami/packaging/rife/' + relative] = recipe_file(relative)

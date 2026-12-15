@@ -201,6 +201,13 @@ def build(args):
     runtime = checked_path(args.runtime_build, 'runtime provider') if args.runtime_build else out / 'runtime'
     rife_recipe = module(HERE / 'rife_asset.py', 'furami_rife_asset') if candidate_commit is not None else None
     rife_build = checked_path(rife_build_arg, 'RIFE helper provider') if rife_build_arg else None
+    apt_deb_cache = getattr(args, 'apt_deb_cache', None)
+    if apt_deb_cache is not None:
+        roots = [out, media, runtime, *caches.values()]
+        if rife_build is not None:
+            roots.append(rife_build)
+        apt_deb_cache = app_recipe.media_build.prepare_apt_deb_cache(apt_deb_cache, *roots)
+    apt_args = ['--apt-deb-cache', str(apt_deb_cache)] if apt_deb_cache is not None else []
     # Reject stale providers before spending resources on app compilation.
     if args.media_output:
         with phase('Verify cached media provider'):
@@ -220,7 +227,8 @@ def build(args):
     out.mkdir(parents=True)
     if not args.media_output:
         with phase('Build media provider', media / 'build.log'):
-            subprocess.run([sys.executable, str(REPO / 'packaging/media/build.py'), str(media), '--source-cache', str(caches['media'])], check=True)
+            subprocess.run([sys.executable, str(REPO / 'packaging/media/build.py'), str(media),
+                            '--source-cache', str(caches['media']), *apt_args], check=True)
     if not args.runtime_build:
         with phase('Build runtime provider', runtime / 'build.log'):
             subprocess.run([sys.executable, str(REPO / 'packaging/appimage-runtime/build.py'), str(runtime), '--source-cache', str(caches['runtime'])], check=True)
@@ -231,7 +239,7 @@ def build(args):
             sources_recipe.obtain(entry, caches['media'], True)
     app = out / 'app'
     app_command = [sys.executable, str(HERE / 'build-app.py'), '--media-output', str(media),
-                   '--output', str(app), '--source-cache', str(caches['app'])]
+                   '--output', str(app), '--source-cache', str(caches['app']), *apt_args]
     helper = None
     if candidate_commit is not None:
         rife = rife_recipe
@@ -243,7 +251,8 @@ def build(args):
             provider = rife_build
         else:
             with phase('Build RIFE helper provider', out / 'rife/build.log'):
-                provider = app_recipe.build_rife_helper(media, out / 'rife', caches['app'], rife_cache, stack)
+                provider = app_recipe.build_rife_helper(media, out / 'rife', caches['app'], rife_cache, stack,
+                                                        apt_deb_cache=apt_deb_cache)
                 rife.write_provider_manifest(provider)
         binary = provider / 'furami-rife-helper'
         trust = rife.identity(binary, version)
@@ -263,13 +272,15 @@ def build(args):
                   'recipe_sha256': {str(path.relative_to(REPO)): stage_recipe.digest(path)
                                     for path in sorted(HERE.iterdir())
                                     if path.is_file() and path.suffix in ('.py', '.json', '.sh')}}
+    apt_recipe = REPO / 'packaging/media/apt-archives.sh'
+    provenance['recipe_sha256'][str(apt_recipe.relative_to(REPO))] = stage_recipe.digest(apt_recipe)
     if helper:
         provenance['rife_helper'] = helper
     sources_recipe.dump(out / 'provenance.json', provenance)
     with phase('Assemble AppImage', stage / 'ubuntu-apt.log'):
         subprocess.run([sys.executable, str(HERE / 'stage.py'), '--media-output', str(media), '--app-build', str(app),
                         '--runtime-build', str(runtime), '--media-source-cache', str(caches['media']), '--output', str(stage),
-                        '--tool-cache', str(caches['tool']), '--version', version], check=True)
+                        '--tool-cache', str(caches['tool']), '--version', version, *apt_args], check=True)
     image = stage / f'Furami-v{version}-Linux-x64.AppImage'
     audited = out / 'audit'
     with phase('Audit AppImage'):
@@ -514,6 +525,7 @@ if __name__ == '__main__':
     parser.add_argument('--rife-build', type=Path)
     parser.add_argument('--source-cache', type=Path)
     parser.add_argument('--media-source-cache', type=Path)
+    parser.add_argument('--apt-deb-cache', type=Path, help='dedicated absolute APT archive cache directory')
     parser.add_argument('--runtime-source-cache', type=Path)
     parser.add_argument('--rife-source-cache', type=Path)
     parser.add_argument('--compliance-cache', type=Path)
@@ -528,6 +540,8 @@ if __name__ == '__main__':
                 parser.error('--candidate-commit is only valid for a fresh build')
             if args.rife_build is not None:
                 parser.error('--rife-build is only valid for a fresh build')
+            if args.apt_deb_cache is not None:
+                parser.error('--apt-deb-cache is only valid for a fresh build')
             reassemble(args.reassemble_from, args.output, args.acquire_sources)
         else:
             build(args)

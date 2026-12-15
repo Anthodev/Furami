@@ -6,6 +6,9 @@ if [[ $# -gt 1 || ($# -eq 1 && $1 != --capture-ubuntu-only) ]]; then
   exit 2
 fi
 export DEBIAN_FRONTEND=noninteractive TZ=UTC LC_ALL=C.UTF-8
+source /workspace/packaging/media/apt-archives.sh
+furami_apt_check_package_receipt /media/apt-direct-packages.txt
+mapfile -t packages < <(furami_apt_packages)
 mkdir -p /tmp/furami-ca
 printf '%s  %s\n' "$CA_SHA256" /bootstrap-ca.deb | sha256sum --check --status
 dpkg-deb -x /bootstrap-ca.deb /tmp/furami-ca
@@ -21,14 +24,12 @@ Components: main universe
 Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
 apt-get update -o APT::Update::Error-Mode=any
-mapfile -t packages < /media/apt-direct-packages.txt
-[[ ${#packages[@]} -gt 0 ]]
-apt-get install --yes --no-install-recommends --download-only "${packages[@]}"
+furami_apt_download "${packages[@]}"
 find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -type f -print0 |
   sort -z | xargs -0 -r sha256sum > /tmp/stage-apt-debs.sha256
 printf '%s  %s\n' "$APT_DEBS_SHA256" /tmp/stage-apt-debs.sha256 | sha256sum --check --status
 cmp /tmp/stage-apt-debs.sha256 /media/apt-debs.sha256
-apt-get install --yes --no-install-recommends "${packages[@]}"
+apt-get install --yes --no-install-recommends --no-download -- "${packages[@]}"
 dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\n' | sort > /tmp/stage-apt-installed.tsv
 printf '%s  %s\n' "$APT_INSTALLED_SHA256" /tmp/stage-apt-installed.tsv | sha256sum --check --status
 cmp /tmp/stage-apt-installed.tsv /media/apt-installed.tsv

@@ -46,18 +46,41 @@ _furami_apt_copy_verified() {
         _furami_apt_verify_file "$target" "$size" "$hash"
 }
 
-_furami_apt_fetch_mirror() {
-    local helper=$1 url=$2 output=$3 size=$4 result
-    # Let the helper report transport status separately from our byte checks.
-    if timeout --kill-after=2s 12s "$helper" -o Acquire::Retries=0 \
-        -o Acquire::https::Timeout=8 -o Acquire::https::AllowRedirect=false \
-        download-file "$url" "$output" >/dev/null 2>&1; then
+_furami_apt_fetch_mirror() (
+    local helper=$1 url=$2 output=$3 size=$4 result reason
+    set -o pipefail
+    # Authorization errors and unknown helper failures are not mirror misses.
+    if reason=$(
+        if timeout --kill-after=2s 12s "$helper" -o Acquire::Retries=0 \
+            -o Acquire::https::Timeout=8 -o Acquire::https::AllowRedirect=false \
+            download-file "$url" "$output" 2>&1 | awk -v url="$url" '
+                index($0, "E: Failed to fetch " url " ") == 1 {
+                    detail = substr($0, length("E: Failed to fetch " url " ") + 1)
+                    sub(/^ +/, "", detail)
+                    if (detail ~ /^(Hash Sum mismatch|File has unexpected size)/) invalid = 1
+                    else if (detail ~ /^404( |$)/) reason = 3
+                    else if (detail ~ /^5[0-9][0-9]( |$)/) reason = 5
+                    else if (detail ~ /^(Connection timed out|Operation timed out|Timeout)([ .,:]|$)/ ||
+                             detail ~ /^Could not (connect|wait for server fd).*timed out/) reason = 4
+                    else if (detail ~ /^(Could not connect to |Could not resolve |Temporary failure resolving |Connection failed|Connection refused|Connection reset by peer|Error reading from server|Network is unreachable)/) reason = 2
+                }
+                END { print invalid ? 6 : (reason ? reason : 1) }
+            '; then
+            exit 0
+        else
+            local -a statuses=("${PIPESTATUS[@]}")
+            ((statuses[1] == 0)) || exit 1
+            exit "${statuses[0]}"
+        fi
+    ); then
         return 0
     else
         result=$?
     fi
+    [[ "$reason" != 6 ]] || return 1
     case "$result" in
-        100|124|137) ;;
+        100) [[ "$reason" != 1 ]] || return 1 ;;
+        124|137) reason=4 ;;
         *) return 1 ;;
     esac
     if [[ -e "$output" || -L "$output" ]]; then
@@ -66,8 +89,11 @@ _furami_apt_fetch_mirror() {
         received=$(stat -c '%s' -- "$output") && ((received < size)) || return 1
         rm -f -- "$output" || return 1
     fi
-    return 2
-}
+    case "$reason" in
+        2|3|4|5) return "$reason" ;;
+        *) return 1 ;;
+    esac
+)
 
 _furami_apt_download() (
     local archives=$1 cache=$2 helper=$3 prepare_mirror_pool=$4
@@ -93,10 +119,12 @@ _furami_apt_download() (
     staged="$work/archives"
     chmod 0711 "$work" && mkdir -m 0755 "$staged" || return 1
     local -a apt=(apt-get -o "Dir::Cache::archives=$staged" install --yes --no-install-recommends --download-only)
-    local -a names=() missing=() pids=() batch=()
-    local -A urls=() sizes=() hashes=() seen_urls=()
+    local -a names=() missing=() pids=() batch=() retry=()
+    local -a mirror_hosts=(mirrors.edge.kernel.org us.archive.ubuntu.com)
+    local -a mirror_hits=(0 0) mirror_misses=(0 0)
+    local -A paths=() sizes=() hashes=() seen_urls=()
     local name path hash actual line uri size
-    local hits=0 mirrors=0 fallback=0 result i
+    local hits=0 fallback=0 result i mirror reason
     if [[ -e "$cache" || -L "$cache" ]]; then
         [[ -d "$cache" && ! -L "$cache" && -w "$cache" ]] || {
             echo 'Invalid shared APT archive cache' >&2; return 1;
@@ -122,7 +150,7 @@ _furami_apt_download() (
                 echo 'Unsafe or duplicate entry in APT archive plan' >&2; return 1;
             }
             names+=("$name")
-            urls[$name]="https://mirrors.edge.kernel.org/ubuntu/$path"
+            paths[$name]=$path
             sizes[$name]=$size hashes[$name]=$hash seen_urls[$decoded]=1
             printf '%s  /var/cache/apt/archives/%s\n' "$hash" "$name"
         done < "$work/plan" > "$work/planned-receipt" || return 1
@@ -147,48 +175,64 @@ _furami_apt_download() (
         if ((${#missing[@]})); then
             "$prepare_mirror_pool" "$work/mirror" || return 1
         fi
-        local offset=0 batch_hits hard_failure
+        local offset=0 hard_failure
         while ((offset < ${#missing[@]})); do
             batch=("${missing[@]:offset:8}")
-            pids=()
-            for name in "${batch[@]}"; do
-                _furami_apt_fetch_mirror "$helper" "${urls[$name]}" "$work/mirror/$name" \
-                    "${sizes[$name]}" &
-                pids+=("$!")
-            done
-            batch_hits=0
-            hard_failure=0
-            for i in "${!pids[@]}"; do
-                name=${batch[i]}
-                if wait "${pids[i]}"; then
-                    # Copy before verifying: _apt can still write its download inode.
-                    if _furami_apt_copy_verified "$work/mirror/$name" "$staged/$name" \
-                        "${sizes[$name]}" "${hashes[$name]}"; then
-                        ((batch_hits += 1))
-                    else
-                        hard_failure=1
-                    fi
-                else
-                    result=$?
-                    ((result == 2)) || hard_failure=1
-                fi
-            done
-            if ((hard_failure)); then
-                echo 'APT mirror download or integrity check failed' >&2; return 1
-            fi
-            mirrors=$((mirrors + batch_hits))
             ((offset += ${#batch[@]}))
-            # Skip later mirror batches if a whole batch could not reach its payloads.
-            ((batch_hits > 0)) || break
+            for mirror in "${!mirror_hosts[@]}"; do
+                pids=()
+                retry=()
+                hard_failure=0
+                for name in "${batch[@]}"; do
+                    _furami_apt_fetch_mirror "$helper" \
+                        "https://${mirror_hosts[mirror]}/ubuntu/${paths[$name]}" \
+                        "$work/mirror/$name" "${sizes[$name]}" &
+                    pids+=("$!")
+                done
+                for i in "${!pids[@]}"; do
+                    name=${batch[i]}
+                    if wait "${pids[i]}"; then
+                        # Copy before verifying: _apt can still write its download inode.
+                        if _furami_apt_copy_verified "$work/mirror/$name" "$staged/$name" \
+                            "${sizes[$name]}" "${hashes[$name]}"; then
+                            ((mirror_hits[mirror] += 1))
+                            continue
+                        fi
+                        result=1
+                    else
+                        result=$?
+                    fi
+                    case "$result" in
+                        2) reason='transport error' ;;
+                        3) reason='HTTP 404 (missing)' ;;
+                        4) reason='timed out' ;;
+                        5) reason='HTTP 5xx' ;;
+                        *) reason='download or integrity check failed'; hard_failure=1 ;;
+                    esac
+                    printf 'APT mirror %s: %s: %s\n' "${mirror_hosts[mirror]}" "$name" "$reason" >&2
+                    ((mirror_misses[mirror] += 1))
+                    retry+=("$name")
+                done
+                ((hard_failure == 0)) || return 1
+                batch=("${retry[@]}")
+                ((${#batch[@]})) || break
+            done
         done
+        local mirrors=$((mirror_hits[0] + mirror_hits[1]))
         fallback=$((${#missing[@]} - mirrors))
+        for mirror in "${!mirror_hosts[@]}"; do
+            printf 'APT mirror %s: %d verified, %d unavailable\n' \
+                "${mirror_hosts[mirror]}" "${mirror_hits[mirror]}" "${mirror_misses[mirror]}"
+        done
         printf 'APT archive plan: %d cached, %d mirrored, %d left for the pinned snapshot\n' \
             "$hits" "$mirrors" "$fallback"
-        if ((fallback)); then
-            "${apt[@]}" -- "$@" || return 1
-        fi
     else
-        "${apt[@]}" -- "$@" || return 1
+        fallback=1
+    fi
+    if ((fallback)); then
+        "${apt[@]}" -- "$@" >/dev/null 2>&1 || {
+            echo 'APT could not download the pinned snapshot archives' >&2; return 1;
+        }
     fi
 
     local -a downloaded=("$staged"/*.deb)

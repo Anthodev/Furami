@@ -171,6 +171,8 @@ Furami can write diagnostic logs and a sanitized session report that help descri
 
 Furami uses Rust and GPUI. The [media recipe](packaging/media/README.md) covers the pinned toolchain, native dependencies and media provider; the [AppImage documentation](packaging/appimage/README.md) covers packaging and validation.
 
+For UI development, add `--features gpui-devtools` to your Cargo run command. With a Furami window focused, press **Ctrl+Alt+I** to toggle the GPUI inspector for that window. Default builds and the AppImage do not enable the inspector.
+
 ## Acknowledgements
 
 Furami's overlay icons come from [Tabler Icons](https://tabler.io/icons) (see [assets/icons/LICENSE-tabler.txt](assets/icons/LICENSE-tabler.txt)), and its default palette is inspired by [Catppuccin](https://catppuccin.com/) Macchiato.

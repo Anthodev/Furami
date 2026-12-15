@@ -1707,6 +1707,7 @@ dependencies = [
  "cxx",
  "cxx-build",
  "gpui",
+ "gpui-devtools",
  "gpui_platform",
  "image",
  "libc",
@@ -2016,6 +2017,15 @@ dependencies = [
  "web-time",
  "windows 0.62.2",
  "zed-scap",
+]
+
+[[package]]
+name = "gpui-devtools"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2dc41ef2f44ca92c24ec2d2c37d85a454bad50d81bba93b91281125a13c34dc0"
+dependencies = [
+ "gpui",
 ]
 
 [[package]]

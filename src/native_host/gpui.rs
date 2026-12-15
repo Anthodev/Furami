@@ -1988,6 +1988,8 @@ pub(super) fn run(
             .with_windowing(gpui::WindowingRequest::Windowed(environment))
             .run(move |cx| {
                 text_field::register_keys(cx);
+                #[cfg(feature = "gpui-devtools")]
+                gpui_devtools::init(cx);
                 launch(cx, launcher, qualification_stdin);
             });
     }));

@@ -568,11 +568,19 @@ fn properties(entries: &[(&str, String)]) -> Result<String, AudioError> {
     serde_json::to_string(&object)
         .map_err(|error| AudioError::InvalidSelection(format!("loopback properties: {error}")))
 }
-fn child_command(helper: &Path, names: &Names, source_serial: u64) -> Result<Command, AudioError> {
+fn child_command(
+    helper: &Path,
+    names: &Names,
+    source_serial: u64,
+    source_rate: u32,
+) -> Result<Command, AudioError> {
     let capture = properties(&[
         ("application.name", names.app.clone()),
         ("media.name", names.capture.clone()),
         ("target.object", source_serial.to_string()),
+        // If the capture device becomes the graph driver, prefer its observed PCM
+        // rate over the server default. Do not force the graph or lock its rate.
+        ("node.rate", format!("1/{source_rate}")),
         ("node.dont-fallback", "true".into()),
         ("node.dont-reconnect", "true".into()),
         ("node.dont-move", "true".into()),
@@ -1272,7 +1280,7 @@ fn run(seed: Seed, names: Names, shared: &Shared) -> Result<(), AudioError> {
         return Ok(());
     }
     let mut child = OwnedChild::spawn(
-        &mut child_command(Path::new(HELPER), &names, source.serial)?,
+        &mut child_command(Path::new(HELPER), &names, source.serial, source.rate)?,
         shared,
         HelperKind::PwLoopback,
     )?;
@@ -1682,7 +1690,7 @@ mod tests {
             playback: "out".into(),
             parking: "missing".into(),
         };
-        let command = child_command(Path::new(HELPER), &names, 999).unwrap();
+        let command = child_command(Path::new(HELPER), &names, 999, 44_100).unwrap();
         assert_eq!(command.get_program(), OsStr::new(HELPER));
         let args: Vec<_> = command
             .get_args()
@@ -1693,8 +1701,12 @@ mod tests {
         assert!(capture.get("node.name").is_none());
         assert_eq!(capture["target.object"], "999");
         assert_eq!(capture["node.dont-fallback"], "true");
+        assert_eq!(capture["node.rate"], "1/44100");
+        assert!(capture.get("node.force-rate").is_none());
         let playback: serde_json::Value = serde_json::from_str(args[3]).unwrap();
         assert_eq!(playback["target.object"], "missing");
+        assert!(playback.get("node.rate").is_none());
+        assert!(playback.get("node.force-rate").is_none());
         assert_eq!(playback["node.linger"], "true");
         assert!(
             command

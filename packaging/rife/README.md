@@ -35,6 +35,17 @@ capture size and originals stay at their native size. The transport admits
 even dimensions within a 256 MiB budget for five worst-case 4:2:2 frame slots.
 This is a memory bound, not a promise of real-time performance for every size.
 
+Before signalling `Ready`, the helper runs one synthetic inference at the
+negotiated geometry and multiplier. This uses the startup deadline, not
+the live synthesis budget, and no warm-up frames reach the preview.
+
+From the checkout, test this handshake on a Vulkan device using installed
+RIFE 4.6 weights:
+
+```sh
+python3 packaging/rife/test-warmup.py /abs/furami-rife-helper /abs/model VULKAN_UUID
+```
+
 ## Model installation and licensing
 
 `sources.lock` is the integrity receipt for the compiled toolchain. Model

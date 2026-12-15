@@ -183,16 +183,22 @@ int serve() {
     }
     if (!silence_driver_logs())
         return fail(InferenceFailed);
-    if (!send_packet(Ready))
-        return 1;
-
-    const uint8_t* a = frames.slot(0, slot_bytes);
+    auto* a = frames.slot(0, slot_bytes);
     const uint8_t* b = frames.slot(1, slot_bytes);
     std::array<uint8_t*, 3> output{frames.slot(2, slot_bytes), nullptr, nullptr};
     if (multiplier == 4) {
         output[1] = frames.slot(3, slot_bytes);
         output[2] = frames.slot(4, slot_bytes);
     }
+    // The filter does not touch the frame slots until Ready. Exercise the
+    // real-size GPU path on synthetic black, without publishing an output.
+    const auto pixels = layout.size.pixels();
+    std::memset(a, layout.full_range ? 0 : 16, pixels);
+    std::memset(a + pixels, 128, slot_bytes - pixels);
+    if (!inference.interpolate(a, a, output, multiplier))
+        return fail(InferenceFailed);
+    if (!send_packet(Ready))
+        return 1;
     uint64_t previous = 0;
     for (;;) {
         const auto result = receive(p);

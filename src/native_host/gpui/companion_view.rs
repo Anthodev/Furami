@@ -758,6 +758,7 @@ impl Render for CompanionView {
                     height,
                     &Self::menu_navigation(popup, cx),
                     &regions,
+                    window,
                     cx,
                 );
                 chrome = chrome.child(
@@ -1220,7 +1221,7 @@ mod interaction_tests {
     }
 
     #[gpui::test]
-    fn gpui_host_frame_generation_gpu_keyboard_selects_second_adapter(cx: &mut TestAppContext) {
+    fn gpui_host_framegen_gpu_keyboard_selects_second_adapter(cx: &mut TestAppContext) {
         let (runtime, cleanup) =
             crate::ui::runtime::CaptureRuntime::for_frame_generation_gpu_test();
         let mut runtime = RuntimeCoordinator::Capture(runtime);
@@ -1243,14 +1244,13 @@ mod interaction_tests {
         let (view, cx) = cx.add_window_view(|window, cx| {
             CompanionView::new(Rc::clone(&state), mailbox, window, cx)
         });
-        // The open mode disclosure clips the GPU trigger, and two GPU rows
-        // don't fit in the nested list viewport at this height.
+        // Two GPU rows don't fit in the nested list viewport at this height.
         cx.simulate_resize(gpui::size(px(480.), px(140.)));
         let gpu_trigger = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let targets = view.read(cx).focus_targets(cx);
-            let [back, _, gpu_trigger] = targets.as_slice() else {
-                panic!("expected Back, Frame generation, and Vulkan GPU");
+            let [back, gpu_trigger] = targets.as_slice() else {
+                panic!("expected Back and Vulkan GPU targets");
             };
             assert!(gpu_trigger.handle.is_rendered(window));
             back.handle.focus(window, cx);
@@ -1261,34 +1261,26 @@ mod interaction_tests {
         cx.simulate_keystrokes("tab");
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            assert!(view.read(cx).focus_targets(cx)[1].handle.is_focused(window));
-        });
-        activate_with_enter(cx);
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            assert_eq!(view.read(cx).focus_targets(cx).len(), 4);
-        });
-        cx.simulate_keystrokes("tab tab");
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            // The disabled 2x switch has no tab stop: Back tabs straight to
+            // the GPU trigger while the GPU choice is ambiguous.
             assert!(gpu_trigger.is_focused(window));
         });
-        #[cfg(debug_assertions)]
-        assert_visible_in(cx, "frameGenerationGpuSelector", "frameGenerationViewport");
 
         activate_with_enter(cx);
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            // The mode list closes while the two GPU choices enter the Tab chain.
             let targets = view.read(cx).focus_targets(cx);
-            assert_eq!(targets.len(), 5);
+            assert_eq!(targets.len(), 4);
             assert!(gpu_trigger.is_focused(window));
-            assert!(targets[4].handle.is_rendered(window));
+            assert!(targets[3].handle.is_rendered(window));
         });
+        #[cfg(debug_assertions)]
+        assert_visible_in(cx, "frameGenerationGpuSelector", "frameGenerationViewport");
+
         cx.simulate_keystrokes("tab tab");
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            assert!(view.read(cx).focus_targets(cx)[4].handle.is_focused(window));
+            assert!(view.read(cx).focus_targets(cx)[3].handle.is_focused(window));
         });
         #[cfg(debug_assertions)]
         {
@@ -1300,6 +1292,7 @@ mod interaction_tests {
         activate_with_enter(cx);
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
+            // Selecting a GPU enables the 2x switch, which joins the Tab chain.
             let targets = view.read(cx).focus_targets(cx);
             assert_eq!(targets.len(), 3);
             assert!(gpu_trigger.is_focused(window));
@@ -1334,6 +1327,289 @@ mod interaction_tests {
             unreachable!("capture fixture");
         };
         cleanup(runtime);
+    }
+
+    #[gpui::test]
+    fn gpui_host_framegen_switch_activates_and_retains_focus(cx: &mut TestAppContext) {
+        use crate::media::frame_generation::FrameGenerationMode;
+
+        let (runtime, mut complete_reopen, cleanup) =
+            crate::ui::runtime::CaptureRuntime::for_framegen_switch_test();
+        let mut runtime = RuntimeCoordinator::Capture(runtime);
+        let initial = runtime
+            .poll()
+            .ui_snapshot
+            .expect("verified capture projection");
+        let chosen = runtime.select_frame_generation_gpu(
+            &initial.frame_generation.state_token,
+            &initial.frame_generation.probe_generation,
+            [2; 16],
+        );
+        let snapshot = chosen.ui_snapshot.expect("GPU choice projection");
+        assert!(snapshot.frame_generation.rows.iter().all(|row| row.enabled));
+        let mut host = HostState::new(runtime, None, "");
+        host.view.snapshot = Some(snapshot);
+        host.overlay_opacity = 1.;
+        host.started = true;
+        host.chrome
+            .reconcile(true, host.view.snapshot.as_deref(), Instant::now());
+        host.chrome
+            .open_popup(Section::FrameGeneration.invoker(), Instant::now());
+        let popup = host.chrome.popup().expect("frame generation popup");
+        let mailbox = Rc::clone(&host.companion_paint);
+        let state = Rc::new(RefCell::new(host));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        let switch_handle = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let targets = view.read(cx).focus_targets(cx);
+            assert_eq!(targets.len(), 3, "expected Back, switch, and Vulkan GPU");
+            targets[0].handle.focus(window, cx);
+            window.draw(cx).clear(cx);
+            targets[1].handle.clone()
+        });
+
+        // Keyboard activation on the focused switch requests Twice; the
+        // reopen transition disables the switch but must retain its focus.
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(switch_handle.is_focused(window));
+        });
+        activate_with_enter(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = state.borrow();
+            let snapshot = state.view.snapshot.as_ref().unwrap();
+            assert_eq!(
+                snapshot.frame_generation.requested,
+                FrameGenerationMode::Twice
+            );
+            assert!(snapshot.intent_error.is_none());
+            assert_eq!(state.chrome.popup(), Some(popup));
+            assert!(
+                switch_handle.is_focused(window),
+                "accepted toggle must retain focus during reopen"
+            );
+            assert!(
+                view.read(cx)
+                    .focus_targets(cx)
+                    .iter()
+                    .all(|target| target.handle != switch_handle),
+                "transition-disabled switch leaves the Tab chain"
+            );
+        });
+        // Blocked during the transition: keyboard activation is a no-op.
+        activate_with_enter(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = state.borrow();
+            let snapshot = state.view.snapshot.as_ref().unwrap();
+            assert_eq!(
+                snapshot.frame_generation.requested,
+                FrameGenerationMode::Twice
+            );
+            assert!(snapshot.intent_error.is_none());
+            assert!(switch_handle.is_focused(window));
+        });
+
+        // Completing the reopen re-enables the checked switch in place.
+        let update = {
+            let mut host = state.borrow_mut();
+            let RuntimeCoordinator::Capture(runtime) = &mut host.runtime else {
+                unreachable!("capture fixture")
+            };
+            complete_reopen(runtime)
+        };
+        state.borrow_mut().consume(update);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let state = state.borrow();
+            let snapshot = state.view.snapshot.as_ref().unwrap();
+            assert_eq!(
+                snapshot.frame_generation.requested,
+                FrameGenerationMode::Twice
+            );
+            assert!(snapshot.frame_generation.rows.iter().all(|row| row.enabled));
+            assert!(switch_handle.is_focused(window));
+            assert!(
+                view.read(cx)
+                    .focus_targets(cx)
+                    .iter()
+                    .any(|target| target.handle == switch_handle)
+            );
+        });
+
+        // Pointer activation toggles back Off, with the same retention and
+        // blocked-transition behaviour. Pointer bounds need a debug build.
+        #[cfg(debug_assertions)]
+        {
+            cx.simulate_keystrokes("tab");
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(!switch_handle.is_focused(window));
+            });
+            let center = cx
+                .debug_bounds("frameGenerationSelector")
+                .expect("switch painted")
+                .center();
+            cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let state = state.borrow();
+                let snapshot = state.view.snapshot.as_ref().unwrap();
+                assert_eq!(
+                    snapshot.frame_generation.requested,
+                    FrameGenerationMode::Off
+                );
+                assert!(snapshot.intent_error.is_none());
+                assert!(
+                    switch_handle.is_focused(window),
+                    "pointer toggle must retain focus during reopen"
+                );
+            });
+            // Blocked pointer activation during the transition is a no-op.
+            let center = cx
+                .debug_bounds("frameGenerationSelector")
+                .expect("switch painted while retained")
+                .center();
+            cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let state = state.borrow();
+                let snapshot = state.view.snapshot.as_ref().unwrap();
+                assert_eq!(
+                    snapshot.frame_generation.requested,
+                    FrameGenerationMode::Off
+                );
+                assert!(snapshot.intent_error.is_none());
+            });
+            let update = {
+                let mut host = state.borrow_mut();
+                let RuntimeCoordinator::Capture(runtime) = &mut host.runtime else {
+                    unreachable!("capture fixture")
+                };
+                complete_reopen(runtime)
+            };
+            state.borrow_mut().consume(update);
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let state = state.borrow();
+                let snapshot = state.view.snapshot.as_ref().unwrap();
+                assert_eq!(
+                    snapshot.frame_generation.requested,
+                    FrameGenerationMode::Off
+                );
+                assert!(snapshot.frame_generation.rows.iter().all(|row| row.enabled));
+                assert!(switch_handle.is_focused(window));
+            });
+        }
+
+        cx.simulate_keystrokes("escape");
+        let mut host = state.borrow_mut();
+        assert_eq!(host.chrome.popup(), None);
+        let RuntimeCoordinator::Capture(runtime) = &mut host.runtime else {
+            unreachable!("capture fixture")
+        };
+        cleanup(runtime);
+    }
+
+    #[test]
+    fn framegen_switch_state_tracks_requested_mode_and_preserves_turning_off() {
+        use super::super::frame_generation::{mode_switch, test_projection};
+        use crate::media::frame_generation::{FrameGenerationMode, FrameGenerationUnavailable};
+        use crate::ui::projection::RifeInstall;
+
+        // Unchecked (Off) with 2x available: toggling targets Twice.
+        let value = test_projection();
+        let switch = mode_switch(&value);
+        assert!(!switch.checked);
+        assert!(switch.enabled);
+        assert_eq!(switch.target, FrameGenerationMode::Twice);
+        assert_eq!(switch.reason, None);
+
+        // Unchecked with 2x unavailable: disabled, reason from the Twice row.
+        let mut value = test_projection();
+        value.rows[1].enabled = false;
+        value.rows[1].unavailable = Some(FrameGenerationUnavailable::AmbiguousGpu);
+        let switch = mode_switch(&value);
+        assert!(!switch.checked && !switch.enabled);
+        assert_eq!(switch.target, FrameGenerationMode::Twice);
+        assert_eq!(
+            switch.reason.as_deref(),
+            Some(FrameGenerationUnavailable::AmbiguousGpu.label())
+        );
+
+        // Checked (2x requested) stays turn-off-able through Off even while
+        // Twice is unavailable: the switch targets the Off row.
+        value.requested = FrameGenerationMode::Twice;
+        let switch = mode_switch(&value);
+        assert!(switch.checked && switch.enabled);
+        assert_eq!(switch.target, FrameGenerationMode::Off);
+        assert_eq!(switch.reason, None);
+
+        // Checked but Off is projected disabled: disabled checked switch,
+        // carrying the Off row's reason.
+        value.rows[0].enabled = false;
+        value.rows[0].unavailable = Some(FrameGenerationUnavailable::Unsupported);
+        let switch = mode_switch(&value);
+        assert!(switch.checked && !switch.enabled);
+        assert_eq!(switch.target, FrameGenerationMode::Off);
+        assert_eq!(
+            switch.reason.as_deref(),
+            Some(FrameGenerationUnavailable::Unsupported.label())
+        );
+
+        // GPU detection in progress: the Twice row is disabled with no
+        // typed unavailable reason, so the switch carries the detection
+        // context instead of a bare disabled state.
+        let mut value = test_projection();
+        value.rows[1].enabled = false;
+        value.probing = true;
+        let switch = mode_switch(&value);
+        assert!(!switch.checked && !switch.enabled);
+        assert_eq!(switch.reason.as_deref(), Some("Detecting GPUs\u{2026}"));
+
+        // RIFE install in progress: same no-reason disable, install context.
+        value.probing = false;
+        value.install = RifeInstall::Installing;
+        let switch = mode_switch(&value);
+        assert!(!switch.enabled);
+        assert_eq!(
+            switch.reason.as_deref(),
+            Some("Installing RIFE 4.6\u{2026}")
+        );
+
+        // Reopen/transition: capture unverified disables both rows with no
+        // typed reason, in either direction of the switch.
+        value.install = RifeInstall::Installed;
+        value.rows[0].enabled = false;
+        let switch = mode_switch(&value);
+        assert!(!switch.checked && !switch.enabled);
+        assert_eq!(
+            switch.reason.as_deref(),
+            Some("Frame generation is being reconfigured\u{2026}")
+        );
+        value.requested = FrameGenerationMode::Twice;
+        let switch = mode_switch(&value);
+        assert!(switch.checked && !switch.enabled);
+        assert_eq!(switch.target, FrameGenerationMode::Off);
+        assert_eq!(
+            switch.reason.as_deref(),
+            Some("Frame generation is being reconfigured\u{2026}")
+        );
+
+        // Malformed rendered tokens can never dispatch, so the switch is
+        // disabled even when the target row is projected enabled, and that
+        // internal invariant is not dressed up as a contextual reason.
+        let mut value = test_projection();
+        value.state_token = "7".into();
+        let switch = mode_switch(&value);
+        assert!(!switch.enabled);
+        assert_eq!(switch.reason, None);
     }
 
     #[gpui::test]

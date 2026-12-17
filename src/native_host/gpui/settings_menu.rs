@@ -152,6 +152,7 @@ impl SettingsMenu {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn paint(
         &mut self,
         state: &Rc<RefCell<HostState>>,
@@ -159,6 +160,7 @@ impl SettingsMenu {
         height: Pixels,
         navigate: &Navigate,
         regions: &HitRegions,
+        window: &mut Window,
         cx: &mut Context<CompanionView>,
     ) -> AnyElement {
         let viewport = div()
@@ -189,6 +191,7 @@ impl SettingsMenu {
                 state,
                 popup,
                 regions,
+                window,
                 cx,
                 viewport
                     .flex()

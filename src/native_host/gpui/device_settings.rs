@@ -1426,7 +1426,7 @@ fn toggle(
 }
 
 /// Brume hover/press feedback for an enabled control.
-fn hit_layer(regions: &HitRegions) -> impl IntoElement {
+pub(super) fn hit_layer(regions: &HitRegions) -> impl IntoElement {
     let regions = regions.clone();
     canvas(move |bounds, _, _| regions.record(bounds), |_, _, _, _| {})
         .absolute()
@@ -1434,7 +1434,7 @@ fn hit_layer(regions: &HitRegions) -> impl IntoElement {
 }
 
 /// Wire pointer/keyboard click and the AT-SPI `Click` action to one dispatch.
-fn with_activation(element: Stateful<Div>, activate: Activate) -> Stateful<Div> {
+pub(super) fn with_activation(element: Stateful<Div>, activate: Activate) -> Stateful<Div> {
     let pointer = activate.clone();
     let accessibility = activate;
     element

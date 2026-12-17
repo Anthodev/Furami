@@ -1,18 +1,21 @@
 //! Frame-generation settings page for the GPUI frontend.
 //!
-//! The page offers Off, two experimental RIFE 4.6 multipliers, and an
-//! explicit install action. It dispatches the state and probe tokens as
-//! rendered; the runtime owns admission and reports the effective state.
+//! The page offers one positive switch, "Frame generation 2×": checked
+//! requests the experimental RIFE 4.6 multiplier, unchecked requests Off.
+//! It dispatches the state and probe tokens as rendered; the runtime owns
+//! admission and reports the effective state, so the switch always paints
+//! the requested mode the runtime has projected, never an optimistic one.
 //!
 //! The page also never treats a detected GPU as proof of generation: the
 //! effective status line is projected by the runtime, and only a rising
 //! production counter may project `Generating` there. A pending probe is a
 //! neutral state and never reads as active.
 //!
-//! The list is a page-local disclosure, not a new native window: it grows
-//! inside the settings body, so the companion keeps its single overlay
-//! surface. Host integration surface is [`paint`] and [`focus_targets`]; the
-//! parent owns the header, the popup shell and section navigation.
+//! The GPU list is a page-local disclosure, not a new native window: it
+//! grows inside the settings body, so the companion keeps its single
+//! overlay surface. Host integration surface is [`paint`] and
+//! [`focus_targets`]; the parent owns the header, the popup shell and
+//! section navigation.
 
 use std::{
     cell::{Cell, RefCell},
@@ -21,7 +24,8 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Div, FocusHandle, Pixels, ScrollHandle, Stateful, WeakEntity, div, prelude::*, px,
+    App, Context, Div, FocusHandle, MouseButton, MouseDownEvent, Pixels, Role, ScrollHandle,
+    Stateful, Toggled, WeakEntity, Window, div, prelude::*, px,
 };
 
 use crate::{
@@ -44,8 +48,10 @@ use super::{
     top_chrome::{FocusTarget, apply_reveal},
 };
 
-/// Stable element identities.
-pub(super) const FRAME_GENERATION_SELECTOR_ID: &str = "frameGenerationSelector";
+/// Stable element identities. The toggle value is retained from the former
+/// selector so diagnostics and smoke contracts keep logging the same
+/// control.
+pub(super) const FRAME_GENERATION_TOGGLE_ID: &str = "frameGenerationSelector";
 pub(super) const FRAME_GENERATION_GPU_ID: &str = "frameGenerationGpu";
 const GPU_SELECTOR_ID: &str = "frameGenerationGpuSelector";
 pub(super) const FRAME_GENERATION_PROBING_ID: &str = "frameGenerationProbing";
@@ -54,10 +60,11 @@ pub(super) const FRAME_GENERATION_NOTE_ID: &str = "frameGenerationNote";
 const INSTALL_ID: &str = "frameGenerationInstall";
 const INSTALL_STATUS_ID: &str = "frameGenerationInstallStatus";
 
-const TRIGGER_ACCESSIBLE: &str = "Frame generation";
+const SWITCH_LABEL: &str = "Frame generation 2×";
 const GPU_LABEL: &str = "Vulkan GPU";
 const GPU_PREFIX: &str = "GPU: ";
 const PROBING_NOTE: &str = "Detecting GPUs…";
+const RECONFIGURING_NOTE: &str = "Frame generation is being reconfigured…";
 const NOTE: &str = "Frame generation can add video latency; audio is unchanged.";
 
 // Direct children of the page's scroll viewport, in paint order. GPU choices
@@ -87,17 +94,11 @@ enum Intent {
     },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Choice {
-    Mode,
-    Gpu,
-}
-
-/// Page state owned by the companion. Both selectors share one disclosure,
-/// so opening either list collapses the other.
+/// Page state owned by the companion. The GPU selector has one page-local
+/// disclosure; the mode switch has no disclosure state of its own.
 pub(super) struct FrameGenerationPage {
-    open: Rc<Cell<Option<Choice>>>,
-    selector: FocusHandle,
+    gpu_open: Rc<Cell<bool>>,
+    mode_toggle: FocusHandle,
     gpu_selector: FocusHandle,
     scroll: ScrollHandle,
     gpu_scroll: ScrollHandle,
@@ -108,8 +109,8 @@ pub(super) struct FrameGenerationPage {
 impl FrameGenerationPage {
     pub(super) fn new(cx: &mut Context<CompanionView>) -> Self {
         Self {
-            open: Rc::default(),
-            selector: cx.focus_handle(),
+            gpu_open: Rc::default(),
+            mode_toggle: cx.focus_handle(),
             gpu_selector: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             gpu_scroll: ScrollHandle::new(),
@@ -122,22 +123,22 @@ impl FrameGenerationPage {
         FocusTarget::scroll_item(handle, &self.scroll, HEADER_ITEM)
     }
 
-    fn trigger_target(&self, choice: Choice) -> FocusTarget {
-        let (handle, index) = match choice {
-            Choice::Mode => (&self.selector, MODE_ITEM),
-            Choice::Gpu => (&self.gpu_selector, GPU_TRIGGER_ITEM),
-        };
-        FocusTarget::scroll_item(handle, &self.scroll, index)
+    fn gpu_trigger_target(&self) -> FocusTarget {
+        FocusTarget::scroll_item(&self.gpu_selector, &self.scroll, GPU_TRIGGER_ITEM)
     }
 
-    fn is_open(&self, choice: Choice) -> bool {
-        self.open.get() == Some(choice)
+    fn mode_switch_target(&self) -> FocusTarget {
+        FocusTarget::scroll_item(&self.mode_toggle, &self.scroll, MODE_ITEM)
     }
 
-    /// Collapse the list. The parent calls this when the popup closes or its
-    /// identity is replaced, and when another section paints.
+    fn is_open(&self) -> bool {
+        self.gpu_open.get()
+    }
+
+    /// Collapse the GPU list. The parent calls this when the popup closes or
+    /// its identity is replaced, and when another section paints.
     pub(super) fn close_choice(&self) {
-        self.open.set(None);
+        self.gpu_open.set(false);
     }
 }
 
@@ -267,6 +268,66 @@ fn select_intent(generation: &FrameGeneration, mode: FrameGenerationMode) -> Opt
     })
 }
 
+/// Painted state of the mode switch, derived only from the projected
+/// requested mode and rows. Checked requests Twice, unchecked requests Off;
+/// there is no page-local checked state, so a refused dispatch leaves the
+/// switch showing the mode the runtime still projects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ModeSwitch {
+    pub(super) checked: bool,
+    pub(super) enabled: bool,
+    pub(super) target: FrameGenerationMode,
+    pub(super) reason: Option<String>,
+}
+
+/// The switch targets the mode it would select: Twice when unchecked, Off
+/// when checked. It is enabled only when that target row is projected
+/// enabled and its rendered tokens can dispatch. Targeting the Off row
+/// while checked preserves turning off even when Twice is currently
+/// unavailable. A disabled switch carries the target row's typed reason
+/// when it has one, else the contextual reason for the no-reason disables
+/// the projection emits (GPU detection, RIFE install, reopen).
+pub(super) fn mode_switch(generation: &FrameGeneration) -> ModeSwitch {
+    let checked = generation.requested == FrameGenerationMode::Twice;
+    let target = if checked {
+        FrameGenerationMode::Off
+    } else {
+        FrameGenerationMode::Twice
+    };
+    let enabled = row_enabled(generation, target) && select_intent(generation, target).is_some();
+    // A projected-enabled row disabled only by malformed rendered tokens is
+    // an internal invariant break, not a user-facing reason.
+    let reason = (!enabled && !row_enabled(generation, target))
+        .then(|| row_reason(generation, target).or_else(|| contextual_reason(generation, target)))
+        .flatten();
+    ModeSwitch {
+        checked,
+        enabled,
+        target,
+        reason,
+    }
+}
+
+/// Visible/accessible reason for a target row the projection disables
+/// without a typed unavailable reason: GPU detection and the RIFE install
+/// pending states for Twice, and the reopen/transition capture state that
+/// disables either row. Runtime admission is untouched; this only labels
+/// the projected state.
+fn contextual_reason(generation: &FrameGeneration, target: FrameGenerationMode) -> Option<String> {
+    if target == FrameGenerationMode::Twice && generation.probing {
+        return Some(PROBING_NOTE.to_owned());
+    }
+    if target == FrameGenerationMode::Twice
+        && matches!(
+            generation.install,
+            RifeInstall::Installing | RifeInstall::Checking
+        )
+    {
+        return install_status(&generation.install).map(ToOwned::to_owned);
+    }
+    Some(RECONFIGURING_NOTE.to_owned())
+}
+
 fn select_gpu_intent(generation: &FrameGeneration, uuid: [u8; 16]) -> Option<Intent> {
     let (state_token, probe_generation) = intent_tokens(generation)?;
     Some(Intent::SelectGpu {
@@ -330,13 +391,13 @@ impl HostState {
     }
 }
 
-/// Activation for one runtime intent: dispatch, then collapse the list and
-/// hand focus back to the trigger.
+/// Activation for one GPU-list intent: dispatch, then collapse the list and
+/// hand focus back to the GPU trigger.
 fn intent_activation(
     host: Rc<RefCell<HostState>>,
     view: WeakEntity<CompanionView>,
     popup: Popup,
-    open: Rc<Cell<Option<Choice>>>,
+    open: Rc<Cell<bool>>,
     trigger: FocusTarget,
     intent: Intent,
 ) -> Activate {
@@ -345,21 +406,37 @@ fn intent_activation(
         if !dispatched {
             return;
         }
-        open.set(None);
+        open.set(false);
         trigger.handle.focus(window, cx);
         apply_reveal(&trigger);
         let _ = view.update(cx, |_, cx| cx.notify());
     })
 }
 
-/// Toggle the page's single list. Opening reads nothing and probes nothing:
-/// the probe belongs to section entry.
-fn trigger_activation(
+/// Activation for the mode switch: dispatch the rendered intent, then
+/// repaint from the runtime projection. Focus stays on the switch itself.
+fn switch_activation(
     host: Rc<RefCell<HostState>>,
     view: WeakEntity<CompanionView>,
     popup: Popup,
-    open: Rc<Cell<Option<Choice>>>,
-    choice: Choice,
+    intent: Intent,
+) -> Activate {
+    Rc::new(move |_source, _window, cx| {
+        let dispatched = host.borrow_mut().frame_generation_dispatch(popup, &intent);
+        if !dispatched {
+            return;
+        }
+        let _ = view.update(cx, |_, cx| cx.notify());
+    })
+}
+
+/// Toggle the GPU list. Opening reads nothing and probes nothing: the probe
+/// belongs to section entry.
+fn gpu_trigger_activation(
+    host: Rc<RefCell<HostState>>,
+    view: WeakEntity<CompanionView>,
+    popup: Popup,
+    open: Rc<Cell<bool>>,
     trigger: FocusTarget,
 ) -> Activate {
     Rc::new(move |_source, _window, cx| {
@@ -368,7 +445,7 @@ fn trigger_activation(
             return;
         }
         drop(state);
-        open.set((open.get() != Some(choice)).then_some(choice));
+        open.set(!open.get());
         apply_reveal(&trigger);
         let _ = view.update(cx, |_, cx| cx.notify());
     })
@@ -377,8 +454,8 @@ fn trigger_activation(
 // ── Focus targets ───────────────────────────────────────────────────────────
 
 /// The page's contribution to the popup Tab chain, in paint order and
-/// skipping disabled controls. The opened list contributes its enabled rows
-/// directly after the trigger.
+/// skipping disabled controls. The opened GPU list contributes its enabled
+/// rows directly after the GPU trigger.
 pub(super) fn focus_targets(
     page: &FrameGenerationPage,
     state: &HostState,
@@ -392,32 +469,15 @@ pub(super) fn focus_targets(
         return Vec::new();
     };
     let mut targets = Vec::new();
-    let any_enabled = FrameGenerationMode::ALL
-        .iter()
-        .copied()
-        .any(|mode| row_enabled(&snapshot.frame_generation, mode));
-    if any_enabled {
-        targets.push(page.trigger_target(Choice::Mode));
-        if page.is_open(Choice::Mode) {
-            for mode in FrameGenerationMode::ALL
-                .iter()
-                .copied()
-                .filter(|mode| row_enabled(&snapshot.frame_generation, *mode))
-            {
-                targets.push(FocusTarget::scroll_item(
-                    &device_settings::DeviceSettings::handle_row(&page.rows, &row_key(mode), cx),
-                    &page.scroll,
-                    MODE_ITEM,
-                ));
-            }
-        }
+    if mode_switch(&snapshot.frame_generation).enabled {
+        targets.push(page.mode_switch_target());
     }
     let gpu_selector = snapshot.frame_generation.gpu_selector.as_ref();
     if let Some(selector) = gpu_selector
         && selector.enabled
     {
-        targets.push(page.trigger_target(Choice::Gpu));
-        if page.is_open(Choice::Gpu) {
+        targets.push(page.gpu_trigger_target());
+        if page.is_open() {
             for (index, candidate) in selector.candidates.iter().enumerate() {
                 let focus = device_settings::DeviceSettings::handle_row(
                     &page.rows,
@@ -437,7 +497,7 @@ pub(super) fn focus_targets(
     ) {
         let details_item = GPU_TRIGGER_ITEM
             + usize::from(gpu_selector.is_some())
-            + usize::from(gpu_selector.is_some_and(|gpu| gpu.enabled) && page.is_open(Choice::Gpu));
+            + usize::from(gpu_selector.is_some_and(|gpu| gpu.enabled) && page.is_open());
         targets.push(FocusTarget::scroll_item(
             &page.install,
             &page.scroll,
@@ -483,7 +543,7 @@ fn paint_gpu_selector(
     (generation, selector): (&FrameGeneration, &FrameGenerationGpuSelector),
     list_height: Pixels,
 ) -> (Div, Option<Stateful<Div>>) {
-    let open = page.is_open(Choice::Gpu);
+    let open = page.is_open();
     let weak = cx.weak_entity();
     let trigger = device_settings::choice_trigger(
         GPU_SELECTOR_ID,
@@ -494,13 +554,12 @@ fn paint_gpu_selector(
         &page.gpu_selector,
         regions,
         selector.enabled.then(|| {
-            trigger_activation(
+            gpu_trigger_activation(
                 Rc::clone(host),
                 weak.clone(),
                 popup,
-                Rc::clone(&page.open),
-                Choice::Gpu,
-                page.trigger_target(Choice::Gpu),
+                Rc::clone(&page.gpu_open),
+                page.gpu_trigger_target(),
             )
         }),
     )
@@ -533,8 +592,8 @@ fn paint_gpu_selector(
                         Rc::clone(host),
                         weak.clone(),
                         popup,
-                        Rc::clone(&page.open),
-                        page.trigger_target(Choice::Gpu),
+                        Rc::clone(&page.gpu_open),
+                        page.gpu_trigger_target(),
                         intent,
                     )
                 });
@@ -560,12 +619,128 @@ fn paint_gpu_selector(
     (control, list)
 }
 
+/// Brume switch: pill track with a sliding knob, sentence-case label and a
+/// real focus ring, in `Role::Switch` semantics. A disabled switch carries
+/// no tab stop, hit region or activation; `retain_focus` only keeps focus
+/// tracking alive on a control that already holds focus (reopen transition),
+/// so an accepted toggle never drops keyboard focus mid-transition and a
+/// blocked switch cannot be activated.
+#[allow(clippy::too_many_arguments)]
+fn mode_switch_control(
+    id: &'static str,
+    label: &'static str,
+    accessible: &str,
+    checked: bool,
+    enabled: bool,
+    retain_focus: bool,
+    focus: &FocusHandle,
+    regions: &HitRegions,
+    activate: Option<Activate>,
+) -> Stateful<Div> {
+    let label_color = if enabled {
+        brume::FOREGROUND
+    } else {
+        brume::DISABLED_TEXT
+    };
+    let track_fill = if !enabled {
+        brume::DISABLED_FILL
+    } else if checked {
+        brume::ACCENT
+    } else {
+        brume::TRACK
+    };
+    let track_border = if enabled && checked {
+        brume::ACCENT
+    } else {
+        brume::DIVIDER
+    };
+    let knob_color = if !enabled {
+        brume::DISABLED_TEXT
+    } else if checked {
+        brume::MATTE
+    } else {
+        brume::FOREGROUND
+    };
+    let track = div()
+        .w(px(40.))
+        .h(px(24.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .px(px(2.))
+        .rounded_full()
+        .border_1()
+        .border_color(track_border)
+        .bg(track_fill)
+        .when(checked, |track| track.justify_end())
+        .child(
+            div()
+                .w(px(18.))
+                .h(px(18.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(knob_color),
+        );
+    let mut row = div()
+        .id(id)
+        .accessibility_id(id)
+        .relative()
+        .w_full()
+        .min_h(px(brume::CONTROL_HEIGHT))
+        .flex()
+        .items_center()
+        .gap(px(brume::GAP))
+        .border_2()
+        .border_color(gpui::rgba(0x00000000))
+        .rounded(px(brume::RADIUS_CONTROL))
+        .role(Role::Switch)
+        .aria_label(accessible.to_owned())
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .tab_stop(enabled)
+        .child(track)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(brume::FONT_SIZE))
+                .text_color(label_color)
+                .child(label),
+        );
+    if enabled || retain_focus {
+        row = row
+            .track_focus(focus)
+            .focus_visible(|style| style.border_color(brume::ACCENT));
+    }
+    if enabled {
+        let focus_for_press = focus.clone();
+        let press = move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            focus_for_press.focus(window, cx);
+        };
+        row = row
+            .on_mouse_down(MouseButton::Left, press)
+            .cursor_pointer()
+            .hover(|style| style.bg(brume::CONTROL_HOVER))
+            .active(|style| style.bg(brume::CONTROL_PRESSED))
+            .child(device_settings::hit_layer(regions));
+        if let Some(activate) = activate {
+            row = device_settings::with_activation(row, activate);
+        }
+    }
+    row.debug_selector(|| id.to_owned())
+}
+
 /// Append the page directly to its scroll viewport, after the parent's header.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     page: &FrameGenerationPage,
     host: &Rc<RefCell<HostState>>,
     popup: Popup,
     regions: &HitRegions,
+    window: &mut Window,
     cx: &mut Context<CompanionView>,
     viewport: Stateful<Div>,
     height: Pixels,
@@ -581,94 +756,45 @@ pub(super) fn paint(
     let generation = &snapshot.frame_generation;
 
     let gpu_selector = generation.gpu_selector.as_ref();
-    let keys: Vec<String> = FrameGenerationMode::ALL
+    let keys: Vec<String> = gpu_selector
         .into_iter()
-        .map(row_key)
-        .chain(
-            gpu_selector
-                .into_iter()
-                .flat_map(|selector| &selector.candidates)
-                .map(|candidate| uuid_string(candidate.uuid)),
-        )
+        .flat_map(|selector| &selector.candidates)
+        .map(|candidate| uuid_string(candidate.uuid))
         .collect();
     device_settings::DeviceSettings::retain_rows(&page.rows, &keys);
 
-    let any_enabled = FrameGenerationMode::ALL
-        .iter()
-        .copied()
-        .any(|mode| row_enabled(generation, mode));
-    if (!any_enabled && page.is_open(Choice::Mode))
-        || (gpu_selector.is_none_or(|selector| !selector.enabled) && page.is_open(Choice::Gpu))
-    {
+    if gpu_selector.is_none_or(|selector| !selector.enabled) && page.is_open() {
         page.close_choice();
     }
-    let mode_open = page.is_open(Choice::Mode);
 
-    let trigger = device_settings::choice_trigger(
-        FRAME_GENERATION_SELECTOR_ID,
-        TRIGGER_ACCESSIBLE,
-        generation.requested.label().to_owned(),
-        any_enabled,
-        mode_open,
-        &page.selector,
-        regions,
-        any_enabled.then(|| {
-            trigger_activation(
-                Rc::clone(host),
-                weak.clone(),
-                popup,
-                Rc::clone(&page.open),
-                Choice::Mode,
-                page.trigger_target(Choice::Mode),
-            )
-        }),
+    // Positive switch painted from the projected requested mode only: a
+    // refused dispatch therefore leaves it showing the still-requested mode.
+    let switch = mode_switch(generation);
+    let accessible = switch.reason.as_ref().map_or_else(
+        || SWITCH_LABEL.to_owned(),
+        |reason| format!("{SWITCH_LABEL}, {reason}"),
     );
-
-    let mut list = choice_list();
-    for mode in FrameGenerationMode::ALL.iter().copied() {
-        let enabled = row_enabled(generation, mode);
-        let selected = mode == generation.requested;
-        let reason = row_reason(generation, mode).unwrap_or_default();
-        let name = format!("{FRAME_GENERATION_SELECTOR_ID}_row_{}", row_key(mode));
-        let id = format!(
-            "{}:{}:{name}",
-            generation.state_token, generation.probe_generation
-        );
-        let focus = device_settings::DeviceSettings::handle_row(&page.rows, &row_key(mode), cx);
-        let activate = select_intent(generation, mode)
-            .filter(|_| enabled)
-            .map(|intent| {
-                intent_activation(
-                    Rc::clone(host),
-                    weak.clone(),
-                    popup,
-                    Rc::clone(&page.open),
-                    page.trigger_target(Choice::Mode),
-                    intent,
-                )
-            });
-        list = list.child(device_settings::choice_option(
-            (id, name),
-            mode.label().to_owned(),
-            reason.clone(),
-            selected,
-            enabled,
-            &focus,
-            regions,
-            activate,
-        ));
-        // A disabled mode keeps its typed reason visible.
-        if !enabled && !reason.is_empty() {
-            list = list.child(
-                device_settings::label(&reason, LabelVariant::Note)
-                    .id(format!(
-                        "{FRAME_GENERATION_SELECTOR_ID}_reason_{}",
-                        row_key(mode)
-                    ))
-                    .w_full(),
-            );
-        }
-    }
+    let activate = switch
+        .enabled
+        .then(|| select_intent(generation, switch.target))
+        .flatten()
+        .map(|intent| switch_activation(Rc::clone(host), weak.clone(), popup, intent));
+    let switch_control = mode_switch_control(
+        FRAME_GENERATION_TOGGLE_ID,
+        SWITCH_LABEL,
+        &accessible,
+        switch.checked,
+        switch.enabled,
+        // Retain focus tracking only when this control already holds focus:
+        // an accepted toggle's reopen transition disables the switch, and
+        // dropping tracking would lose keyboard focus to the popup's first
+        // target. A switch unavailable from the start never had focus, so
+        // it gets neither a tab stop nor tracking.
+        page.mode_toggle.is_focused(window),
+        &page.mode_toggle,
+        regions,
+        activate,
+    );
 
     let lines = status_lines(generation);
     let install = install_intent(generation).map(|intent| {
@@ -688,10 +814,19 @@ pub(super) fn paint(
         .w_full()
     });
 
-    let mode = page_group()
+    let mut mode = page_group()
         .child(device_settings::label("Frame generation", LabelVariant::Secondary).w_full())
-        .child(trigger)
-        .when(mode_open, |body| body.child(list));
+        .child(switch_control);
+    if let Some(reason) = &switch.reason {
+        mode = mode.child(
+            device_settings::label(reason, LabelVariant::Note)
+                .id(format!(
+                    "{FRAME_GENERATION_TOGGLE_ID}_reason_{}",
+                    row_key(switch.target)
+                ))
+                .w_full(),
+        );
+    }
     let mut viewport = viewport.child(mode);
     if let Some(selector) = gpu_selector {
         // A nested list no taller than the outer viewport can be revealed

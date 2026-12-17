@@ -6913,6 +6913,50 @@ mod tests {
                 drop(driver);
             })
         }
+
+        /// GPUI switch-test seam: completing a reopen drives the mock native
+        /// lifecycle exactly like the runtime tests above, through the same
+        /// `complete_profile_source`, without touching production runtime.
+        /// The completer finishes the pending reopen and returns a fresh
+        /// poll update for the host to consume.
+        pub(crate) fn for_framegen_switch_test() -> (
+            Self,
+            impl FnMut(&mut Self) -> UiUpdate,
+            impl FnOnce(&mut Self),
+        ) {
+            use std::cell::RefCell;
+
+            let (runtime, drivers, driver) = frame_generation_gpu_fixture();
+            let drivers = Rc::new(RefCell::new(drivers));
+            let current = Rc::new(RefCell::new(Some(driver)));
+            let complete = {
+                let drivers = Rc::clone(&drivers);
+                let current = Rc::clone(&current);
+                move |runtime: &mut CaptureRuntime| -> UiUpdate {
+                    let old = current.borrow_mut().take();
+                    let update = runtime.poll();
+                    let driver = complete_profile_source(runtime, &drivers.borrow(), update, old);
+                    *current.borrow_mut() = Some(driver);
+                    // Completion polls above already published internally;
+                    // force one fresh snapshot for the host to consume.
+                    runtime.ui.snapshot = None;
+                    runtime.dirty = true;
+                    runtime.poll()
+                }
+            };
+            let cleanup = move |runtime: &mut CaptureRuntime| {
+                assert!(drivers.borrow_mut().try_recv().is_err());
+                cleanup(runtime);
+                let driver = current
+                    .borrow_mut()
+                    .take()
+                    .expect("mock driver retained by switch fixture");
+                assert!(driver.destroyed.recv().is_ok());
+                // Keep the mock backend's event sender alive for the whole UI test.
+                drop(driver);
+            };
+            (runtime, complete, cleanup)
+        }
     }
 
     #[test]

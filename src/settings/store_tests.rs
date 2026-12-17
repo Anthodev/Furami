@@ -1097,7 +1097,7 @@ fn encode_video_error(video: VideoRequest) -> crate::settings::schema::EncodeErr
     let last_source = Some(settings.video.identity.clone());
     let document = StoredDocument {
         profiles: SourceProfiles::new(vec![
-            SourceProfile::new(ProfileBinding::Serial, settings).unwrap(),
+            SourceProfile::new(ProfileBinding::Serial, settings, None).unwrap(),
         ])
         .unwrap(),
         last_source,
@@ -2050,11 +2050,11 @@ fn legacy_retired_values_are_ignored_lazily_and_v3_preserves_every_remaining_fie
     };
     for version in [1, 2] {
         let entries = if version == 1 {
-            vec![SourceProfile::new(ProfileBinding::Serial, a.clone()).unwrap()]
+            vec![SourceProfile::new(ProfileBinding::Serial, a.clone(), None).unwrap()]
         } else {
             vec![
-                SourceProfile::new(ProfileBinding::Serial, a.clone()).unwrap(),
-                SourceProfile::new(ProfileBinding::Topology, b.clone()).unwrap(),
+                SourceProfile::new(ProfileBinding::Serial, a.clone(), None).unwrap(),
+                SourceProfile::new(ProfileBinding::Topology, b.clone(), None).unwrap(),
             ]
         };
         let expected = StoredDocument {
@@ -2665,6 +2665,207 @@ fn source_profiles_round_trip_all_settings_and_globals_without_cross_source_inhe
             .is_none()
     );
     assert!(!fs::read_to_string(path).unwrap().contains("\"applied\""));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn frame_generation_gpu_round_trips_and_absent_key_defaults_to_none() {
+    let directory = temp_dir("framegen-gpu-roundtrip");
+    let path = settings_path(&directory);
+    let (mut store, _) = SettingsStore::load(path.clone());
+    let mut profiles = SourceProfiles::default();
+    profiles.upsert_verified(&applied_settings(draft_settings()), ProfileBinding::Serial);
+    assert!(profiles.set_frame_generation_gpu(&identity(), true, [7; 16]));
+    // The nil UUID is never a candidate: refused without disturbing the choice.
+    assert!(!profiles.set_frame_generation_gpu(&identity(), true, [0; 16]));
+    assert_eq!(
+        profiles
+            .lookup_profile(&identity(), true)
+            .unwrap()
+            .frame_generation_gpu(),
+        Some([7; 16])
+    );
+    store
+        .save_profiles(&profiles, Some(&identity()), preferences())
+        .unwrap();
+    let wire: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(wire["schema_version"], 3);
+    assert_eq!(
+        wire["profiles"][0]["frame_generation_gpu"],
+        serde_json::Value::Array(vec![serde_json::Value::from(7); 16])
+    );
+    let (_, outcome) = SettingsStore::load(path);
+    let LoadOutcome::Loaded { document, .. } = outcome else {
+        panic!("frame-generation GPU document must reload");
+    };
+    assert_eq!(
+        document
+            .profiles
+            .lookup_profile(&identity(), true)
+            .unwrap()
+            .frame_generation_gpu(),
+        Some([7; 16])
+    );
+    fs::remove_dir_all(&directory).unwrap();
+
+    // A profile whose user never chose a GPU omits the key entirely and
+    // reloads as no explicit choice.
+    let directory = temp_dir("framegen-gpu-absent");
+    let path = settings_path(&directory);
+    let (mut store, _) = SettingsStore::load(path.clone());
+    let mut profiles = SourceProfiles::default();
+    profiles.upsert_verified(&applied_settings(draft_settings()), ProfileBinding::Serial);
+    store
+        .save_profiles(&profiles, Some(&identity()), preferences())
+        .unwrap();
+    let wire: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(wire["schema_version"], 3);
+    assert!(wire["profiles"][0].get("frame_generation_gpu").is_none());
+    let (_, outcome) = SettingsStore::load(path);
+    let LoadOutcome::Loaded { document, .. } = outcome else {
+        panic!("gpu-less document must reload");
+    };
+    assert_eq!(
+        document
+            .profiles
+            .lookup_profile(&identity(), true)
+            .unwrap()
+            .frame_generation_gpu(),
+        None
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn frame_generation_gpu_rejects_null_wrong_length_duplicate_and_nil() {
+    let directory = temp_dir("framegen-gpu-refusals");
+    let path = settings_path(&directory);
+    let (mut store, _) = SettingsStore::load(path.clone());
+    let mut profiles = SourceProfiles::default();
+    profiles.upsert_verified(&applied_settings(draft_settings()), ProfileBinding::Serial);
+    assert!(profiles.set_frame_generation_gpu(&identity(), true, [7; 16]));
+    store
+        .save_profiles(&profiles, Some(&identity()), preferences())
+        .unwrap();
+    let base = fs::read_to_string(&path).unwrap();
+    // Presence guard: the well-formed document loads, so the refusals below
+    // exercise the GPU value boundary, not a broken fixture.
+    let (_, outcome) = SettingsStore::load(path.clone());
+    assert!(matches!(outcome, LoadOutcome::Loaded { .. }));
+
+    let array =
+        |len: usize, value: u8| serde_json::Value::Array(vec![serde_json::Value::from(value); len]);
+    let mutated = |label: &str, value: serde_json::Value| {
+        let mut wire: serde_json::Value = serde_json::from_str(&base).unwrap();
+        wire["profiles"][0]["frame_generation_gpu"] = value;
+        refused_schema(&directory, label, &wire.to_string());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            wire.to_string().as_bytes(),
+            "{label}"
+        );
+    };
+    mutated("gpu null", serde_json::Value::Null);
+    mutated("gpu short array", array(15, 7));
+    mutated("gpu long array", array(17, 7));
+    mutated("gpu nil uuid", array(16, 0));
+    mutated("gpu string", serde_json::Value::String("[7,7]".to_owned()));
+    let segment = format!("\"frame_generation_gpu\":{}", array(16, 7));
+    assert!(base.contains(&segment), "fixture must carry the GPU key");
+    let duplicated = base.replacen(&segment, &format!("{segment},{segment}"), 1);
+    refused_schema(&directory, "gpu duplicate key", &duplicated);
+    assert_eq!(fs::read(&path).unwrap(), duplicated.as_bytes());
+
+    assert!(matches!(
+        SourceProfile::new(ProfileBinding::Serial, draft_settings(), Some([0; 16])),
+        Err(ProfileValidationError::NilFrameGenerationGpu)
+    ));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn upsert_with_gpu_fills_existing_entry_without_choice_and_preserves_saved_choice() {
+    let mut profiles = SourceProfiles::default();
+    profiles.upsert_verified(&applied_settings(draft_settings()), ProfileBinding::Serial);
+    assert_eq!(
+        profiles
+            .lookup_profile(&identity(), true)
+            .unwrap()
+            .frame_generation_gpu(),
+        None
+    );
+    // A choice supplied with a later verified save fills the existing
+    // entry that has no choice yet instead of being discarded.
+    profiles.upsert_verified_with_frame_generation_gpu(
+        &applied_settings(draft_settings()),
+        ProfileBinding::Serial,
+        Some([8; 16]),
+    );
+    assert_eq!(
+        profiles
+            .lookup_profile(&identity(), true)
+            .unwrap()
+            .frame_generation_gpu(),
+        Some([8; 16])
+    );
+    // Once saved, a later upsert never overwrites the choice.
+    profiles.upsert_verified_with_frame_generation_gpu(
+        &applied_settings(draft_settings()),
+        ProfileBinding::Serial,
+        Some([9; 16]),
+    );
+    assert_eq!(
+        profiles
+            .lookup_profile(&identity(), true)
+            .unwrap()
+            .frame_generation_gpu(),
+        Some([8; 16])
+    );
+    // A nil UUID fills nothing.
+    let mut profiles = SourceProfiles::default();
+    profiles.upsert_verified(&applied_settings(draft_settings()), ProfileBinding::Serial);
+    profiles.upsert_verified_with_frame_generation_gpu(
+        &applied_settings(draft_settings()),
+        ProfileBinding::Serial,
+        Some([0; 16]),
+    );
+    assert_eq!(
+        profiles
+            .lookup_profile(&identity(), true)
+            .unwrap()
+            .frame_generation_gpu(),
+        None
+    );
+}
+
+#[test]
+fn frame_generation_gpu_key_is_refused_in_v2_documents() {
+    let directory = temp_dir("framegen-gpu-v2-refusal");
+    let path = settings_path(&directory);
+    let serial = wire_profile("serial", APPLIED);
+    // Presence guard: the same v2 profile without the GPU key loads.
+    let plain = v2_document(&format!("[{serial}]"), "null");
+    fs::write(&path, &plain).unwrap();
+    let (_, outcome) = SettingsStore::load(path.clone());
+    assert!(
+        matches!(outcome, LoadOutcome::Loaded { .. }),
+        "v2 profile without the GPU key must load"
+    );
+    // The GPU key is version-3-only: a v2 document carrying even a valid
+    // UUID is refused whole, never migrated.
+    let gpu = vec![7_u8; 16];
+    let gpu_json = serde_json::Value::Array(
+        gpu.iter()
+            .map(|value| serde_json::Value::from(*value))
+            .collect(),
+    );
+    let with_gpu =
+        format!(r#"{{"binding":"serial","settings":{APPLIED},"frame_generation_gpu":{gpu_json}}}"#);
+    let document = v2_document(&format!("[{with_gpu}]"), "null");
+    refused_schema(&directory, "gpu key in v2", &document);
+    assert_eq!(fs::read(&path).unwrap(), document.as_bytes());
     fs::remove_dir_all(directory).unwrap();
 }
 
@@ -3285,7 +3486,7 @@ fn encode_invalid_profile_settings_refuses_before_writing_and_keeps_the_committe
     let mut invalid = draft_settings();
     invalid.video.resolved_fourcc = None;
     let invalid = SourceProfiles::new(vec![
-        SourceProfile::new(ProfileBinding::Serial, invalid).unwrap(),
+        SourceProfile::new(ProfileBinding::Serial, invalid, None).unwrap(),
     ])
     .unwrap();
     assert!(matches!(

@@ -16,6 +16,9 @@ pub enum ProfileBinding {
 pub struct SourceProfile {
     binding: ProfileBinding,
     settings: DraftSettings,
+    /// The user's frame-generation GPU choice for this source, when one was
+    /// ever made. The frame-generation mode itself stays session-only.
+    frame_generation_gpu: Option<[u8; 16]>,
 }
 
 impl SourceProfile {
@@ -23,11 +26,19 @@ impl SourceProfile {
     pub(crate) fn new(
         binding: ProfileBinding,
         settings: DraftSettings,
+        frame_generation_gpu: Option<[u8; 16]>,
     ) -> Result<Self, ProfileValidationError> {
         if binding == ProfileBinding::Serial && settings.video.identity.serial().is_none() {
             return Err(ProfileValidationError::SerialWithoutSerial);
         }
-        Ok(Self { binding, settings })
+        if frame_generation_gpu == Some([0; 16]) {
+            return Err(ProfileValidationError::NilFrameGenerationGpu);
+        }
+        Ok(Self {
+            binding,
+            settings,
+            frame_generation_gpu,
+        })
     }
 
     pub fn binding(&self) -> ProfileBinding {
@@ -36,6 +47,10 @@ impl SourceProfile {
 
     pub fn settings(&self) -> &DraftSettings {
         &self.settings
+    }
+
+    pub fn frame_generation_gpu(&self) -> Option<[u8; 16]> {
+        self.frame_generation_gpu
     }
 }
 
@@ -74,6 +89,8 @@ pub enum ProfileValidationError {
     MixedBindings,
     #[error("last_source does not identify a profile in this document")]
     InvalidLastSource,
+    #[error("frame-generation GPU UUID must not be nil")]
+    NilFrameGenerationGpu,
 }
 
 impl SourceProfiles {
@@ -109,17 +126,56 @@ impl SourceProfiles {
     }
 
     pub fn lookup(&self, selected: &DeviceIdentity, serial_unique: bool) -> Option<&DraftSettings> {
-        let binding = self.binding_for(selected, serial_unique);
-        self.entries
-            .iter()
-            .find(|profile| match binding {
-                ProfileBinding::Serial => {
-                    profile.binding == ProfileBinding::Serial
-                        && same_serial_group(&profile.settings.video.identity, selected)
-                }
-                ProfileBinding::Topology => profile.settings.video.identity == *selected,
-            })
+        self.lookup_profile(selected, serial_unique)
             .map(SourceProfile::settings)
+    }
+
+    pub fn lookup_profile(
+        &self,
+        selected: &DeviceIdentity,
+        serial_unique: bool,
+    ) -> Option<&SourceProfile> {
+        let binding = self.binding_for(selected, serial_unique);
+        self.entries.iter().find(|profile| match binding {
+            ProfileBinding::Serial => {
+                profile.binding == ProfileBinding::Serial
+                    && same_serial_group(&profile.settings.video.identity, selected)
+            }
+            ProfileBinding::Topology => profile.settings.video.identity == *selected,
+        })
+    }
+
+    fn find_mut(
+        &mut self,
+        selected: &DeviceIdentity,
+        binding: ProfileBinding,
+    ) -> Option<&mut SourceProfile> {
+        self.entries.iter_mut().find(|profile| match binding {
+            ProfileBinding::Serial => same_serial_group(&profile.settings.video.identity, selected),
+            ProfileBinding::Topology => profile.settings.video.identity == *selected,
+        })
+    }
+
+    /// Record the frame-generation GPU choice on the matched profile.
+    /// Returns false when no profile matches (the caller keeps a pending
+    /// choice) or when the UUID is nil, which no probe ever offers.
+    pub fn set_frame_generation_gpu(
+        &mut self,
+        selected: &DeviceIdentity,
+        serial_unique: bool,
+        uuid: [u8; 16],
+    ) -> bool {
+        if uuid == [0; 16] {
+            return false;
+        }
+        let binding = self.binding_for(selected, serial_unique);
+        match self.find_mut(selected, binding) {
+            Some(profile) => {
+                profile.frame_generation_gpu = Some(uuid);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn binding_for(&self, selected: &DeviceIdentity, serial_unique: bool) -> ProfileBinding {
@@ -133,7 +189,19 @@ impl SourceProfiles {
     /// The applied receipt is the settings authority. A binding captured before
     /// a subsequent collision may become more restrictive, never less so.
     pub fn upsert_verified(&mut self, applied: &AppliedSettings, binding: ProfileBinding) {
-        self.upsert_profile(applied, binding, None);
+        self.upsert_profile(applied, binding, None, None);
+    }
+
+    /// Like `upsert_verified`, but a brand-new entry starts from the supplied
+    /// frame-generation GPU choice (a selection made before the first
+    /// verified receipt). An existing entry keeps its saved choice.
+    pub(crate) fn upsert_verified_with_frame_generation_gpu(
+        &mut self,
+        applied: &AppliedSettings,
+        binding: ProfileBinding,
+        frame_generation_gpu: Option<[u8; 16]>,
+    ) {
+        self.upsert_profile(applied, binding, None, frame_generation_gpu);
     }
 
     /// Project a verified automatic video adaptation without making its
@@ -143,8 +211,9 @@ impl SourceProfiles {
         applied: &AppliedSettings,
         binding: ProfileBinding,
         audio: &AudioSelection,
+        frame_generation_gpu: Option<[u8; 16]>,
     ) {
-        self.upsert_profile(applied, binding, Some(audio));
+        self.upsert_profile(applied, binding, Some(audio), frame_generation_gpu);
     }
 
     fn upsert_profile(
@@ -152,6 +221,7 @@ impl SourceProfiles {
         applied: &AppliedSettings,
         binding: ProfileBinding,
         preserved_audio: Option<&AudioSelection>,
+        initial_frame_generation_gpu: Option<[u8; 16]>,
     ) {
         let settings = applied.settings();
         let identity = &settings.video.identity;
@@ -176,13 +246,24 @@ impl SourceProfiles {
                 .audio
                 .clone_from(preserved_audio.unwrap_or(&settings.audio));
             profile.settings.renderer.clone_from(&settings.renderer);
+            // A choice supplied for this save (e.g. pending from before the
+            // first verified receipt) fills an entry that has none yet; an
+            // existing saved choice is never overwritten by an upsert.
+            if profile.frame_generation_gpu.is_none() {
+                profile.frame_generation_gpu =
+                    initial_frame_generation_gpu.filter(|uuid| *uuid != [0; 16]);
+            }
         } else {
             let settings = DraftSettings {
                 video: settings.video.clone(),
                 audio: preserved_audio.unwrap_or(&settings.audio).clone(),
                 renderer: settings.renderer.clone(),
             };
-            self.entries.push(SourceProfile { binding, settings });
+            self.entries.push(SourceProfile {
+                binding,
+                settings,
+                frame_generation_gpu: initial_frame_generation_gpu.filter(|uuid| *uuid != [0; 16]),
+            });
         }
         // Once a Topology profile exists its binding carries this history, so
         // keep only collisions that still have no verified profile.
@@ -197,6 +278,9 @@ impl SourceProfiles {
             let identity = &profile.settings.video.identity;
             if profile.binding == ProfileBinding::Serial && identity.serial().is_none() {
                 return Err(ProfileValidationError::SerialWithoutSerial);
+            }
+            if profile.frame_generation_gpu == Some([0; 16]) {
+                return Err(ProfileValidationError::NilFrameGenerationGpu);
             }
             for other in &self.entries[..index] {
                 if identity == &other.settings.video.identity {

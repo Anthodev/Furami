@@ -50,6 +50,7 @@ use super::{
     chrome::Popup,
     companion_view::{CompanionView, PanelBounds, measure_panel},
     controls::{Activate, Activation, HitRegions, rate_fps},
+    frame_generation,
     text_field::TextField,
 };
 
@@ -67,6 +68,8 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const RIBBON_HEIGHT: f32 = brume::CONTROL_HEIGHT + 2. * brume::DIVIDER_WIDTH;
 const RIBBON_INSET: f32 = brume::GAP_SMALL + brume::DIVIDER_WIDTH;
 const RIBBON_ICON: f32 = 16.;
+/// Mini lock overlaid on the frame-generation pictogram while disabled.
+const FRAME_GENERATION_LOCK_SIZE: f32 = 9.;
 const RIBBON_FOCUS_BORDER: f32 = 2.;
 const RIBBON_DENSE_PADDING: f32 = 3.;
 const RIBBON_DENSE_GAP: f32 = 2.;
@@ -115,26 +118,42 @@ impl SelectorKind {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Element id of the ribbon's frame-generation toggle.
+const FRAME_GENERATION_ID: &str = "ribbon-frame-generation";
+/// The toggle's painted value; its on/off state is in the cell's styling and
+/// accessible name.
+const FRAME_GENERATION_VALUE: &str = "2×";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RibbonControl {
     Picker(SelectorKind),
+    FrameGeneration,
     Window,
 }
 
+const RIBBON_CELLS: usize = RibbonControl::ALL.len();
+
 impl RibbonControl {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Picker(SelectorKind::Source),
         Self::Picker(SelectorKind::Output),
         Self::Picker(SelectorKind::Size),
         Self::Picker(SelectorKind::Rate),
+        Self::FrameGeneration,
         Self::Window,
     ];
 
     fn selector(self) -> Option<SelectorKind> {
         match self {
             Self::Picker(kind) => Some(kind),
-            Self::Window => None,
+            Self::FrameGeneration | Self::Window => None,
         }
+    }
+
+    /// Whether the cell paints a value after its icon. The window toggle is
+    /// icon-only: its state stays in its accessible name and hint.
+    fn shows_value(self) -> bool {
+        self != Self::Window
     }
 
     fn presentation(self, fullscreen: bool) -> (&'static str, &'static str, &'static str) {
@@ -144,16 +163,21 @@ impl RibbonControl {
             Self::Picker(Output) => ("ribbon-output", "headphones"),
             Self::Picker(Size) => ("ribbon-resolution", "device-desktop"),
             Self::Picker(Rate) => ("ribbon-rate", "activity"),
+            // Replaced in `paint_ribbon` by `frame_generation_icon`, the
+            // only place that knows both `checked` and `enabled`.
+            Self::FrameGeneration => (FRAME_GENERATION_ID, "bolt-off"),
             Self::Window => (
                 "ribbon-fullscreen",
-                if fullscreen { "minimize" } else { "browser" },
+                if fullscreen { "minimize" } else { "maximize" },
             ),
         };
-        (
-            id,
-            icon,
-            self.selector().map_or("Window", SelectorKind::title),
-        )
+        let title = match self {
+            Self::Picker(kind) => kind.title(),
+            Self::FrameGeneration => frame_generation::SWITCH_LABEL,
+            Self::Window if fullscreen => "Exit full screen",
+            Self::Window => "Enter full screen",
+        };
+        (id, icon, title)
     }
 
     fn focus(self, top: &TopChrome) -> &FocusHandle {
@@ -162,8 +186,24 @@ impl RibbonControl {
             Self::Picker(SelectorKind::Output) => &top.audio,
             Self::Picker(SelectorKind::Size) => &top.resolution,
             Self::Picker(SelectorKind::Rate) => &top.rate,
+            Self::FrameGeneration => &top.frame_generation,
             Self::Window => &top.fullscreen,
         }
+    }
+}
+
+/// Frame-generation pictogram and its disabled-only lock overlay. Disabled
+/// takes precedence over checked (including during reopen): the bolt-off is
+/// attenuated (via the caller's `DISABLED_TEXT` tint) and the lock gives a
+/// shape cue beyond colour alone. Enabled checked shows the plain bolt,
+/// enabled unchecked the plain bolt-off.
+fn frame_generation_icon(checked: bool, enabled: bool) -> (&'static str, bool) {
+    if enabled && checked {
+        ("bolt", false)
+    } else if enabled {
+        ("bolt-off", false)
+    } else {
+        ("bolt-off", true)
     }
 }
 
@@ -235,51 +275,81 @@ fn decimal_token(value: &str) -> Option<u64> {
 struct RibbonLayout {
     left: f32,
     width: f32,
-    cell_widths: [f32; 5],
+    cell_widths: [f32; RIBBON_CELLS],
     truncated: [bool; 2],
     padding: f32,
     gap: f32,
 }
 
 impl RibbonLayout {
-    fn chrome(padding: f32, gap: f32) -> (f32, f32) {
-        let cell = RIBBON_ICON + brume::GAP_SMALL + 2. * padding;
-        let frame = 2. * RIBBON_INSET + 4. * gap;
-        (cell, frame)
+    /// Cell widths around values `text` wide. A value cell adds the
+    /// icon-to-text gap and its value; the icon-only window toggle ignores its
+    /// entry.
+    fn cells(text: [f32; RIBBON_CELLS], padding: f32) -> [f32; RIBBON_CELLS] {
+        let icon = RIBBON_ICON + 2. * padding;
+        std::array::from_fn(|index| {
+            if RibbonControl::ALL[index].shows_value() {
+                icon + brume::GAP_SMALL + text[index]
+            } else {
+                icon
+            }
+        })
     }
 
-    fn fit(window: &Window, values: &[SharedString; 5]) -> (Self, f32) {
+    /// Insets around the cells and the gaps between them.
+    fn frame(gap: f32) -> f32 {
+        2. * RIBBON_INSET + (RIBBON_CELLS - 1) as f32 * gap
+    }
+
+    /// Width of everything but the two device names, the only values that
+    /// are ever shortened.
+    fn fixed(mut text: [f32; RIBBON_CELLS], padding: f32, gap: f32) -> f32 {
+        text[..2].fill(0.);
+        Self::frame(gap) + Self::cells(text, padding).iter().sum::<f32>()
+    }
+
+    /// A smaller font when the values that are never shortened (resolution,
+    /// framerate, frame generation) cannot share one dense line at this
+    /// width with two font sizes left for the device names; `None` keeps the
+    /// font.
+    fn shrunk_font(viewport_width: f32, text: [f32; RIBBON_CELLS], font_size: f32) -> Option<f32> {
+        let chrome = Self::fixed([0.; RIBBON_CELLS], RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP);
+        let fixed = Self::fixed(text, RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP) - chrome;
+        let limit = viewport_width - 2. * brume::WINDOW_MARGIN - chrome - 2. * font_size;
+        (fixed > limit && limit > 0.).then(|| font_size * limit / fixed)
+    }
+
+    fn fit(window: &Window, texts: &[SharedString; RIBBON_CELLS]) -> (Self, f32) {
         let width = f32::from(window.viewport_size().width);
         let mut font_size = brume::FONT_SIZE;
         let measure = |font_size| {
-            values
-                .each_ref()
-                .map(|value| text_width(window, value, font_size))
+            texts.each_ref().map(|text| {
+                if text.is_empty() {
+                    0.
+                } else {
+                    text_width(window, text, font_size)
+                }
+            })
         };
         let mut text = measure(font_size);
-        let fixed: f32 = text[2..].iter().sum();
-        let (cell, frame) = Self::chrome(RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP);
-        let limit = width - 2. * brume::WINDOW_MARGIN - frame - 5. * cell - 2. * font_size;
-        if fixed > limit && limit > 0. {
-            font_size *= limit / fixed;
+        if let Some(shrunk) = Self::shrunk_font(width, text, font_size) {
+            font_size = shrunk;
             text = measure(font_size);
         }
         (Self::new(width, text), font_size)
     }
 
-    fn new(viewport_width: f32, mut text: [f32; 5]) -> Self {
+    fn new(viewport_width: f32, mut text: [f32; RIBBON_CELLS]) -> Self {
         let available = (viewport_width - 2. * brume::WINDOW_MARGIN).max(1.);
-        let (full_cell, full_frame) = Self::chrome(6., 4.);
-        let (padding, gap) = if text.iter().sum::<f32>() + 5. * full_cell + full_frame <= available
-        {
+        let natural = Self::frame(4.) + Self::cells(text, 6.).iter().sum::<f32>();
+        let (padding, gap) = if natural <= available {
             (6., 4.)
         } else {
             (RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP)
         };
-        let (cell, frame) = Self::chrome(padding, gap);
 
-        let [source, output, size, rate, window] = text;
-        let budget = (available - frame - 5. * cell - size - rate - window).max(0.);
+        let [source, output, ..] = text;
+        let budget = (available - Self::fixed(text, padding, gap)).max(0.);
         let remaining = budget - source;
         let output_budget = if remaining >= output.min(RIBBON_OUTPUT_PREVIEW) {
             remaining
@@ -290,8 +360,8 @@ impl RibbonLayout {
         text[0] = source.min(budget - text[1]);
         let truncated = [text[0] < source, text[1] < output];
 
-        let cell_widths = text.map(|value| value + cell);
-        let width = frame + cell_widths.iter().sum::<f32>();
+        let cell_widths = Self::cells(text, padding);
+        let width = Self::frame(gap) + cell_widths.iter().sum::<f32>();
         Self {
             left: (viewport_width - width) * 0.5,
             width,
@@ -353,6 +423,12 @@ pub(super) fn below_ribbon() -> f32 {
 
 fn accepts_chrome(state: &HostState) -> bool {
     state.accepts_input() && state.view.close_dialog.is_empty() && state.overlay_opacity > 0.
+}
+
+/// The gate every ribbon control dispatches through: chrome input accepted
+/// and no popup covering the ribbon.
+pub(super) fn ribbon_accepts(state: &HostState) -> bool {
+    accepts_chrome(state) && state.chrome.popup().is_none()
 }
 
 // ── HostState extension (guarded dispatch, the action()/activate() pattern) ─
@@ -497,7 +573,7 @@ fn ribbon_activate(
     Rc::new(move |source, window, cx| {
         let changed = {
             let mut state = state.borrow_mut();
-            if !accepts_chrome(&state) || state.chrome.popup().is_some() {
+            if !ribbon_accepts(&state) {
                 return;
             }
             let changed = match kind {
@@ -576,6 +652,7 @@ pub(super) struct TopChrome {
     audio: FocusHandle,
     resolution: FocusHandle,
     rate: FocusHandle,
+    frame_generation: FocusHandle,
     fullscreen: FocusHandle,
     popup_root: FocusHandle,
     refresh: FocusHandle,
@@ -594,6 +671,7 @@ impl TopChrome {
             audio: cx.focus_handle(),
             resolution: cx.focus_handle(),
             rate: cx.focus_handle(),
+            frame_generation: cx.focus_handle(),
             fullscreen: cx.focus_handle(),
             popup_root: cx.focus_handle(),
             refresh: cx.focus_handle(),
@@ -878,9 +956,9 @@ pub(super) fn popup_root(top: &TopChrome) -> FocusHandle {
     top.popup_root.clone()
 }
 
-/// The chrome Tab chain contributed by the top chrome: the five ribbon cells
-/// when no popup is open, otherwise the open selector surface's reachable
-/// controls in visual order. Entries the companion appends after these (the
+/// The chrome Tab chain contributed by the top chrome: the ribbon cells (the
+/// frame-generation toggle only while enabled) when no popup is open,
+/// otherwise the open selector surface's reachable controls in visual order. Entries the companion appends after these (the
 /// volume rail, later the bottom tool) must only be added while no popup is
 /// open, matching their paint conditions.
 pub(super) fn chrome_targets(top: &TopChrome, state: &HostState, cx: &App) -> Vec<FocusTarget> {
@@ -899,11 +977,15 @@ pub(super) fn chrome_targets(top: &TopChrome, state: &HostState, cx: &App) -> Ve
 
 fn ribbon_targets(top: &TopChrome, state: &HostState) -> Vec<FocusTarget> {
     // The projected snapshot gates every ribbon control.
-    if state.view.snapshot.is_none() {
+    let Some(snapshot) = state.view.snapshot.as_deref() else {
         return Vec::new();
-    }
+    };
+    // A disabled frame-generation toggle is no Tab stop, even while it keeps
+    // the focus it held when a toggle started the capture reopen.
+    let frame_generation = frame_generation::mode_switch(&snapshot.frame_generation).enabled;
     RibbonControl::ALL
         .into_iter()
+        .filter(|control| *control != RibbonControl::FrameGeneration || frame_generation)
         .map(|control| FocusTarget::plain(control.focus(top)))
         .collect()
 }
@@ -1046,7 +1128,9 @@ pub(super) fn paint(
     let state = host.borrow();
     let snapshot = state.view.snapshot.as_deref();
     let fullscreen = state.view.fullscreen;
-    let values = ribbon_values(snapshot, fullscreen);
+    let values = ribbon_values(snapshot);
+    let generation = snapshot.map(|snapshot| &snapshot.frame_generation);
+    let mode_switch = generation.map(frame_generation::mode_switch);
     let viewport = window.viewport_size();
     let (layout, font_size) = RibbonLayout::fit(window, &values);
     let picker = popup.and_then(|popup| SelectorKind::from_invoker(popup.invoker));
@@ -1082,7 +1166,46 @@ pub(super) fn paint(
     let mut hint_element = None;
     for (index, (control, value)) in RibbonControl::ALL.into_iter().zip(values).enumerate() {
         let (id, icon, title) = control.presentation(fullscreen);
-        let name: SharedString = format!("{title}: {value}").into();
+        let is_framegen = control == RibbonControl::FrameGeneration;
+        let checked = is_framegen && mode_switch.as_ref().is_some_and(|mode| mode.checked);
+        let activation = if !interactive {
+            None
+        } else if is_framegen {
+            generation.and_then(|generation| {
+                frame_generation::ribbon_activation(host, weak.clone(), generation)
+            })
+        } else {
+            Some(ribbon_activate(
+                Rc::clone(host),
+                weak.clone(),
+                control.selector(),
+            ))
+        };
+        let enabled = activation.is_some();
+        let (icon, show_lock) = if is_framegen {
+            frame_generation_icon(checked, enabled)
+        } else {
+            (icon, false)
+        };
+        let name: SharedString = if is_framegen {
+            let status = if !enabled {
+                "Unavailable"
+            } else if checked {
+                "On"
+            } else {
+                "Off"
+            };
+            let reason = mode_switch.as_ref().and_then(|mode| mode.reason.as_deref());
+            match reason {
+                Some(reason) => format!("{title}: {status} — {reason}"),
+                None => format!("{title}: {status}"),
+            }
+            .into()
+        } else if control == RibbonControl::Window {
+            title.into()
+        } else {
+            format!("{title}: {value}").into()
+        };
         if hint == Some(control) {
             hint_element = Some(paint_hint(
                 name.clone(),
@@ -1091,7 +1214,9 @@ pub(super) fn paint(
                 window,
             ));
         }
-        let tint = if snapshot.is_some() {
+        let tint = if checked && enabled {
+            brume::ACCENT
+        } else if snapshot.is_some() && (!is_framegen || enabled) {
             brume::SECONDARY
         } else {
             brume::DISABLED_TEXT
@@ -1118,47 +1243,63 @@ pub(super) fn paint(
             )
             .role(Role::Button)
             .aria_label(name)
-            .tab_stop(interactive)
-            .when(control == RibbonControl::Window, |cell| {
-                cell.aria_description(if fullscreen {
-                    "Exit full screen"
-                } else {
-                    "Enter full screen"
-                })
-            })
+            .tab_stop(enabled)
+            .when(checked && enabled, |cell| cell.bg(brume::CONTROL_PRESSED))
             .when(picker.is_some() && picker == control.selector(), |cell| {
                 cell.bg(brume::CONTROL_HOVER)
             })
-            .child(glyph(brume::icon(icon), RIBBON_ICON, tint))
             .child(
                 div()
-                    .text_size(px(font_size))
-                    .text_color(if snapshot.is_some() {
-                        brume::FOREGROUND
-                    } else {
-                        tint
-                    })
-                    .whitespace_nowrap()
-                    .when(layout.truncated.get(index) == Some(&true), |value| {
-                        value.flex_1().min_w(px(0.)).truncate()
-                    })
-                    .child(value),
-            );
+                    .relative()
+                    .w(px(RIBBON_ICON))
+                    .h(px(RIBBON_ICON))
+                    .child(glyph(brume::icon(icon), RIBBON_ICON, tint))
+                    .when(show_lock, |badge| {
+                        badge.child(div().absolute().right(px(-2.)).bottom(px(-2.)).child(glyph(
+                            brume::icon("lock"),
+                            FRAME_GENERATION_LOCK_SIZE,
+                            brume::FOREGROUND,
+                        )))
+                    }),
+            )
+            .when(!control.shows_value(), |cell| cell.justify_center())
+            .when(control.shows_value(), |cell| {
+                cell.child(
+                    div()
+                        .text_size(px(font_size))
+                        .text_color(if snapshot.is_some() && (!is_framegen || enabled) {
+                            brume::FOREGROUND
+                        } else {
+                            tint
+                        })
+                        .whitespace_nowrap()
+                        .when(layout.truncated.get(index) == Some(&true), |value| {
+                            value.flex_1().min_w(px(0.)).truncate()
+                        })
+                        .child(value),
+                )
+            });
+        if enabled || (interactive && is_framegen && focus.is_focused(window)) {
+            cell = cell
+                .track_focus(focus)
+                .focus_visible(|style| style.border_color(brume::ACCENT));
+        }
         if interactive {
             let view = weak.clone();
+            cell = cell
+                .on_hover(move |_, _, cx| {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                })
+                .child(hit_layer(regions, -RIBBON_FOCUS_BORDER));
+        }
+        if let Some(activation) = activation {
             cell = with_activation(
-                cell.track_focus(focus)
-                    .focus_visible(|style| style.border_color(brume::ACCENT))
-                    .hover(|style| style.bg(brume::CONTROL_HOVER))
-                    .active(|style| style.bg(brume::CONTROL_PRESSED))
-                    .on_hover(move |_, _, cx| {
-                        let _ = view.update(cx, |_, cx| cx.notify());
-                    })
-                    .child(hit_layer(regions, -RIBBON_FOCUS_BORDER)),
-                ribbon_activate(Rc::clone(host), weak.clone(), control.selector()),
+                cell.hover(|style| style.bg(brume::CONTROL_HOVER))
+                    .active(|style| style.bg(brume::CONTROL_PRESSED)),
+                activation,
             );
         }
-        ribbon = ribbon.child(cell);
+        ribbon = ribbon.child(cell.debug_selector(|| id.to_owned()));
     }
 
     let mut root = div().child(ribbon).children(hint_element);
@@ -1179,7 +1320,7 @@ pub(super) fn paint(
     root
 }
 
-fn ribbon_values(snapshot: Option<&Snapshot>, fullscreen: bool) -> [SharedString; 5] {
+fn ribbon_values(snapshot: Option<&Snapshot>) -> [SharedString; RIBBON_CELLS] {
     let field = |value: &str, fallback: &'static str| {
         if value.is_empty() {
             SharedString::new_static(fallback)
@@ -1189,11 +1330,8 @@ fn ribbon_values(snapshot: Option<&Snapshot>, fullscreen: bool) -> [SharedString
             value.into()
         }
     };
-    let fullscreen = SharedString::new_static(if fullscreen {
-        "Full screen"
-    } else {
-        "Windowed"
-    });
+    let framegen = SharedString::new_static(FRAME_GENERATION_VALUE);
+    let window = SharedString::new_static("");
     let Some(snapshot) = snapshot else {
         let unavailable = SharedString::new_static("—");
         return [
@@ -1201,7 +1339,8 @@ fn ribbon_values(snapshot: Option<&Snapshot>, fullscreen: bool) -> [SharedString
             "Auto".into(),
             unavailable.clone(),
             unavailable,
-            fullscreen,
+            framegen,
+            window,
         ];
     };
     let resolved = snapshot.applied.as_ref().or(snapshot.last_valid.as_ref());
@@ -1217,7 +1356,8 @@ fn ribbon_values(snapshot: Option<&Snapshot>, fullscreen: bool) -> [SharedString
         resolved
             .and_then(|row| row.rate.as_ref())
             .map_or_else(|| "—".into(), |rate| rate_fps(&rate.text).into()),
-        fullscreen,
+        framegen,
+        window,
     ]
 }
 
@@ -2112,7 +2252,7 @@ mod tests {
 
     #[test]
     fn gpui_host_monoligne_fits_and_centers_a_natural_width_ribbon() {
-        let layout = RibbonLayout::new(960., [86., 29., 80., 63., 62.]);
+        let layout = RibbonLayout::new(960., [86., 29., 80., 63., 16., 0.]);
         let margin = px(brume::WINDOW_MARGIN);
         let popup = layout.picker(gpui::size(px(960.), px(600.)));
         assert_eq!(layout.left + layout.width * 0.5, 480.);
@@ -2124,9 +2264,9 @@ mod tests {
 
     #[test]
     fn gpui_host_monoligne_keeps_the_complete_source_when_the_output_can_shrink() {
-        let values = [170., 220., 98., 68., 64.];
+        let values = [170., 220., 98., 68., 16., 0.];
         let layout = RibbonLayout::new(640., values);
-        let (cell, _) = RibbonLayout::chrome(layout.padding, layout.gap);
+        let cell = RibbonLayout::cells([0.; RIBBON_CELLS], layout.padding)[0];
         assert!(layout.cell_widths[0] >= values[0] + cell);
         assert!(layout.cell_widths[1] >= RIBBON_OUTPUT_PREVIEW + cell);
         assert_eq!(layout.truncated, [false, true]);
@@ -2136,7 +2276,7 @@ mod tests {
 
     #[test]
     fn gpui_host_monoligne_at_480_shortens_only_device_values_and_clamps_the_popup() {
-        let fixed_values = [98., 68., 64.];
+        let fixed_values = [98., 68., 16.];
         let layout = RibbonLayout::new(
             480.,
             [
@@ -2145,6 +2285,7 @@ mod tests {
                 fixed_values[0],
                 fixed_values[1],
                 fixed_values[2],
+                0.,
             ],
         );
         let cell_extra = RIBBON_ICON + brume::GAP_SMALL + 2. * layout.padding;
@@ -2156,14 +2297,36 @@ mod tests {
             .iter()
             .map(|width| width - cell_extra);
         assert!(visible_device_widths.all(|width| (24. ..100.).contains(&width)));
-        assert!(layout.cell_left(4) + layout.cell_widths[4] < 480. - brume::WINDOW_MARGIN);
+        assert_eq!(layout.cell_widths[5], RIBBON_ICON + 2. * layout.padding);
+        assert!(layout.cell_left(5) + layout.cell_widths[5] < 480. - brume::WINDOW_MARGIN);
 
-        let short_output = RibbonLayout::new(480., [450., 29., 98., 68., 64.]);
+        let short_output = RibbonLayout::new(480., [450., 29., 98., 68., 16., 0.]);
         assert_eq!(short_output.cell_widths[1] - cell_extra, 29.);
-        let short = RibbonLayout::new(320., [10.; 5]);
+        let short = RibbonLayout::new(320., [3., 3., 3., 3., 3., 0.]);
         let wide_panel = short.picker(gpui::size(px(320.), px(540.)));
         assert!(wide_panel.origin.x < px(short.left));
         assert_eq!(wide_panel.origin.x + wide_panel.size.width, px(312.));
+    }
+
+    #[test]
+    fn gpui_host_top_chrome_window_button_advertises_the_next_action() {
+        assert_eq!(
+            RibbonControl::Window.presentation(false),
+            ("ribbon-fullscreen", "maximize", "Enter full screen")
+        );
+        assert_eq!(
+            RibbonControl::Window.presentation(true),
+            ("ribbon-fullscreen", "minimize", "Exit full screen")
+        );
+    }
+
+    #[test]
+    fn gpui_host_top_chrome_frame_generation_icon_tracks_checked_and_disabled() {
+        assert_eq!(frame_generation_icon(true, true), ("bolt", false));
+        assert_eq!(frame_generation_icon(false, true), ("bolt-off", false));
+        assert_eq!(frame_generation_icon(false, false), ("bolt-off", true));
+        // Disabled wins over checked, e.g. while reopening after a toggle.
+        assert_eq!(frame_generation_icon(true, false), ("bolt-off", true));
     }
 
     #[test]

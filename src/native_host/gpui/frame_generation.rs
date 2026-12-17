@@ -43,9 +43,9 @@ use super::{
     HostState, brume,
     chrome::Popup,
     companion_view::CompanionView,
-    controls::{self, Activate, HitRegions},
+    controls::{self, Activate, Activation, HitRegions},
     device_settings::{self, LabelVariant},
-    top_chrome::{FocusTarget, apply_reveal},
+    top_chrome::{self, FocusTarget, apply_reveal},
 };
 
 /// Stable element identities. The toggle value is retained from the former
@@ -60,7 +60,9 @@ pub(super) const FRAME_GENERATION_NOTE_ID: &str = "frameGenerationNote";
 const INSTALL_ID: &str = "frameGenerationInstall";
 const INSTALL_STATUS_ID: &str = "frameGenerationInstallStatus";
 
-const SWITCH_LABEL: &str = "Frame generation 2×";
+/// The switch's label, also the title of the ribbon's frame-generation
+/// toggle.
+pub(super) const SWITCH_LABEL: &str = "Frame generation 2×";
 const GPU_LABEL: &str = "Vulkan GPU";
 const GPU_PREFIX: &str = "GPU: ";
 const PROBING_NOTE: &str = "Detecting GPUs…";
@@ -308,6 +310,15 @@ pub(super) fn mode_switch(generation: &FrameGeneration) -> ModeSwitch {
     }
 }
 
+/// The switch's dispatch with the tokens rendered in this frame, or `None`
+/// while the switch is disabled.
+fn switch_intent(generation: &FrameGeneration, switch: &ModeSwitch) -> Option<Intent> {
+    switch
+        .enabled
+        .then(|| select_intent(generation, switch.target))
+        .flatten()
+}
+
 /// Visible/accessible reason for a target row the projection disables
 /// without a typed unavailable reason: GPU detection and the RIFE install
 /// pending states for Twice, and the reopen/transition capture state that
@@ -351,11 +362,17 @@ fn install_intent(generation: &FrameGeneration) -> Option<Intent> {
 // ── Dispatch ────────────────────────────────────────────────────────────────
 
 impl HostState {
-    /// Dispatch one rendered intent. The popup identity is re-checked first;
-    /// the runtime guard then owns staleness and availability, and its
-    /// refusal is projected by consuming the resulting update.
-    fn frame_generation_dispatch(&mut self, popup: Popup, intent: &Intent) -> bool {
-        if !device_settings::accepts_settings(self, popup) {
+    /// Dispatch one rendered intent. The surface it was rendered on is
+    /// re-checked first: the settings popup's identity, or for the ribbon
+    /// (`None`) the gate its other controls share. The runtime guard then owns
+    /// staleness and availability, and its refusal is projected by consuming
+    /// the resulting update.
+    fn frame_generation_dispatch(&mut self, rendered: Option<Popup>, intent: &Intent) -> bool {
+        let accepted = match rendered {
+            Some(popup) => device_settings::accepts_settings(self, popup),
+            None => top_chrome::ribbon_accepts(self),
+        };
+        if !accepted {
             return false;
         }
         match intent {
@@ -402,7 +419,9 @@ fn intent_activation(
     intent: Intent,
 ) -> Activate {
     Rc::new(move |_source, window, cx| {
-        let dispatched = host.borrow_mut().frame_generation_dispatch(popup, &intent);
+        let dispatched = host
+            .borrow_mut()
+            .frame_generation_dispatch(Some(popup), &intent);
         if !dispatched {
             return;
         }
@@ -422,12 +441,38 @@ fn switch_activation(
     intent: Intent,
 ) -> Activate {
     Rc::new(move |_source, _window, cx| {
-        let dispatched = host.borrow_mut().frame_generation_dispatch(popup, &intent);
+        let dispatched = host
+            .borrow_mut()
+            .frame_generation_dispatch(Some(popup), &intent);
         if !dispatched {
             return;
         }
         let _ = view.update(cx, |_, cx| cx.notify());
     })
+}
+
+/// Activation for the ribbon's frame-generation toggle: the switch's rendered
+/// intent dispatched from the ribbon, then a repaint from the runtime
+/// projection, as for the settings switch. Like the ribbon's other controls,
+/// an accessibility activation also asks for chrome focus. `None` while the
+/// switch is disabled, so a disabled toggle never dispatches.
+pub(super) fn ribbon_activation(
+    host: &Rc<RefCell<HostState>>,
+    view: WeakEntity<CompanionView>,
+    generation: &FrameGeneration,
+) -> Option<Activate> {
+    let intent = switch_intent(generation, &mode_switch(generation))?;
+    let host = Rc::clone(host);
+    Some(Rc::new(move |source, _window, cx| {
+        {
+            let mut state = host.borrow_mut();
+            if !state.frame_generation_dispatch(None, &intent) {
+                return;
+            }
+            state.focus_intent |= source == Activation::Accessibility;
+        }
+        let _ = view.update(cx, |_, cx| cx.notify());
+    }))
 }
 
 /// Toggle the GPU list. Opening reads nothing and probes nothing: the probe
@@ -774,10 +819,7 @@ pub(super) fn paint(
         || SWITCH_LABEL.to_owned(),
         |reason| format!("{SWITCH_LABEL}, {reason}"),
     );
-    let activate = switch
-        .enabled
-        .then(|| select_intent(generation, switch.target))
-        .flatten()
+    let activate = switch_intent(generation, &switch)
         .map(|intent| switch_activation(Rc::clone(host), weak.clone(), popup, intent));
     let switch_control = mode_switch_control(
         FRAME_GENERATION_TOGGLE_ID,
@@ -800,7 +842,8 @@ pub(super) fn paint(
     let install = install_intent(generation).map(|intent| {
         let host = Rc::clone(host);
         let activate: Activate = Rc::new(move |_, _, _| {
-            host.borrow_mut().frame_generation_dispatch(popup, &intent);
+            host.borrow_mut()
+                .frame_generation_dispatch(Some(popup), &intent);
         });
         controls::button(
             INSTALL_ID,

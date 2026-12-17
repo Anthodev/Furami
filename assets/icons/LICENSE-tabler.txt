@@ -12,9 +12,9 @@ alpha mask: the GPUI frontend embeds these files and paints each one through
 monochrome sprite in the requested Brume token, so the rendered colour is
 exactly that token.
 
-Icons used: activity, adjustments, alert-triangle, browser, camera, check,
-chevron-down, device-desktop, headphones, maximize, minimize, palette,
-pause, play, refresh, settings, volume, volume-off, x.
+Icons used: activity, adjustments, alert-triangle, bolt, bolt-off, browser,
+camera, check, chevron-down, device-desktop, headphones, lock, maximize,
+minimize, palette, pause, play, refresh, settings, volume, volume-off, x.
 
 --------------------------------------------------------------------------
 Tabler Icons

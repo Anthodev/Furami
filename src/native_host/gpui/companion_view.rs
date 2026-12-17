@@ -1331,6 +1331,15 @@ mod interaction_tests {
 
     #[gpui::test]
     fn gpui_host_framegen_switch_activates_and_retains_focus(cx: &mut TestAppContext) {
+        exercise_framegen_toggle(cx, false);
+    }
+
+    #[gpui::test]
+    fn gpui_host_ribbon_framegen_activates_and_retains_focus(cx: &mut TestAppContext) {
+        exercise_framegen_toggle(cx, true);
+    }
+
+    fn exercise_framegen_toggle(cx: &mut TestAppContext, ribbon: bool) {
         use crate::media::frame_generation::FrameGenerationMode;
 
         let (runtime, mut complete_reopen, cleanup) =
@@ -1353,9 +1362,11 @@ mod interaction_tests {
         host.started = true;
         host.chrome
             .reconcile(true, host.view.snapshot.as_deref(), Instant::now());
-        host.chrome
-            .open_popup(Section::FrameGeneration.invoker(), Instant::now());
-        let popup = host.chrome.popup().expect("frame generation popup");
+        if !ribbon {
+            host.chrome
+                .open_popup(Section::FrameGeneration.invoker(), Instant::now());
+        }
+        let popup = host.chrome.popup();
         let mailbox = Rc::clone(&host.companion_paint);
         let state = Rc::new(RefCell::new(host));
         let (view, cx) = cx.add_window_view(|window, cx| {
@@ -1364,10 +1375,16 @@ mod interaction_tests {
         let switch_handle = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let targets = view.read(cx).focus_targets(cx);
-            assert_eq!(targets.len(), 3, "expected Back, switch, and Vulkan GPU");
-            targets[0].handle.focus(window, cx);
+            let index = if ribbon {
+                assert!(targets.len() >= 6, "expected all six ribbon controls");
+                4
+            } else {
+                assert_eq!(targets.len(), 3, "expected Back, switch, and Vulkan GPU");
+                1
+            };
+            targets[index - 1].handle.focus(window, cx);
             window.draw(cx).clear(cx);
-            targets[1].handle.clone()
+            targets[index].handle.clone()
         });
 
         // Keyboard activation on the focused switch requests Twice; the
@@ -1387,7 +1404,7 @@ mod interaction_tests {
                 FrameGenerationMode::Twice
             );
             assert!(snapshot.intent_error.is_none());
-            assert_eq!(state.chrome.popup(), Some(popup));
+            assert_eq!(state.chrome.popup(), popup);
             assert!(
                 switch_handle.is_focused(window),
                 "accepted toggle must retain focus during reopen"
@@ -1450,10 +1467,12 @@ mod interaction_tests {
                 window.draw(cx).clear(cx);
                 assert!(!switch_handle.is_focused(window));
             });
-            let center = cx
-                .debug_bounds("frameGenerationSelector")
-                .expect("switch painted")
-                .center();
+            let id = if ribbon {
+                "ribbon-frame-generation"
+            } else {
+                "frameGenerationSelector"
+            };
+            let center = cx.debug_bounds(id).expect("switch painted").center();
             cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
             cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
             cx.update(|window, cx| {
@@ -1472,7 +1491,7 @@ mod interaction_tests {
             });
             // Blocked pointer activation during the transition is a no-op.
             let center = cx
-                .debug_bounds("frameGenerationSelector")
+                .debug_bounds(id)
                 .expect("switch painted while retained")
                 .center();
             cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
@@ -1508,7 +1527,9 @@ mod interaction_tests {
             });
         }
 
-        cx.simulate_keystrokes("escape");
+        if !ribbon {
+            cx.simulate_keystrokes("escape");
+        }
         let mut host = state.borrow_mut();
         assert_eq!(host.chrome.popup(), None);
         let RuntimeCoordinator::Capture(runtime) = &mut host.runtime else {

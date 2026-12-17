@@ -169,6 +169,11 @@ struct ProfileDocument<const VERSION: u64> {
 struct Profile<const VERSION: u64> {
     binding: BindingV2,
     settings: Applied<VERSION>,
+    /// Optional for backward compatibility: a document written before the
+    /// frame-generation GPU choice existed has no `frame_generation_gpu`
+    /// key and means no explicit choice. An explicit `null` is a schema
+    /// violation, never "no choice" (manual visitor below).
+    frame_generation_gpu: Option<[u8; 16]>,
 }
 
 impl<'de, const VERSION: u64> Deserialize<'de> for Profile<VERSION> {
@@ -176,16 +181,74 @@ impl<'de, const VERSION: u64> Deserialize<'de> for Profile<VERSION> {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Fields<const VERSION: u64> {
-            binding: BindingV2,
-            settings: Applied<VERSION>,
+        // Not the `object_dto!` derive: `frame_generation_gpu` is
+        // absent-by-default, which a fully strict field set cannot express
+        // without also accepting an explicit null. Everything else keeps
+        // the strict unknown/duplicate/missing-field checks.
+        deserializer.deserialize_map(ProfileVisitor::<VERSION>)
+    }
+}
+
+struct ProfileVisitor<const VERSION: u64>;
+
+impl<'de, const VERSION: u64> Visitor<'de> for ProfileVisitor<VERSION> {
+    type Value = Profile<VERSION>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "a source profile object with binding, settings and optional frame_generation_gpu",
+        )
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut binding: Option<BindingV2> = None;
+        let mut settings: Option<Applied<VERSION>> = None;
+        let mut frame_generation_gpu: Option<Option<[u8; 16]>> = None;
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "binding" => {
+                    if binding.is_some() {
+                        return Err(de::Error::duplicate_field("binding"));
+                    }
+                    binding = Some(map.next_value()?);
+                }
+                "settings" => {
+                    if settings.is_some() {
+                        return Err(de::Error::duplicate_field("settings"));
+                    }
+                    settings = Some(map.next_value()?);
+                }
+                // The GPU choice is a version-3-only key: legacy readers
+                // never wrote it, so a v2 document carrying it is refused
+                // like any other unknown field (the `filters` precedent).
+                "frame_generation_gpu" if VERSION == 3 => {
+                    if frame_generation_gpu.is_some() {
+                        return Err(de::Error::duplicate_field("frame_generation_gpu"));
+                    }
+                    // Present field deserializes `[u8; 16]` directly: an
+                    // explicit null or a wrong-length array is refused,
+                    // only the absent key defaults to no choice.
+                    frame_generation_gpu = Some(Some(map.next_value::<[u8; 16]>()?));
+                }
+                other => {
+                    let fields = if VERSION == 3 {
+                        PROFILE_FIELDS
+                    } else {
+                        LEGACY_PROFILE_FIELDS
+                    };
+                    return Err(de::Error::unknown_field(other, fields));
+                }
+            }
         }
-        let fields: Fields<VERSION> = deserialize_object(deserializer)?;
-        Ok(Self {
-            binding: fields.binding,
-            settings: fields.settings,
+
+        Ok(Profile {
+            binding: binding.ok_or_else(|| de::Error::missing_field("binding"))?,
+            settings: settings.ok_or_else(|| de::Error::missing_field("settings"))?,
+            frame_generation_gpu: frame_generation_gpu.flatten(),
         })
     }
 }
@@ -322,6 +385,8 @@ object_dto! {
 const DOCUMENT_V1_FIELDS: &[&str] = &["schema_version", "applied", "preferences"];
 const PROFILE_DOCUMENT_FIELDS: &[&str] =
     &["schema_version", "profiles", "last_source", "preferences"];
+const PROFILE_FIELDS: &[&str] = &["binding", "settings", "frame_generation_gpu"];
+const LEGACY_PROFILE_FIELDS: &[&str] = &["binding", "settings"];
 const APPLIED_FIELDS: &[&str] = &["video", "audio", "renderer"];
 const LEGACY_APPLIED_FIELDS: &[&str] = &["video", "audio", "renderer", "filters"];
 const IDENTITY_FIELDS: &[&str] = &["vendor_id", "product_id", "topology", "serial"];
@@ -1019,7 +1084,7 @@ fn stored_from_v1(document: DocumentV1) -> Result<StoredDocument, SettingsValida
                 ProfileBinding::Topology
             };
             (
-                SourceProfiles::new(vec![SourceProfile::new(binding, settings)?])?,
+                SourceProfiles::new(vec![SourceProfile::new(binding, settings, None)?])?,
                 Some(identity),
             )
         }
@@ -1046,6 +1111,7 @@ fn stored_from_profiles<const VERSION: u64>(
             Ok(SourceProfile::new(
                 binding,
                 applied_from_dto(profile.settings)?,
+                profile.frame_generation_gpu,
             )?)
         })
         .collect::<Result<Vec<_>, SettingsValidationError>>()?;
@@ -1082,6 +1148,10 @@ impl Serialize for ProfilesWrite<'_> {
         struct ProfileWrite<'a> {
             binding: BindingV2,
             settings: AppliedWrite<'a>,
+            /// Absent until the user chooses a GPU: documents without a
+            /// choice keep their exact pre-choice shape.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            frame_generation_gpu: Option<[u8; 16]>,
         }
         let mut sequence = serializer.serialize_seq(Some(self.0.entries().len()))?;
         for profile in self.0.entries() {
@@ -1090,7 +1160,11 @@ impl Serialize for ProfilesWrite<'_> {
                 ProfileBinding::Topology => BindingV2::Topology,
             };
             let settings = applied_to_dto(profile.settings());
-            sequence.serialize_element(&ProfileWrite { binding, settings })?;
+            sequence.serialize_element(&ProfileWrite {
+                binding,
+                settings,
+                frame_generation_gpu: profile.frame_generation_gpu(),
+            })?;
         }
         sequence.end()
     }

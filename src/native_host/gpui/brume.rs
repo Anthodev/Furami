@@ -137,7 +137,7 @@ pub(super) struct Icon {
     pub(super) bytes: &'static [u8],
 }
 
-const ICONS: [(&str, Icon); 19] = [
+const ICONS: [(&str, Icon); 22] = [
     (
         "activity",
         Icon {
@@ -157,6 +157,20 @@ const ICONS: [(&str, Icon); 19] = [
         Icon {
             path: "icons/adjustments.svg",
             bytes: include_bytes!("../../../assets/icons/adjustments.svg"),
+        },
+    ),
+    (
+        "bolt",
+        Icon {
+            path: "icons/bolt.svg",
+            bytes: include_bytes!("../../../assets/icons/bolt.svg"),
+        },
+    ),
+    (
+        "bolt-off",
+        Icon {
+            path: "icons/bolt-off.svg",
+            bytes: include_bytes!("../../../assets/icons/bolt-off.svg"),
         },
     ),
     (
@@ -199,6 +213,13 @@ const ICONS: [(&str, Icon); 19] = [
         Icon {
             path: "icons/headphones.svg",
             bytes: include_bytes!("../../../assets/icons/headphones.svg"),
+        },
+    ),
+    (
+        "lock",
+        Icon {
+            path: "icons/lock.svg",
+            bytes: include_bytes!("../../../assets/icons/lock.svg"),
         },
     ),
     (
@@ -295,6 +316,10 @@ mod tests {
             assert_eq!(icon.path, format!("icons/{name}.svg"));
             assert!(paths.insert(icon.path), "duplicate icon path {}", icon.path);
         }
+        assert!(icon("bolt").is_some());
+        assert!(icon("bolt-off").is_some());
+        assert!(icon("lock").is_some());
+        assert!(icon("sparkles").is_none());
         assert!(icon("pause").is_some());
         assert!(icon("play").is_some());
         assert!(icon("settings").is_some());

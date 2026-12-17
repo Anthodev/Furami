@@ -23,8 +23,8 @@ use crate::{
     capture::CaptureValidator,
     domain::{
         capture::{
-            AudioAvailability, AudioSelection, AudioSilence, CandidateId, LossEvidence,
-            ObservationEpoch, PlaybackGain, SelectionToken, WatchId, WatchStamp,
+            AudioAvailability, AudioSelection, AudioSilence, CandidateId, CaptureMode,
+            LossEvidence, ObservationEpoch, PlaybackGain, SelectionToken, WatchId, WatchStamp,
         },
         failure::ApplyFailure,
         output::{
@@ -150,6 +150,28 @@ struct PendingSelection {
     origin: SelectionOrigin,
     profile_seed: Option<ProfileSeed>,
 }
+/// Blocking frame-generation discovery: the Vulkan GPU probe and the RIFE
+/// install check, each run on its own worker.
+#[derive(Clone, Copy)]
+struct FrameGenerationDiscovery {
+    gpus: fn() -> Result<GpuInventory, FrameGenerationUnavailable>,
+    rife: fn() -> RifeInstallSnapshot,
+}
+
+impl FrameGenerationDiscovery {
+    const HOST: Self = Self {
+        gpus: frame_generation::probe,
+        rife: check_rife_install,
+    };
+}
+
+fn check_rife_install() -> RifeInstallSnapshot {
+    RifeInstallSnapshot {
+        downloadable: rife_install::download_available(),
+        install: rife_install::load().map_err(|error| rife_load_failure(&error)),
+    }
+}
+
 #[derive(Default)]
 struct FrameGenerationProbe {
     generation: u64,
@@ -159,7 +181,7 @@ struct FrameGenerationProbe {
 impl FrameGenerationProbe {
     /// At most one Vulkan enumeration runs concurrently. Its result has no
     /// ownership of UI/owner state and is consumed on the ordinary UI poll.
-    fn request(&mut self) -> bool {
+    fn request(&mut self, probe: fn() -> Result<GpuInventory, FrameGenerationUnavailable>) -> bool {
         if self.worker.is_some() {
             return false;
         }
@@ -171,7 +193,7 @@ impl FrameGenerationProbe {
         self.result = None;
         match std::thread::Builder::new()
             .name("furami-vulkan-probe".into())
-            .spawn(frame_generation::probe)
+            .spawn(probe)
         {
             Ok(worker) => self.worker = Some(worker),
             Err(_) => self.result = Some(Err(FrameGenerationUnavailable::ProbeFailed)),
@@ -301,16 +323,13 @@ impl RifeInstallState {
         self.worker.is_some()
     }
 
-    fn request_check(&mut self) -> bool {
+    fn request_check(&mut self, check: fn() -> RifeInstallSnapshot) -> bool {
         if self.busy() {
             return false;
         }
         let worker = std::thread::Builder::new()
             .name("furami-rife-check".into())
-            .spawn(|| RifeInstallSnapshot {
-                downloadable: rife_install::download_available(),
-                install: rife_install::load().map_err(|error| rife_load_failure(&error)),
-            });
+            .spawn(check);
         match worker {
             Ok(result) => {
                 self.worker = Some(RifeInstallWorker {
@@ -437,6 +456,11 @@ struct ProductUi {
     frame_generation_probe: FrameGenerationProbe,
     frame_generation_gpu: Option<[u8; 16]>,
     rife_install: RifeInstallState,
+    frame_generation_discovery: FrameGenerationDiscovery,
+    /// Start that discovery on its own once per capture context instead of
+    /// waiting for the settings page. Only the product constructor turns it
+    /// on, so fixtures never enumerate host GPUs or read the RIFE cache.
+    discover_frame_generation: bool,
     bootstrap_runner: Option<GateRunner>,
     partial: Option<PartialDraft>,
     selected: Option<capture_catalog::Physical>,
@@ -470,6 +494,8 @@ impl Default for ProductUi {
             frame_generation_probe: FrameGenerationProbe::default(),
             frame_generation_gpu: None,
             rife_install: RifeInstallState::default(),
+            frame_generation_discovery: FrameGenerationDiscovery::HOST,
+            discover_frame_generation: false,
             bootstrap_runner: None,
             partial: None,
             selected: None,
@@ -1420,12 +1446,29 @@ impl CaptureRuntime {
             self.report_cache.provenance.selection_seed = source_profile;
         }
         self.ui.selected = partial.source;
-        if source_context.is_some() {
+        if let Some((binding, _)) = source_context {
             self.ui.frame_generation_probe = FrameGenerationProbe {
                 generation: self.ui.frame_generation_probe.generation,
                 ..FrameGenerationProbe::default()
             };
             self.ui.rife_install = RifeInstallState::default();
+            // The GPU choice is per source: reseed it from the new source's
+            // saved profile instead of carrying the previous source's choice
+            // over. No saved choice means no explicit selection (the
+            // projection then auto-picks a unique adapter).
+            let identity = self
+                .engine
+                .as_ref()
+                .expect("complete selection")
+                .model()
+                .draft()
+                .settings
+                .video
+                .identity
+                .clone();
+            self.ui.frame_generation_gpu = self
+                .persistence
+                .source_profile_gpu(&identity, binding == ProfileBinding::Serial);
         }
         if let Some((binding, _)) = source_context {
             self.ui.selected_binding = Some((
@@ -1748,16 +1791,43 @@ impl CaptureRuntime {
         };
         self.selection_projection(&partial, Some(settings))
     }
-    fn frame_generation_projection(&self, state_token: &str) -> projection::FrameGeneration {
-        let engine = self.engine.as_ref();
-        let capture = engine
+    /// The verified capture frame generation may act on: mutations open, UI
+    /// tokens not exhausted, no source resolution in flight, and an
+    /// effect-active capture with a resolved mode.
+    fn frame_generation_capture(&self) -> Option<CaptureMode> {
+        self.engine
+            .as_ref()
             .filter(|_| {
                 self.persistence.mutations_open()
                     && !self.ui.exhausted
                     && self.ui.resolving.is_none()
             })
             .and_then(|engine| engine.effect_capture(engine.model().state_identity()).ok())
-            .and_then(|applied| applied.settings().video.resolved_mode());
+            .and_then(|applied| applied.settings().video.resolved_mode())
+    }
+    /// Start the first discovery of a capture context once that capture is
+    /// verified, so the ribbon toggle does not wait for the settings page. A
+    /// pending or finished probe, a failed one included, is never restarted
+    /// here: a source change resets it and the settings page refreshes it on
+    /// entry.
+    fn start_frame_generation_discovery(&mut self) {
+        let probe = &self.ui.frame_generation_probe;
+        if !self.ui.discover_frame_generation
+            || probe.worker.is_some()
+            || probe.result.is_some()
+            || self.frame_generation_capture().is_none()
+        {
+            return;
+        }
+        let discovery = self.ui.frame_generation_discovery;
+        self.dirty |= self.ui.frame_generation_probe.request(discovery.gpus);
+        if self.ui.rife_install.snapshot.is_none() {
+            self.dirty |= self.ui.rife_install.request_check(discovery.rife);
+        }
+    }
+    fn frame_generation_projection(&self, state_token: &str) -> projection::FrameGeneration {
+        let engine = self.engine.as_ref();
+        let capture = self.frame_generation_capture();
         let probe = &self.ui.frame_generation_probe;
         let rife = &self.ui.rife_install;
         let selected = engine
@@ -2041,6 +2111,26 @@ impl CaptureRuntime {
         start_catalog: impl FnOnce() -> Result<OutputCatalogWatch, crate::domain::capture::AudioError>,
     ) -> Self {
         let gain = persistence.preferences().gain;
+        // Startup restore reseeds the per-source GPU choice from the saved
+        // profile; without a saved choice the projection auto-picks.
+        let frame_generation_gpu = if startup.restore_profile {
+            startup.draft.as_ref().and_then(|draft| {
+                // Without a startup binding, derive serial matching from
+                // the session's restriction-aware resolution instead of
+                // assuming uniqueness (a Topology-bound profile in a
+                // restricted serial group must still be found).
+                let serial_unique = startup.source_binding.map_or_else(
+                    || {
+                        persistence.profile_binding(&draft.video.identity, true)
+                            == ProfileBinding::Serial
+                    },
+                    |binding| binding == ProfileBinding::Serial,
+                );
+                persistence.source_profile_gpu(&draft.video.identity, serial_unique)
+            })
+        } else {
+            None
+        };
         let mut report_cache = ReportCache::default();
         report_cache.environment.os = diagnostics.os_report();
         report_cache.environment.log_location = diagnostics.health();
@@ -2116,6 +2206,8 @@ impl CaptureRuntime {
             next_log_folder_request: Some(crate::diagnostics::FolderRequestId(1)),
             engine,
             ui: ProductUi {
+                frame_generation_gpu,
+                discover_frame_generation: true,
                 audio_policy: startup.audio_policy,
                 selected_binding,
                 cli_audio,
@@ -2321,8 +2413,9 @@ impl CaptureRuntime {
     }
     pub(crate) fn request_frame_generation_probe(&mut self) -> UiUpdate {
         if self.persistence.mutations_open() {
-            self.dirty |= self.ui.frame_generation_probe.request();
-            self.dirty |= self.ui.rife_install.request_check();
+            let discovery = self.ui.frame_generation_discovery;
+            self.dirty |= self.ui.frame_generation_probe.request(discovery.gpus);
+            self.dirty |= self.ui.rife_install.request_check(discovery.rife);
         }
         self.poll()
     }
@@ -2439,6 +2532,9 @@ impl CaptureRuntime {
                 };
                 (code, reason.label().into())
             })?;
+        let capture_identity = capture.settings().video.identity.clone();
+        let serial_unique = self.serial_unique(&capture_identity);
+        let mutations_open = self.persistence.mutations_open();
         if self.ui.frame_generation_gpu != Some(uuid) {
             // Invalidate mode intents rendered against the previous GPU even
             // though the applied capture and probe did not change.
@@ -2448,6 +2544,14 @@ impl CaptureRuntime {
                 .checked_add(1)
                 .ok_or_else(|| ("stale_state", CommandRejection::StaleState.to_string()))?;
             self.ui.frame_generation_gpu = Some(uuid);
+            // Record the choice in the per-source profile (session-only when
+            // persistence mutations are closed): it reaches disk at the next
+            // verified save or safe-close drain, never eagerly, and never
+            // fails the selection.
+            if mutations_open {
+                self.persistence
+                    .set_source_profile_gpu(&capture_identity, serial_unique, uuid);
+            }
         }
         Ok(())
     }
@@ -3573,6 +3677,7 @@ impl CaptureRuntime {
             );
         }
         self.sync_ui_tokens();
+        self.start_frame_generation_discovery();
         let mut update = self.poll_media();
         let base_drained = self.quit_empty
             || self
@@ -6886,10 +6991,7 @@ mod tests {
         cleanup(&mut runtime);
     }
 
-    fn frame_generation_gpu_fixture() -> (CaptureRuntime, mpsc::Receiver<Driver>, Driver) {
-        let (mut runtime, drivers) = product_runtime();
-        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
-        let driver = complete_profile_source(&mut runtime, &drivers, initial, None);
+    fn finish_frame_generation_gpu_fixture(runtime: &mut CaptureRuntime) {
         runtime.ui.frame_generation_probe.generation = 3;
         runtime.ui.frame_generation_probe.result =
             Some(Ok(frame_generation::fixture_inventory(&[[1; 16], [2; 16]])));
@@ -6898,6 +7000,57 @@ mod tests {
             install: Ok(Some(rife_install::fixture_install())),
         });
         runtime.dirty = true;
+    }
+
+    #[test]
+    fn framegen_discovery_starts_once_when_capture_is_verified() {
+        let (mut runtime, drivers) = product_runtime();
+        runtime.ui.discover_frame_generation = true;
+        runtime.ui.frame_generation_discovery = FrameGenerationDiscovery {
+            gpus: || Err(FrameGenerationUnavailable::ProbeFailed),
+            rife: || RifeInstallSnapshot {
+                downloadable: false,
+                install: Ok(None),
+            },
+        };
+
+        runtime.poll();
+        assert_eq!(runtime.ui.frame_generation_probe.generation, 0);
+        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
+        let driver = complete_profile_source(&mut runtime, &drivers, initial, None);
+        assert_eq!(runtime.ui.frame_generation_probe.generation, 1);
+        assert!(runtime.ui.rife_install.busy() || runtime.ui.rife_install.snapshot.is_some());
+
+        let probe = &mut runtime.ui.frame_generation_probe;
+        if let Some(worker) = probe.worker.take() {
+            probe.result = Some(worker.join().expect("fixture probe completes"));
+        }
+        assert!(matches!(
+            probe.result,
+            Some(Err(FrameGenerationUnavailable::ProbeFailed))
+        ));
+        runtime.poll();
+        assert_eq!(runtime.ui.frame_generation_probe.generation, 1);
+        cleanup(&mut runtime);
+        assert!(driver.destroyed.recv().is_ok());
+    }
+
+    fn frame_generation_gpu_fixture() -> (CaptureRuntime, mpsc::Receiver<Driver>, Driver) {
+        let (mut runtime, drivers) = product_runtime();
+        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
+        let driver = complete_profile_source(&mut runtime, &drivers, initial, None);
+        finish_frame_generation_gpu_fixture(&mut runtime);
+        (runtime, drivers, driver)
+    }
+
+    fn frame_generation_gpu_fixture_with_store(
+        store: &WritableSettings,
+    ) -> (CaptureRuntime, mpsc::Receiver<Driver>, Driver) {
+        let (mut runtime, drivers) = product_runtime();
+        store.bind(&mut runtime);
+        let initial = runtime.qualification_command("open Stopped 0 0 Complete 0");
+        let driver = complete_profile_source(&mut runtime, &drivers, initial, None);
+        finish_frame_generation_gpu_fixture(&mut runtime);
         (runtime, drivers, driver)
     }
 
@@ -7020,6 +7173,23 @@ mod tests {
             Some(second),
         );
         assert!(chosen_menu.rows.iter().all(|row| row.enabled));
+        // The successful choice is written through to the persistence
+        // session for the applied source, without reopening the capture.
+        assert_eq!(runtime.ui.frame_generation_gpu, Some(second));
+        let identity = runtime
+            .engine
+            .as_ref()
+            .unwrap()
+            .model()
+            .draft()
+            .settings
+            .video
+            .identity
+            .clone();
+        assert_eq!(
+            runtime.persistence.source_profile_gpu(&identity, false),
+            Some(second)
+        );
 
         let stale_mode = runtime.set_frame_generation(
             &menu.state_token,
@@ -7037,6 +7207,13 @@ mod tests {
         let missing_menu = &missing.frame_generation;
         let selector = missing_menu.gpu_selector.as_ref().unwrap();
         assert_eq!(selector.selected, Some(second));
+        // A saved GPU that no longer resolves stays selected and unresolved;
+        // it is never silently replaced by the remaining adapter.
+        assert_eq!(runtime.ui.frame_generation_gpu, Some(second));
+        assert_eq!(
+            runtime.persistence.source_profile_gpu(&identity, false),
+            Some(second)
+        );
         assert!(
             selector.enabled,
             "the only remaining adapter can be chosen explicitly",
@@ -7100,6 +7277,217 @@ mod tests {
         );
         cleanup(&mut runtime);
         driver.destroyed.recv().unwrap();
+    }
+
+    #[test]
+    fn frame_generation_gpu_choice_survives_restart_from_saved_profile() {
+        let store = WritableSettings::new();
+        let (mut runtime, drivers, driver) = frame_generation_gpu_fixture_with_store(&store);
+        let second = [2; 16];
+        let identity = runtime
+            .engine
+            .as_ref()
+            .unwrap()
+            .model()
+            .draft()
+            .settings
+            .video
+            .identity
+            .clone();
+        // The verified open saved this source without a GPU choice.
+        assert_eq!(runtime.ui.frame_generation_gpu, None);
+        assert_eq!(
+            runtime.persistence.source_profile_gpu(&identity, false),
+            None
+        );
+
+        let snapshot = runtime.poll().ui_snapshot.unwrap();
+        let (state_token, probe_generation) = {
+            let menu = &snapshot.frame_generation;
+            (menu.state_token.clone(), menu.probe_generation.clone())
+        };
+        let update = runtime.select_frame_generation_gpu(&state_token, &probe_generation, second);
+        let chosen = update.ui_snapshot.unwrap();
+        assert_eq!(
+            chosen
+                .frame_generation
+                .gpu_selector
+                .as_ref()
+                .unwrap()
+                .selected,
+            Some(second)
+        );
+        assert_eq!(
+            runtime.persistence.source_profile_gpu(&identity, false),
+            Some(second)
+        );
+        // The setter records in memory only: the verified-open file on disk
+        // carries no GPU key until the next save drain.
+        assert!(
+            !std::fs::read_to_string(store.path())
+                .unwrap()
+                .contains("frame_generation_gpu")
+        );
+        assert!(runtime.persistence.request_close());
+        runtime.persistence.drained();
+        assert!(runtime.persistence.quit_allowed());
+        assert!(
+            std::fs::read_to_string(store.path())
+                .unwrap()
+                .contains("frame_generation_gpu")
+        );
+        cleanup(&mut runtime);
+        driver.destroyed.recv().unwrap();
+        assert!(drivers.try_recv().is_err());
+
+        // A runtime restarted from the reloaded session reseeds the choice
+        // from the saved profile at startup restore.
+        let reloaded = PersistenceSession::load(Ok(store.path()));
+        assert_eq!(reloaded.source_profile_gpu(&identity, true), Some(second));
+        let startup = StartupSelection {
+            draft: reloaded.saved_selection(),
+            restore_profile: true,
+            source_binding: reloaded.saved_binding(),
+            topology_pin: None,
+            adapt_video: false,
+            auto_open: false,
+            reason: String::new(),
+            audio_policy: crate::app::settings::StartupAudioPolicy::Explicit,
+            bootstrap_audio: Default::default(),
+        };
+        assert!(startup.draft.is_some() && startup.source_binding.is_some());
+        let mut restarted = CaptureRuntime::new_with_catalog(
+            String::new(),
+            fixture_treatment_capabilities(),
+            startup,
+            reloaded,
+            crate::diagnostics::DiagnosticsHandle::for_test(),
+            || {
+                Err(AudioError::Control(
+                    "fixture has no Pulse catalog connection".into(),
+                ))
+            },
+        );
+        assert_eq!(restarted.ui.frame_generation_gpu, Some(second));
+        // A saved GPU that no longer resolves stays unresolved and visible.
+        restarted.ui.frame_generation_probe.result =
+            Some(Ok(frame_generation::fixture_inventory(&[[1; 16]])));
+        restarted.ui.rife_install.snapshot = Some(RifeInstallSnapshot {
+            downloadable: true,
+            install: Ok(Some(rife_install::fixture_install())),
+        });
+        restarted.dirty = true;
+        let snapshot = restarted.poll().ui_snapshot.unwrap();
+        assert_eq!(
+            snapshot
+                .frame_generation
+                .gpu_selector
+                .as_ref()
+                .unwrap()
+                .selected,
+            Some(second)
+        );
+        cleanup(&mut restarted);
+
+        // A profile without a saved choice falls back to no explicit
+        // selection, leaving the unique-adapter auto-pick to the projection.
+        let empty_store = WritableSettings::new();
+        let persistence = PersistenceSession::load(Ok(empty_store.path()));
+        let startup = StartupSelection {
+            draft: Some(settings()),
+            restore_profile: true,
+            source_binding: Some(ProfileBinding::Serial),
+            topology_pin: None,
+            adapt_video: false,
+            auto_open: false,
+            reason: String::new(),
+            audio_policy: crate::app::settings::StartupAudioPolicy::Explicit,
+            bootstrap_audio: Default::default(),
+        };
+        let mut fresh = CaptureRuntime::new_with_catalog(
+            String::new(),
+            fixture_treatment_capabilities(),
+            startup,
+            persistence,
+            crate::diagnostics::DiagnosticsHandle::for_test(),
+            || {
+                Err(AudioError::Control(
+                    "fixture has no Pulse catalog connection".into(),
+                ))
+            },
+        );
+        assert_eq!(fresh.ui.frame_generation_gpu, None);
+        cleanup(&mut fresh);
+    }
+
+    #[test]
+    fn frame_generation_gpu_reseeds_on_source_switch_without_carry_over() {
+        let store = WritableSettings::new();
+        let a = profile_fixture_settings(1);
+        let b = profile_fixture_settings(2);
+        let mut session = PersistenceSession::load(Ok(store.path()));
+        remember_profile(&mut session, a.clone());
+        remember_profile(&mut session, b.clone());
+        // A and B carry distinct saved GPU choices; C has no profile at all.
+        session.set_source_profile_gpu(&a.video.identity, true, [1; 16]);
+        session.set_source_profile_gpu(&b.video.identity, true, [2; 16]);
+        assert!(session.request_close());
+        session.drained();
+        assert!(session.quit_allowed());
+        drop(session);
+
+        let (mut runtime, drivers) = profiles_runtime(&store);
+        let mut incumbent: Option<Driver> = None;
+
+        // Selecting A reseeds the choice from A's saved profile at commit
+        // time, and it survives the verified opening.
+        let validation = PROFILE_VALIDATION_PROBE.lock();
+        let update = choose_profile_source(&mut runtime, 0);
+        assert_eq!(runtime.ui.frame_generation_gpu, Some([1; 16]));
+        drop(validation);
+        incumbent = Some(complete_profile_source(
+            &mut runtime,
+            &drivers,
+            update,
+            incumbent,
+        ));
+        assert_eq!(runtime.ui.frame_generation_gpu, Some([1; 16]));
+
+        // Selecting B reseeds to B's own saved GPU: a silent carry-over of
+        // A's choice would still show [1; 16] here.
+        let validation = PROFILE_VALIDATION_PROBE.lock();
+        let update = choose_profile_source(&mut runtime, 1);
+        assert_eq!(runtime.ui.frame_generation_gpu, Some([2; 16]));
+        drop(validation);
+        incumbent = Some(complete_profile_source(
+            &mut runtime,
+            &drivers,
+            update,
+            incumbent,
+        ));
+        assert_eq!(runtime.ui.frame_generation_gpu, Some([2; 16]));
+
+        // C has no saved choice: committing it clears the explicit
+        // selection instead of carrying B's GPU over.
+        let validation = PROFILE_VALIDATION_PROBE.lock();
+        let c_update = choose_profile_source(&mut runtime, 2);
+        assert!(!c_update.create_native && !c_update.release_native);
+        assert_eq!(runtime.ui.frame_generation_gpu, None);
+        let closing = runtime.request_application_close();
+        if closing.release_native {
+            incumbent.take().unwrap().destroyed.recv().unwrap();
+            let released = runtime.native_released(AttemptId::new(closing.generation).unwrap());
+            assert!(
+                !released.create_native,
+                "cancelled C must not create a native host"
+            );
+        }
+        drop(validation);
+        cleanup(&mut runtime);
+        if let Some(incumbent) = incumbent {
+            incumbent.destroyed.recv().unwrap();
+        }
+        assert!(drivers.try_recv().is_err());
     }
 
     #[test]

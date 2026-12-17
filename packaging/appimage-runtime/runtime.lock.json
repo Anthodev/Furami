@@ -1316,7 +1316,7 @@
     },
     "musl": {
       "archive": "musl.COPYRIGHT",
-      "url": "https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5",
+      "url": "https://sources.debian.org/data/main/m/musl/1.2.5-3/COPYRIGHT",
       "sha256": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
     },
     "zlib": {
@@ -1335,7 +1335,7 @@
   "schema": 2,
   "linked_source_closure": {
     "file": "alpine-source.lock.json",
-    "sha256": "aa79a3f9d92e91eeaffaee5ba6ea7e8544392c89dbdfd9bccced83320b265fec"
+    "sha256": "281c3f6567f1b5732dcca09f6fb6bd86728bd69f419d1aca6c9aa5c90625134a"
   },
   "source_date_epoch": 1782256868,
   "sources": {

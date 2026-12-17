@@ -386,7 +386,7 @@
         "file": "musl-1.2.5.tar.gz",
         "sha256": "a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4",
         "sha512": "7bb7f7833923cd69c7a1a9b8a5f1784bfd5289663eb6061dcd43d583e45987df8a68a1be05d75cc1c88a3f5b610653d1a70f4a9cff4d8f7fd41ae73ee058c17c",
-        "url": "https://musl.libc.org/releases/musl-1.2.5.tar.gz"
+        "url": "https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz"
       },
       "version": "1.2.5-r12"
     },

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-17
+
+### Interface
+
+- feat(ui): replace the frame generation selector with a switch ([d9803f2e](https://github.com/Anthodev/furami/commit/d9803f2e0f199454efd45a6f3c3ee3e86859091e)). Toggle 2× frame generation directly. The switch shows why a change is unavailable and keeps keyboard focus while capture restarts.
+
+Full changelog: [v2.4.0...v2.4.1](https://github.com/Anthodev/furami/compare/v2.4.0...v2.4.1)
+
 ## [2.4.0] - 2026-12-17
 
 ### Fixes

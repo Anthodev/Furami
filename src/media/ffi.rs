@@ -2377,6 +2377,9 @@ impl MpvBackend {
                 (c"correct-pts", c"yes"),
                 (c"video-latency-hacks", c"no"),
                 (c"video-sync", c"audio"),
+                // XWayland completes one FIFO present per second for a hidden
+                // window. Blocking on it desynchronises timed playback for good.
+                (c"vulkan-swap-mode", c"mailbox"),
             ] {
                 put(name, String(value))?;
             }
@@ -4460,7 +4463,7 @@ mod reply_tests {
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         assert_eq!(
-            &options[..6],
+            &options[..7],
             &[
                 ("vulkan-device", uuid),
                 ("vf", filter.as_str()),
@@ -4468,6 +4471,9 @@ mod reply_tests {
                 ("correct-pts", "yes"),
                 ("video-latency-hacks", "no"),
                 ("video-sync", "audio"),
+                // A hidden XWayland window completes one FIFO present per
+                // second; timed playback must not block on it.
+                ("vulkan-swap-mode", "mailbox"),
             ]
         );
         assert!(
@@ -4489,7 +4495,7 @@ mod reply_tests {
     #[test]
     fn frame_generation_metadata_requires_wellformed_current_epoch_records() {
         let rate = FrameRate::new(60, 1).unwrap();
-        let mut backend = generation_backend(FrameGenerationMode::Quadruple, rate);
+        let mut backend = generation_backend(FrameGenerationMode::Twice, rate);
         backend.refresh_frame_generation(3);
         let id = backend.pending[0].0;
         backend.refresh_frame_generation(4);
@@ -4546,7 +4552,7 @@ mod reply_tests {
         let rate = FrameRate::new(60, 1).unwrap();
         let request = PauseRequestId::new(9).unwrap();
         for error in [0, -12] {
-            let mut backend = generation_backend(FrameGenerationMode::Quadruple, rate);
+            let mut backend = generation_backend(FrameGenerationMode::Twice, rate);
             backend.frame_generation_commands = Some(Vec::new());
             backend
                 .submit(

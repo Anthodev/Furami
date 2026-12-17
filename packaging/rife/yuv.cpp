@@ -25,85 +25,94 @@ inline uint8_t clamp_range(int v, int lo, int hi) {
     return static_cast<uint8_t>(v < lo ? lo : (v > hi ? hi : v));
 }
 
-void downscale2x_centered(const uint8_t* __restrict src, int aw, int bh, uint8_t* __restrict dst, int bw) {
+constexpr int offset_quarter(double offset) {
+    if (offset == 0.25)
+        return 1;
+    if (offset == 0.5)
+        return 2;
+    if (offset == 0.75)
+        return 3;
+    return 0;
+}
+
+template <int Ox, int Oy>
+struct QuarterPair {
+    static constexpr int x = Ox;
+    static constexpr int y = Oy;
+};
+
+template <typename Fn>
+bool dispatch_offsets(double offset_x, double offset_y, Fn&& fn) {
+    switch (offset_quarter(offset_x) * 4 + offset_quarter(offset_y)) {
+    case 1 * 4 + 1:
+        fn(QuarterPair<1, 1>{});
+        return true;
+    case 1 * 4 + 2:
+        fn(QuarterPair<1, 2>{});
+        return true;
+    case 1 * 4 + 3:
+        fn(QuarterPair<1, 3>{});
+        return true;
+    case 2 * 4 + 1:
+        fn(QuarterPair<2, 1>{});
+        return true;
+    case 2 * 4 + 2:
+        fn(QuarterPair<2, 2>{});
+        return true;
+    case 2 * 4 + 3:
+        fn(QuarterPair<2, 3>{});
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr uint32_t weight12(int num) {
+    return static_cast<uint32_t>((num * 256 + 6) / 12);
+}
+
+inline void copy_scaled_row(const uint16_t* __restrict src, uint8_t* __restrict dst, int bw) {
+    for (int c = 0; c < bw; ++c)
+        dst[c] = static_cast<uint8_t>((src[c] + 128) >> 8);
+}
+
+inline void blend_scaled_rows(const uint16_t* __restrict a, const uint16_t* __restrict b,
+                              uint32_t wa, uint32_t wb, uint8_t* __restrict dst, int bw) {
+    for (int c = 0; c < bw; ++c)
+        dst[c] = static_cast<uint8_t>((a[c] * wa + b[c] * wb + 32768) >> 16);
+}
+
+template <int Ox, int Oy>
+void downscale2x(const uint8_t* __restrict src, int aw, int bh, uint8_t* __restrict dst, int bw) {
+    constexpr int wx0 = 4 - Ox, wx1 = Ox;
+    constexpr int wy0 = 4 - Oy, wy1 = Oy;
     for (int row = 0; row < bh; ++row) {
         const uint8_t* s0 = src + std::size_t(2 * row) * aw;
         const uint8_t* s1 = s0 + aw;
         uint8_t* d = dst + std::size_t(row) * bw;
         for (int col = 0; col < bw; ++col) {
             const int x = 2 * col;
-            d[col] = static_cast<uint8_t>((s0[x] + s0[x + 1] + s1[x] + s1[x + 1] + 2) >> 2);
+            const int a0 = s0[x] * wx0 + s0[x + 1] * wx1;
+            const int a1 = s1[x] * wx0 + s1[x + 1] * wx1;
+            d[col] = static_cast<uint8_t>((a0 * wy0 + a1 * wy1 + 8) >> 4);
         }
     }
 }
 
-void downscale2x_left(const uint8_t* __restrict src, int aw, int bh, uint8_t* __restrict dst, int bw) {
-    for (int row = 0; row < bh; ++row) {
-        const uint8_t* s0 = src + std::size_t(2 * row) * aw;
-        const uint8_t* s1 = s0 + aw;
-        uint8_t* d = dst + std::size_t(row) * bw;
-        for (int col = 0; col < bw; ++col) {
-            const int x = 2 * col;
-            const int a0 = s0[x] * 3 + s0[x + 1];
-            const int a1 = s1[x] * 3 + s1[x + 1];
-            d[col] = static_cast<uint8_t>((a0 + a1 + 4) >> 3);
-        }
-    }
-}
-
-void upscale2x_centered(const uint8_t* __restrict src, int aw, int ah,
-                        uint8_t* __restrict dst, int bw, int bh,
-                        std::vector<uint16_t>& r0, std::vector<uint16_t>& r1) {
-    auto hrow = [&](int sy, uint16_t* __restrict out) {
-        const uint8_t* s = src + std::size_t(sy) * aw;
-        out[0] = static_cast<uint16_t>(s[0] * 4);
-        if (aw > 1) {
-            out[1] = static_cast<uint16_t>(s[0] * 3 + s[1]);
-            for (int j = 1; j < aw - 1; ++j) {
-                const int c = s[j] * 3;
-                out[2 * j] = static_cast<uint16_t>(c + s[j - 1]);
-                out[2 * j + 1] = static_cast<uint16_t>(c + s[j + 1]);
-            }
-            out[2 * (aw - 1)] = static_cast<uint16_t>(s[aw - 2] + s[aw - 1] * 3);
-            out[2 * (aw - 1) + 1] = static_cast<uint16_t>(s[aw - 1] * 4);
-        } else {
-            out[1] = out[0];
-        }
-    };
-    hrow(0, r0.data());
-    for (int c = 0; c < bw; ++c)
-        dst[c] = static_cast<uint8_t>((r0[c] + 2) >> 2);
-    uint16_t* prev = r0.data();
-    uint16_t* curr = r1.data();
-    for (int j = 1; j < ah; ++j) {
-        hrow(j, curr);
-        uint8_t* d_up = dst + std::size_t(2 * j - 1) * bw;
-        uint8_t* d_dn = d_up + bw;
-        for (int c = 0; c < bw; ++c) {
-            const int p = prev[c], q = curr[c];
-            d_up[c] = static_cast<uint8_t>((p * 3 + q + 8) >> 4);
-            d_dn[c] = static_cast<uint8_t>((p + q * 3 + 8) >> 4);
-        }
-        std::swap(prev, curr);
-    }
-    uint8_t* last = dst + std::size_t(bh - 1) * bw;
-    for (int c = 0; c < bw; ++c)
-        last[c] = static_cast<uint8_t>((prev[c] + 2) >> 2);
-}
-
-void upscale2x_left(const uint8_t* __restrict src, int aw, int ah,
-                    uint8_t* __restrict dst, int bw, int bh,
-                    std::vector<uint16_t>& r0, std::vector<uint16_t>& r1) {
+template <int Ox, int Oy>
+void upscale2x(const uint8_t* __restrict src, int aw, int ah,
+               uint8_t* __restrict dst, int bw, int bh,
+               std::vector<uint16_t>& r0, std::vector<uint16_t>& r1) {
     auto hrow = [&](int sy, uint16_t* __restrict out) {
         const uint8_t* s = src + std::size_t(sy) * aw;
         out[0] = static_cast<uint16_t>(s[0] * 8);
         if (aw > 1) {
-            out[1] = static_cast<uint16_t>(s[0] * 5 + s[1] * 3);
+            out[1] = static_cast<uint16_t>(s[0] * (4 + Ox) + s[1] * (4 - Ox));
             for (int j = 1; j < aw - 1; ++j) {
-                out[2 * j] = static_cast<uint16_t>(s[j - 1] + s[j] * 7);
-                out[2 * j + 1] = static_cast<uint16_t>(s[j] * 5 + s[j + 1] * 3);
+                out[2 * j] = static_cast<uint16_t>(s[j - 1] * Ox + s[j] * (8 - Ox));
+                out[2 * j + 1] = static_cast<uint16_t>(s[j] * (4 + Ox) + s[j + 1] * (4 - Ox));
             }
-            out[2 * (aw - 1)] = static_cast<uint16_t>(s[aw - 2] + s[aw - 1] * 7);
+            out[2 * (aw - 1)] = static_cast<uint16_t>(s[aw - 2] * Ox + s[aw - 1] * (8 - Ox));
             out[2 * (aw - 1) + 1] = static_cast<uint16_t>(s[aw - 1] * 8);
         } else {
             out[1] = out[0];
@@ -120,8 +129,8 @@ void upscale2x_left(const uint8_t* __restrict src, int aw, int ah,
         uint8_t* d_dn = d_up + bw;
         for (int c = 0; c < bw; ++c) {
             const int p = prev[c], q = curr[c];
-            d_up[c] = static_cast<uint8_t>((p * 3 + q + 16) >> 5);
-            d_dn[c] = static_cast<uint8_t>((p + q * 3 + 16) >> 5);
+            d_up[c] = static_cast<uint8_t>((p * (4 + Oy) + q * (4 - Oy) + 32) >> 6);
+            d_dn[c] = static_cast<uint8_t>((p * Oy + q * (8 - Oy) + 32) >> 6);
         }
         std::swap(prev, curr);
     }
@@ -130,32 +139,210 @@ void upscale2x_left(const uint8_t* __restrict src, int aw, int ah,
         last[c] = static_cast<uint8_t>((prev[c] + 4) >> 3);
 }
 
+template <int Ox, int Oy>
+void downscale3to2(const uint8_t* __restrict src, int aw,
+                   uint8_t* __restrict dst, int bw, int bh,
+                   std::vector<uint16_t>& r0, std::vector<uint16_t>& r1) {
+    const int groups_y = bh / 2;
+    const int groups_x = bw / 2;
+    uint16_t* b0 = r0.data();
+    uint16_t* b1 = r1.data();
+    auto h3to2 = [groups_x](const uint16_t* __restrict r, uint8_t* __restrict d) {
+        for (int j = 0; j < groups_x; ++j) {
+            const int x = 3 * j;
+            d[2 * j] = static_cast<uint8_t>((r[x] * (8 - Ox) + r[x + 1] * Ox + 32) >> 6);
+            d[2 * j + 1] = static_cast<uint8_t>((r[x + 1] * (4 - Ox) + r[x + 2] * (4 + Ox) + 32) >> 6);
+        }
+    };
+    for (int k = 0; k < groups_y; ++k) {
+        const uint8_t* s0 = src + std::size_t(3 * k) * aw;
+        const uint8_t* s1 = s0 + aw;
+        const uint8_t* s2 = s1 + aw;
+        for (int c = 0; c < aw; ++c) {
+            b0[c] = static_cast<uint16_t>(s0[c] * (8 - Oy) + s1[c] * Oy);
+            b1[c] = static_cast<uint16_t>(s1[c] * (4 - Oy) + s2[c] * (4 + Oy));
+        }
+        uint8_t* d0 = dst + std::size_t(2 * k) * bw;
+        h3to2(b0, d0);
+        h3to2(b1, d0 + bw);
+    }
+}
+
+template <int Ox, int Oy>
+void upscale2to3(const uint8_t* __restrict src, int aw, int ah,
+                 uint8_t* __restrict dst, int bw, int bh,
+                 std::vector<uint16_t>& r0, std::vector<uint16_t>& r1) {
+    constexpr uint32_t x_a0 = weight12(Ox), x_a1 = weight12(12 - Ox);
+    constexpr uint32_t x_b0 = weight12(4 + Ox), x_b1 = weight12(8 - Ox);
+    constexpr uint32_t x_c0 = weight12(8 + Ox), x_c1 = weight12(4 - Ox);
+    const int groups_x = aw / 2;
+    auto hrow = [&](int sy, uint16_t* __restrict out) {
+        const uint8_t* s = src + std::size_t(sy) * aw;
+        out[0] = static_cast<uint16_t>(s[0] * 256);
+        out[1] = static_cast<uint16_t>(s[0] * x_b0 + s[1] * x_b1);
+        for (int k = 1; k < groups_x; ++k) {
+            const int x = 2 * k;
+            out[3 * k - 1] = static_cast<uint16_t>(s[x - 1] * x_c0 + s[x] * x_c1);
+            out[3 * k] = static_cast<uint16_t>(s[x - 1] * x_a0 + s[x] * x_a1);
+            out[3 * k + 1] = static_cast<uint16_t>(s[x] * x_b0 + s[x + 1] * x_b1);
+        }
+        out[bw - 1] = static_cast<uint16_t>(s[aw - 1] * 256);
+    };
+    constexpr uint32_t y_a0 = weight12(Oy), y_a1 = weight12(12 - Oy);
+    constexpr uint32_t y_b0 = weight12(4 + Oy), y_b1 = weight12(8 - Oy);
+    constexpr uint32_t y_c0 = weight12(8 + Oy), y_c1 = weight12(4 - Oy);
+    uint16_t* curr = r0.data();
+    uint16_t* prev = r1.data();
+    hrow(0, curr);
+    hrow(1, prev);
+    copy_scaled_row(curr, dst, bw);
+    blend_scaled_rows(curr, prev, y_b0, y_b1, dst + bw, bw);
+    const int groups_y = ah / 2;
+    for (int k = 1; k < groups_y; ++k) {
+        hrow(2 * k, curr);
+        uint8_t* d = dst + std::size_t(3 * k - 1) * bw;
+        blend_scaled_rows(prev, curr, y_c0, y_c1, d, bw);
+        blend_scaled_rows(prev, curr, y_a0, y_a1, d + bw, bw);
+        hrow(2 * k + 1, prev);
+        blend_scaled_rows(curr, prev, y_b0, y_b1, d + 2 * bw, bw);
+    }
+    copy_scaled_row(prev, dst + std::size_t(bh - 1) * bw, bw);
+}
+
+template <int Ox, int Oy>
+void downscale3x(const uint8_t* __restrict src, int aw, int bh, uint8_t* __restrict dst, int bw) {
+    constexpr int y_off = Oy == 1 ? 0 : 1;
+    for (int row = 0; row < bh; ++row) {
+        const uint8_t* s0 = src + std::size_t(3 * row + y_off) * aw;
+        uint8_t* d = dst + std::size_t(row) * bw;
+        if constexpr (Oy == 2) {
+            if constexpr (Ox == 2) {
+                for (int col = 0; col < bw; ++col)
+                    d[col] = s0[3 * col + 1];
+            } else {
+                for (int col = 0; col < bw; ++col)
+                    d[col] = static_cast<uint8_t>((s0[3 * col] + s0[3 * col + 1] + 1) >> 1);
+            }
+        } else {
+            const uint8_t* s1 = s0 + aw;
+            if constexpr (Ox == 2) {
+                for (int col = 0; col < bw; ++col)
+                    d[col] = static_cast<uint8_t>((s0[3 * col + 1] + s1[3 * col + 1] + 1) >> 1);
+            } else {
+                for (int col = 0; col < bw; ++col) {
+                    const int x = 3 * col;
+                    d[col] = static_cast<uint8_t>((s0[x] + s0[x + 1] + s1[x] + s1[x + 1] + 2) >> 2);
+                }
+            }
+        }
+    }
+}
+
+template <int Ox, int Oy>
+void upscale3x(const uint8_t* __restrict src, int aw, int ah,
+               uint8_t* __restrict dst, int bw, int bh,
+               std::vector<uint16_t>& r0, std::vector<uint16_t>& r1) {
+    constexpr uint32_t x_1 = weight12(2), x_2 = weight12(4), x_3 = weight12(6);
+    constexpr uint32_t x_4 = weight12(8), x_5 = weight12(10);
+    auto hrow = [&](int sy, uint16_t* __restrict out) {
+        const uint8_t* s = src + std::size_t(sy) * aw;
+        if (aw == 1) {
+            const uint16_t v = static_cast<uint16_t>(s[0] * 256);
+            out[0] = out[1] = out[2] = v;
+            return;
+        }
+        out[0] = static_cast<uint16_t>(s[0] * 256);
+        if constexpr (Ox == 2) {
+            out[1] = static_cast<uint16_t>(s[0] * 256);
+            out[2] = static_cast<uint16_t>(s[0] * x_4 + s[1] * x_2);
+            for (int j = 1; j < aw - 1; ++j) {
+                out[3 * j] = static_cast<uint16_t>(s[j - 1] * x_2 + s[j] * x_4);
+                out[3 * j + 1] = static_cast<uint16_t>(s[j] * 256);
+                out[3 * j + 2] = static_cast<uint16_t>(s[j] * x_4 + s[j + 1] * x_2);
+            }
+            out[3 * (aw - 1)] = static_cast<uint16_t>(s[aw - 2] * x_2 + s[aw - 1] * x_4);
+            out[3 * (aw - 1) + 1] = static_cast<uint16_t>(s[aw - 1] * 256);
+            out[3 * (aw - 1) + 2] = static_cast<uint16_t>(s[aw - 1] * 256);
+        } else {
+            out[1] = static_cast<uint16_t>(s[0] * x_5 + s[1] * x_1);
+            out[2] = static_cast<uint16_t>(s[0] * x_3 + s[1] * x_3);
+            for (int j = 1; j < aw - 1; ++j) {
+                out[3 * j] = static_cast<uint16_t>(s[j - 1] * x_1 + s[j] * x_5);
+                out[3 * j + 1] = static_cast<uint16_t>(s[j] * x_5 + s[j + 1] * x_1);
+                out[3 * j + 2] = static_cast<uint16_t>(s[j] * x_3 + s[j + 1] * x_3);
+            }
+            out[3 * (aw - 1)] = static_cast<uint16_t>(s[aw - 2] * x_1 + s[aw - 1] * x_5);
+            out[3 * (aw - 1) + 1] = static_cast<uint16_t>(s[aw - 1] * 256);
+            out[3 * (aw - 1) + 2] = static_cast<uint16_t>(s[aw - 1] * 256);
+        }
+    };
+    uint16_t* prev = r0.data();
+    uint16_t* curr = r1.data();
+    hrow(0, prev);
+    copy_scaled_row(prev, dst, bw);
+    if constexpr (Oy != 1)
+        copy_scaled_row(prev, dst + bw, bw);
+    for (int j = 1; j < ah; ++j) {
+        hrow(j, curr);
+        if constexpr (Oy == 1) {
+            uint8_t* d = dst + std::size_t(3 * j - 2) * bw;
+            blend_scaled_rows(prev, curr, x_5, x_1, d, bw);
+            blend_scaled_rows(prev, curr, x_3, x_3, d + bw, bw);
+            blend_scaled_rows(prev, curr, x_1, x_5, d + 2 * bw, bw);
+        } else if constexpr (Oy == 2) {
+            uint8_t* d = dst + std::size_t(3 * j - 1) * bw;
+            blend_scaled_rows(prev, curr, x_4, x_2, d, bw);
+            blend_scaled_rows(prev, curr, x_2, x_4, d + bw, bw);
+            copy_scaled_row(curr, d + 2 * bw, bw);
+        } else {
+            uint8_t* d = dst + std::size_t(3 * j - 1) * bw;
+            blend_scaled_rows(prev, curr, x_5, x_1, d, bw);
+            blend_scaled_rows(prev, curr, x_3, x_3, d + bw, bw);
+            blend_scaled_rows(prev, curr, x_1, x_5, d + 2 * bw, bw);
+        }
+        std::swap(prev, curr);
+    }
+    if constexpr (Oy == 1)
+        copy_scaled_row(prev, dst + std::size_t(bh - 2) * bw, bw);
+    copy_scaled_row(prev, dst + std::size_t(bh - 1) * bw, bw);
+}
+
 template <typename Tap>
 void resize_plane(const uint8_t* __restrict src, int aw, int ah,
                   uint8_t* __restrict dst, int bw, int bh,
                   double offset_x, double offset_y,
                   std::vector<Tap>& x_taps,
                   std::vector<uint16_t>& row0, std::vector<uint16_t>& row1) {
-    if (aw == bw * 2 && ah == bh * 2 && offset_y == 0.5) {
-        if (offset_x == 0.5) {
-            downscale2x_centered(src, aw, bh, dst, bw);
-            return;
-        }
-        if (offset_x == 0.25) {
-            downscale2x_left(src, aw, bh, dst, bw);
-            return;
-        }
-    }
-    if (bw == aw * 2 && bh == ah * 2 && offset_y == 0.5) {
-        if (offset_x == 0.5) {
-            upscale2x_centered(src, aw, ah, dst, bw, bh, row0, row1);
-            return;
-        }
-        if (offset_x == 0.25) {
-            upscale2x_left(src, aw, ah, dst, bw, bh, row0, row1);
-            return;
-        }
-    }
+    if (aw == bw * 2 && ah == bh * 2 &&
+        dispatch_offsets(offset_x, offset_y, [&](auto p) {
+            downscale2x<p.x, p.y>(src, aw, bh, dst, bw);
+        }))
+        return;
+    if (bw == aw * 2 && bh == ah * 2 &&
+        dispatch_offsets(offset_x, offset_y, [&](auto p) {
+            upscale2x<p.x, p.y>(src, aw, ah, dst, bw, bh, row0, row1);
+        }))
+        return;
+    if (aw * 2 == bw * 3 && ah * 2 == bh * 3 &&
+        dispatch_offsets(offset_x, offset_y, [&](auto p) {
+            downscale3to2<p.x, p.y>(src, aw, dst, bw, bh, row0, row1);
+        }))
+        return;
+    if (aw * 3 == bw * 2 && ah * 3 == bh * 2 &&
+        dispatch_offsets(offset_x, offset_y, [&](auto p) {
+            upscale2to3<p.x, p.y>(src, aw, ah, dst, bw, bh, row0, row1);
+        }))
+        return;
+    if (aw == bw * 3 && ah == bh * 3 &&
+        dispatch_offsets(offset_x, offset_y, [&](auto p) {
+            downscale3x<p.x, p.y>(src, aw, bh, dst, bw);
+        }))
+        return;
+    if (bw == aw * 3 && bh == ah * 3 &&
+        dispatch_offsets(offset_x, offset_y, [&](auto p) {
+            upscale3x<p.x, p.y>(src, aw, ah, dst, bw, bh, row0, row1);
+        }))
+        return;
 
     const double dx = double(aw) / bw;
     const double bias_x = offset_x * (dx - 1.0);

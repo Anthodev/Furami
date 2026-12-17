@@ -582,14 +582,14 @@ mod tests {
         use crate::media::frame_generation::FrameGenerationUnavailable;
 
         let mut runtime = runtime_with_frame_generation(
-            FrameGenerationMode::Quadruple,
+            FrameGenerationMode::Twice,
             FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::MissingGpu),
         );
         let update = runtime.poll();
         let snapshot = update.ui_snapshot.as_deref().unwrap();
         assert_eq!(
             snapshot.frame_generation.requested,
-            FrameGenerationMode::Quadruple
+            FrameGenerationMode::Twice
         );
         assert_eq!(
             snapshot.frame_generation.status,
@@ -608,7 +608,7 @@ mod tests {
         assert!(closed.quit && !closed.terminal_failure);
         assert_eq!(
             runtime.frame_generation_requested,
-            FrameGenerationMode::Quadruple
+            FrameGenerationMode::Twice
         );
         assert_eq!(
             runtime.frame_generation,

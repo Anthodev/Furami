@@ -1032,17 +1032,32 @@ mod tests {
     }
 
     #[test]
+    fn qualification_rejects_retired_frame_generation_multiplier() {
+        for token in ["4x", "4X"] {
+            assert!(matches!(
+                StartupArguments::parse(args(&[
+                    "--qualification-video",
+                    "/tmp/qualification.y4m",
+                    "--qualification-frame-generation",
+                    token,
+                ])),
+                Err(StartupError::QualificationArguments)
+            ));
+        }
+    }
+
+    #[test]
     fn qualification_frame_generation_requires_video_and_an_explicit_multiplier() {
         let parsed = StartupArguments::parse(args(&[
             "--qualification-video",
             "/tmp/qualification.y4m",
             "--qualification-frame-generation",
-            "4x",
+            "2x",
         ]))
         .unwrap();
         assert_eq!(
             parsed.qualification_frame_generation,
-            Some(FrameGenerationMode::Quadruple)
+            Some(FrameGenerationMode::Twice)
         );
         // A frame-generation request never turns the file route into a capture
         // route: no node, audio, catalog or profile argument is produced.
@@ -1053,19 +1068,17 @@ mod tests {
                 && !parsed.list_audio_sources
                 && !parsed.qualification_stdin
         );
-        for (token, mode) in [
-            ("2x", FrameGenerationMode::Twice),
-            ("4X", FrameGenerationMode::Quadruple),
-        ] {
-            let parsed = StartupArguments::parse(args(&[
-                "--qualification-video",
-                "/tmp/qualification.y4m",
-                "--qualification-frame-generation",
-                token,
-            ]))
-            .unwrap();
-            assert_eq!(parsed.qualification_frame_generation, Some(mode));
-        }
+        let uppercase = StartupArguments::parse(args(&[
+            "--qualification-video",
+            "/tmp/qualification.y4m",
+            "--qualification-frame-generation",
+            "2X",
+        ]))
+        .unwrap();
+        assert_eq!(
+            uppercase.qualification_frame_generation,
+            Some(FrameGenerationMode::Twice)
+        );
         for values in [
             vec!["--qualification-frame-generation", "2x"],
             vec![
@@ -1097,7 +1110,7 @@ mod tests {
                 "--qualification-frame-generation",
                 "2x",
                 "--qualification-frame-generation",
-                "4x",
+                "2x",
             ],
             vec![
                 "--qualification-video",

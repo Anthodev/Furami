@@ -55,7 +55,7 @@ new file mode 100644
 index 0000000..8d81832
 --- /dev/null
 +++ b/libavfilter/furami_framegen_cadence.c
-@@ -0,0 +1,473 @@
+@@ -0,0 +1,499 @@
 +/* Furami preview frame cadence. Original pixels never enter an output copy. */
 +#include <limits.h>
 +#include <stddef.h>
@@ -268,6 +268,29 @@ index 0000000..8d81832
 +    return planes != 0;
 +}
 +
++static int same_luma(const AVFrame *a, const AVFrame *b)
++{
++    int bytes[3], rows[3];
++
++    if (!visible_planes(a, bytes, rows))
++        return 0;
++    if (a->format == AV_PIX_FMT_YUYV422) {
++        for (int y = 0; y < rows[0]; y++) {
++            const uint8_t *pa = a->data[0] + (ptrdiff_t)y * a->linesize[0];
++            const uint8_t *pb = b->data[0] + (ptrdiff_t)y * b->linesize[0];
++            for (int x = 0; x < bytes[0]; x += 2)
++                if (pa[x] != pb[x])
++                    return 0;
++        }
++        return 1;
++    }
++    for (int y = 0; y < rows[0]; y++)
++        if (memcmp(a->data[0] + (ptrdiff_t)y * a->linesize[0],
++                   b->data[0] + (ptrdiff_t)y * b->linesize[0], bytes[0]))
++            return 0;
++    return 1;
++}
++
 +static int hard_cut(const AVFrame *a, const AVFrame *b)
 +{
 +    enum { W = 32, H = 18 };
@@ -382,7 +405,10 @@ index 0000000..8d81832
 +
 +static int push60(FuramiCadence *s, AVFrame *frame, int continuous)
 +{
-+    int equal = continuous && same_pixels(s->prev, frame);
++    /* Compare luma only so chroma drift on repeated capture frames (e.g. NV12
++     * 60 Hz) does not drop cadence lock for PROOF frames; keep same_pixels in
++     * push30 so 30 Hz chroma-only motion is still synthesized. */
++    int equal = continuous && same_luma(s->prev, frame);
 +
 +    if (s->slot) {
 +        /* The duplicate may be replaced only once the next distinct input
@@ -1575,7 +1601,7 @@ new file mode 100644
 index 0000000..8b684ce
 --- /dev/null
 +++ b/libavfilter/tests/furami_framegen.c
-@@ -0,0 +1,672 @@
+@@ -0,0 +1,733 @@
 +#include <errno.h>
 +#include <limits.h>
 +#include <pthread.h>
@@ -1841,23 +1867,80 @@ index 0000000..8b684ce
 +    finish(&t);
 +}
 +
-+static void new_byte_in_proven_slot(int chroma)
++static void new_byte_in_proven_slot(int format)
 +{
 +    Test t;
 +    init(&t, (AVRational){ 60, 1 }, TB, TB, 50000);
 +    for (int i = 0; i < 21; i++) {
 +        AVFrame *f = make_frame(&t, i + 1, 32 + ((i / 2) & 1), i * 50000,
-+                                AV_PIX_FMT_YUV420P, 0);
++                                format, 0);
 +
-+        /* The first expected duplicate after proof has new content. Publish
-+         * it, and do not replace the subsequent repeats on stale proof. */
++        /* The first expected duplicate after proof has new luma content.
++         * Publish it, and do not replace subsequent repeats on stale proof. */
 +        if (i == 13)
-+            f->data[chroma][0]++;
++            f->data[0][0]++;
 +        push(&t, f);
 +        emit(&t, i + 1, i * 50000, 50000);
 +        boundary(&t, FURAMI_NEED_INPUT);
 +    }
 +    counts(&t, 21, 0);
++    finish(&t);
++}
++
++static void chroma_drift_in_proven_slot(int format)
++{
++    Test t;
++    init(&t, (AVRational){ 60, 1 }, TB, TB, 50000);
++    for (int i = 0; i < 15; i++) {
++        AVFrame *f = make_frame(&t, i + 1, 32 + ((i / 2) & 1), i * 50000,
++                                format, 0);
++
++        /* Chroma-only drift on a proven duplicate slot must keep lock. */
++        if (i == 13) {
++            if (format == AV_PIX_FMT_YUYV422)
++                f->data[0][1]++;
++            else
++                f->data[1][0]++;
++        }
++        push(&t, f);
++        if (i == 13) {
++            boundary(&t, FURAMI_NEED_INPUT);
++            CHECK(t.live == 2);
++            continue;
++        }
++        if (i == 14) {
++            resolve(&t, 13, 15, FURAMI_GENERATING);
++            emit(&t, SYNTH, 13 * 50000, 50000);
++            CHECK(ff_furami_cadence_status(t.state) == FURAMI_GENERATING);
++        }
++        emit(&t, i + 1, i * 50000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    ff_furami_cadence_eof(t.state);
++    boundary(&t, FURAMI_DRAINED);
++    CHECK(!t.live);
++    counts(&t, 14, 1);
++    finish(&t);
++}
++
++static void chroma_change30(void)
++{
++    Test t;
++    init(&t, (AVRational){ 30, 1 }, TB, TB, 100000);
++    for (int i = 0; i < 13; i++) {
++        AVFrame *f = make_frame(&t, i + 1, 32, i * 100000, AV_PIX_FMT_NV12, 0);
++        if (i == 12)
++            f->data[1][0]++;
++        push(&t, f);
++        if (i == 12)
++            resolve(&t, 12, 13, FURAMI_GENERATING);
++        if (i)
++            emit(&t, i, (i - 1) * 100000, 100000);
++        if (i == 12)
++            emit(&t, SYNTH, i * 100000 - 50000, 50000);
++        boundary(&t, FURAMI_NEED_INPUT);
++    }
++    counts(&t, 12, 1);
 +    finish(&t);
 +}
 +
@@ -2233,8 +2316,12 @@ index 0000000..8b684ce
 +    static_and_unique60(1, 2);
 +    static_and_unique60(0, 4);
 +    static_and_unique60(1, 4);
-+    new_byte_in_proven_slot(0);
-+    new_byte_in_proven_slot(1);
++    new_byte_in_proven_slot(AV_PIX_FMT_YUV420P);
++    new_byte_in_proven_slot(AV_PIX_FMT_YUYV422);
++    chroma_drift_in_proven_slot(AV_PIX_FMT_NV12);
++    chroma_drift_in_proven_slot(AV_PIX_FMT_YUV420P);
++    chroma_drift_in_proven_slot(AV_PIX_FMT_YUYV422);
++    chroma_change30();
 +    static_loses_phase_and_reacquires();
 +    cuts_and_static30();
 +    spatial_cut30(0);

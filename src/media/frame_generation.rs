@@ -24,18 +24,15 @@ pub enum FrameGenerationMode {
     Off,
     #[serde(rename = "2x")]
     Twice,
-    #[serde(rename = "4x")]
-    Quadruple,
 }
 
 impl FrameGenerationMode {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Twice, Self::Quadruple];
+    pub const ALL: [Self; 2] = [Self::Off, Self::Twice];
 
     pub const fn token(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Twice => "2x",
-            Self::Quadruple => "4x",
         }
     }
 
@@ -43,7 +40,6 @@ impl FrameGenerationMode {
         match self {
             Self::Off => "Off",
             Self::Twice => "2× — Experimental",
-            Self::Quadruple => "4× — Experimental",
         }
     }
 
@@ -57,7 +53,6 @@ impl FrameGenerationMode {
         match self {
             Self::Off => None,
             Self::Twice => Some(2),
-            Self::Quadruple => Some(4),
         }
     }
 }
@@ -564,11 +559,8 @@ mod tests {
     #[test]
     fn frame_generation_modes_expose_stable_tokens_and_labels() {
         assert_eq!(FrameGenerationMode::default(), FrameGenerationMode::Off);
-        let expected = [
-            ("off", "Off", None),
-            ("2x", "2× — Experimental", Some(2)),
-            ("4x", "4× — Experimental", Some(4)),
-        ];
+        let expected = [("off", "Off", None), ("2x", "2× — Experimental", Some(2))];
+        assert_eq!(FrameGenerationMode::ALL.len(), expected.len());
         for (mode, (token, label, multiplier)) in FrameGenerationMode::ALL.into_iter().zip(expected)
         {
             assert_eq!(mode.token(), token);
@@ -613,7 +605,7 @@ mod tests {
         let install = fixture_install();
         let [helper_fd, param_fd, model_fd] = install.raw_fds();
         let plan = FrameGenerationPlan::new(
-            FrameGenerationMode::Quadruple,
+            FrameGenerationMode::Twice,
             [0xab; 16],
             FrameRate::new(60000, 1001).unwrap(),
             install,
@@ -622,7 +614,7 @@ mod tests {
         assert_eq!(
             plan.filter_spec(),
             format!(
-                "@furami-framegen:lavfi=[furami_framegen=multiplier=4:device=abababab-abab-abab-abab-abababababab:rate_num=60000:rate_den=1001:\
+                "@furami-framegen:lavfi=[furami_framegen=multiplier=2:device=abababab-abab-abab-abab-abababababab:rate_num=60000:rate_den=1001:\
                  helper_fd={helper_fd}:param_fd={param_fd}:model_fd={model_fd}]"
             )
         );
@@ -634,20 +626,19 @@ mod tests {
     fn frame_generation_capture_admits_only_the_four_rationals() {
         let inventory = inventory(&[[0x21; 16]]);
         let install = fixture_install();
-        for mode in [FrameGenerationMode::Twice, FrameGenerationMode::Quadruple] {
-            for (num, den) in ADMITTED_RATES {
-                let plan = plan_for_capture(
-                    mode,
-                    &inventory,
-                    None,
-                    capture(*b"NV12", 1280, 720, num, den),
-                    &install,
-                )
-                .unwrap();
-                assert_eq!(plan.mode(), mode);
-                assert_eq!(plan.device_uuid(), [0x21; 16]);
-                assert_eq!(plan.input_rate(), FrameRate::new(num, den).unwrap());
-            }
+        let mode = FrameGenerationMode::Twice;
+        for (num, den) in ADMITTED_RATES {
+            let plan = plan_for_capture(
+                mode,
+                &inventory,
+                None,
+                capture(*b"NV12", 1280, 720, num, den),
+                &install,
+            )
+            .unwrap();
+            assert_eq!(plan.mode(), mode);
+            assert_eq!(plan.device_uuid(), [0x21; 16]);
+            assert_eq!(plan.input_rate(), FrameRate::new(num, den).unwrap());
         }
         for (num, den) in [(24, 1), (50, 1), (25, 1), (120, 1), (59, 1)] {
             assert_eq!(
@@ -693,47 +684,46 @@ mod tests {
     #[test]
     fn frame_generation_never_chooses_silently_between_adapters() {
         let install = fixture_install();
-        for mode in [FrameGenerationMode::Twice, FrameGenerationMode::Quadruple] {
-            let capture = capture(*b"NV12", 1280, 720, 60, 1);
-            assert_eq!(
-                plan_for_capture(mode, &inventory(&[]), None, capture, &install),
-                Err(FrameGenerationUnavailable::MissingGpu)
-            );
-            assert_eq!(
-                plan_for_capture(
-                    mode,
-                    &inventory(&[[1; 16], [2; 16]]),
-                    None,
-                    capture,
-                    &install
-                ),
-                Err(FrameGenerationUnavailable::AmbiguousGpu)
-            );
-            let second = [2; 16];
-            let plan = plan_for_capture(
+        let mode = FrameGenerationMode::Twice;
+        let capture = capture(*b"NV12", 1280, 720, 60, 1);
+        assert_eq!(
+            plan_for_capture(mode, &inventory(&[]), None, capture, &install),
+            Err(FrameGenerationUnavailable::MissingGpu)
+        );
+        assert_eq!(
+            plan_for_capture(
                 mode,
-                &inventory(&[[1; 16], second]),
+                &inventory(&[[1; 16], [2; 16]]),
+                None,
+                capture,
+                &install
+            ),
+            Err(FrameGenerationUnavailable::AmbiguousGpu)
+        );
+        let second = [2; 16];
+        let plan = plan_for_capture(
+            mode,
+            &inventory(&[[1; 16], second]),
+            Some(second),
+            capture,
+            &install,
+        )
+        .unwrap();
+        assert_eq!(plan.device_uuid(), second);
+        assert!(
+            plan.filter_spec()
+                .contains(&format!("device={}", plan.uuid_string()))
+        );
+        assert_eq!(
+            plan_for_capture(
+                mode,
+                &inventory(&[[1; 16]]),
                 Some(second),
                 capture,
-                &install,
-            )
-            .unwrap();
-            assert_eq!(plan.device_uuid(), second);
-            assert!(
-                plan.filter_spec()
-                    .contains(&format!("device={}", plan.uuid_string()))
-            );
-            assert_eq!(
-                plan_for_capture(
-                    mode,
-                    &inventory(&[[1; 16]]),
-                    Some(second),
-                    capture,
-                    &install
-                ),
-                Err(FrameGenerationUnavailable::SelectedGpuMissing)
-            );
-        }
+                &install
+            ),
+            Err(FrameGenerationUnavailable::SelectedGpuMissing)
+        );
     }
 
     #[test]
@@ -813,7 +803,7 @@ mod tests {
         ] {
             assert!(
                 qualification_plan(
-                    FrameGenerationMode::Quadruple,
+                    FrameGenerationMode::Twice,
                     &inventory,
                     &qualification_video(width, height, num, den),
                     fixture_install(),

@@ -6317,10 +6317,8 @@ mod tests {
             .settings()
             .video
             .fixture_mode();
-        let plan = crate::media::frame_generation::fixture_plan(
-            FrameGenerationMode::Quadruple,
-            capture.rate,
-        );
+        let plan =
+            crate::media::frame_generation::fixture_plan(FrameGenerationMode::Twice, capture.rate);
         engine
             .set_frame_generation(engine.model().state_identity(), Some(plan))
             .unwrap();

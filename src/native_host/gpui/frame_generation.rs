@@ -51,7 +51,6 @@ const GPU_SELECTOR_ID: &str = "frameGenerationGpuSelector";
 pub(super) const FRAME_GENERATION_PROBING_ID: &str = "frameGenerationProbing";
 pub(super) const FRAME_GENERATION_STATUS_ID: &str = "frameGenerationStatus";
 pub(super) const FRAME_GENERATION_NOTE_ID: &str = "frameGenerationNote";
-const FOUR_TIMES_NOTE_ID: &str = "frameGenerationFourTimesNote";
 const INSTALL_ID: &str = "frameGenerationInstall";
 const INSTALL_STATUS_ID: &str = "frameGenerationInstallStatus";
 
@@ -60,7 +59,6 @@ const GPU_LABEL: &str = "Vulkan GPU";
 const GPU_PREFIX: &str = "GPU: ";
 const PROBING_NOTE: &str = "Detecting GPUs…";
 const NOTE: &str = "Frame generation can add video latency; audio is unchanged.";
-const FOUR_TIMES_NOTE: &str = "4× buffers more frames and can add more latency than 2×.";
 
 // Direct children of the page's scroll viewport, in paint order. GPU choices
 // are a separate item so revealing them cannot clip their viewport behind the trigger.
@@ -461,12 +459,6 @@ fn install_status(install: &RifeInstall) -> Option<&str> {
     }
 }
 
-fn four_times_note() -> gpui::Stateful<Div> {
-    device_settings::label(FOUR_TIMES_NOTE, LabelVariant::Note)
-        .id(FOUR_TIMES_NOTE_ID)
-        .w_full()
-}
-
 // ── Painting ────────────────────────────────────────────────────────────────
 
 fn choice_list() -> Div {
@@ -665,9 +657,6 @@ pub(super) fn paint(
             regions,
             activate,
         ));
-        if mode == FrameGenerationMode::Quadruple {
-            list = list.child(four_times_note());
-        }
         // A disabled mode keeps its typed reason visible.
         if !enabled && !reason.is_empty() {
             list = list.child(
@@ -702,11 +691,7 @@ pub(super) fn paint(
     let mode = page_group()
         .child(device_settings::label("Frame generation", LabelVariant::Secondary).w_full())
         .child(trigger)
-        .when(mode_open, |body| body.child(list))
-        .when(
-            !mode_open && generation.requested == FrameGenerationMode::Quadruple,
-            |body| body.child(four_times_note()),
-        );
+        .when(mode_open, |body| body.child(list));
     let mut viewport = viewport.child(mode);
     if let Some(selector) = gpu_selector {
         // A nested list no taller than the outer viewport can be revealed
@@ -834,10 +819,10 @@ mod tests {
     #[test]
     fn frame_generation_unavailable_reason_is_its_own_line() {
         let mut value = base();
-        value.requested = FrameGenerationMode::Quadruple;
+        value.requested = FrameGenerationMode::Twice;
         value.status = FrameGenerationStatus::Unavailable(FrameGenerationUnavailable::Unsupported);
         let lines = status_lines(&value);
-        assert_eq!(lines[0], "Requested: 4× — Experimental");
+        assert_eq!(lines[0], "Requested: 2× — Experimental");
         assert_eq!(lines[1], "Effective: Unavailable");
         assert_eq!(lines[2], FrameGenerationUnavailable::Unsupported.label());
         assert_eq!(lines.len(), 3);
@@ -846,9 +831,9 @@ mod tests {
     #[test]
     fn frame_generation_gpu_name_is_not_a_status() {
         let mut value = base();
-        value.requested = FrameGenerationMode::Quadruple;
+        value.requested = FrameGenerationMode::Twice;
         assert_eq!(gpu_line(&value), None);
-        value.rows[2].gpu_name = Some("Test GPU".into());
+        value.rows[1].gpu_name = Some("Test GPU".into());
         assert_eq!(gpu_line(&value).as_deref(), Some("GPU: Test GPU"));
         // The GPU line never implies an effective mode.
         assert_eq!(status_lines(&value)[1], "Effective: Off");
@@ -884,11 +869,11 @@ mod tests {
     #[test]
     fn frame_generation_disabled_rows_carry_their_reasons() {
         let mut value = base();
-        value.rows[2].enabled = false;
-        value.rows[2].unavailable = Some(FrameGenerationUnavailable::AmbiguousGpu);
-        assert!(!row_enabled(&value, FrameGenerationMode::Quadruple));
+        value.rows[1].enabled = false;
+        value.rows[1].unavailable = Some(FrameGenerationUnavailable::AmbiguousGpu);
+        assert!(!row_enabled(&value, FrameGenerationMode::Twice));
         assert_eq!(
-            row_reason(&value, FrameGenerationMode::Quadruple).as_deref(),
+            row_reason(&value, FrameGenerationMode::Twice).as_deref(),
             Some(FrameGenerationUnavailable::AmbiguousGpu.label())
         );
         assert!(row_reason(&value, FrameGenerationMode::Off).is_none());
@@ -914,11 +899,11 @@ mod tests {
         value.state_token = "state:7".into();
         value.probe_generation = "3".into();
         assert_eq!(
-            select_intent(&value, FrameGenerationMode::Quadruple),
+            select_intent(&value, FrameGenerationMode::Twice),
             Some(Intent::Select {
                 state_token: "state:7".into(),
                 probe_generation: "3".into(),
-                mode: FrameGenerationMode::Quadruple,
+                mode: FrameGenerationMode::Twice,
             })
         );
         // The runtime only admits `state:<decimal>`; neither a bare sequence

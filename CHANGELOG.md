@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-17
+
+### Fixes
+
+- fix(media): stabilize RIFE frame generation and remove 4x mode ([d660c4a3](https://github.com/Anthodev/furami/commit/d660c4a3d1699dcc31049a308e62f7f487e57249)). Keep Off and 2x frame generation; use the Vulkan mailbox swap mode to avoid hidden XWayland presentation stalls, add bit-exact fast-path plane scaling, and use luma-only comparison for 30-in-60 duplicate detection.
+
+### Build
+
+- chore(devtools): add an opt-in GPUI inspector ([99b68655](https://github.com/Anthodev/furami/commit/99b6865527acf7ba3e00e8b2b90b91ccabce588c)). Add the `gpui-devtools` Cargo feature and toggle the GPUI inspector with **Ctrl+Alt+I** on a focused Furami window for UI development; default builds and the AppImage do not enable it.
+
+Full changelog: [v2.3.2...v2.4.0](https://github.com/Anthodev/furami/compare/v2.3.2...v2.4.0)
+
 ## [2.3.2] - 2026-12-15
 
 ### Fixes

@@ -2855,7 +2855,7 @@ fn frame_generation_gpu_key_is_refused_in_v2_documents() {
     );
     // The GPU key is version-3-only: a v2 document carrying even a valid
     // UUID is refused whole, never migrated.
-    let gpu = vec![7_u8; 16];
+    let gpu = [7_u8; 16];
     let gpu_json = serde_json::Value::Array(
         gpu.iter()
             .map(|value| serde_json::Value::from(*value))

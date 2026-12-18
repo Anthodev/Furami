@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-18
+
+### Features
+
+- feat(framegen): add a ribbon toggle and remember the GPU per source ([dd1ee129](https://github.com/Anthodev/furami/commit/dd1ee12968834b20ea33e9734733b923f255a92b)). Toggle 2× frame generation from the ribbon and see when it is unavailable. Furami remembers the GPU per capture source without automatically turning frame generation back on. The fullscreen button now shows an icon for the action it will take.
+
+Full changelog: [v2.4.1...v2.5.0](https://github.com/Anthodev/furami/compare/v2.4.1...v2.5.0)
+
 ## [2.4.1] - 2026-12-17
 
 ### Interface

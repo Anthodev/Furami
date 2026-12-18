@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-18
+
+### Features
+
+- feat(ui): refresh Furami menus with a compact layout ([b74de4b3](https://github.com/Anthodev/furami/commit/b74de4b395268d5ae8a3a77ff2941cc82ce573d1)). Share one compact palette across the ribbon and menus, refine the settings pages, and keep choice lists in overlays without moving controls. Keyboard navigation is preserved and the focused setting stays visible in shorter windows.
+- feat(ui): refresh capture controls and notify about updates ([8af92e58](https://github.com/Anthodev/furami/commit/8af92e58575c8463f55cbfe8857d6391a6df4497)). Group the capture menu and settings in a compact layout while preserving the floating ribbon. Furami checks stable GitHub releases at launch or on demand and notifies you about updates, with installation through GitHub Releases or Gear Lever.
+
+Full changelog: [v2.5.0...v2.6.0](https://github.com/Anthodev/furami/compare/v2.5.0...v2.6.0)
+
 ## [2.5.0] - 2026-12-18
 
 ### Features

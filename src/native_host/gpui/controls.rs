@@ -110,11 +110,12 @@ impl HitRegions {
     }
 }
 
-/// Brume label variants. Body, secondary, note and error arrive with the
-/// views that consume them; only the title variant is rendered so far.
+/// Brume label variants. Body, secondary and error arrive with the views
+/// that consume them; the title and note variants are rendered so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LabelVariant {
     Title,
+    Note,
 }
 
 /// A plain-text Brume label. GPUI text is never interpreted as markup, so
@@ -127,12 +128,56 @@ pub(super) fn label(text: impl Into<SharedString>, variant: LabelVariant) -> Div
             brume::FONT_WEIGHT_STRONG,
             brume::FOREGROUND,
         ),
+        LabelVariant::Note => (
+            brume::FONT_SIZE_SMALL,
+            brume::FONT_WEIGHT_NORMAL,
+            brume::SECONDARY,
+        ),
     };
     div()
         .text_size(px(size))
         .font_weight(weight)
         .text_color(color)
         .child(text)
+}
+
+/// A compact menu A group caption: small, strong, overlay-coloured and
+/// indented to the row content edge. Callers pass the already-uppercased
+/// label, as the root menu does. The first group hugs the heading above it;
+/// later groups sit further below (the compact 8 px rhythm).
+pub(super) fn group_label(text: impl Into<SharedString>, first: bool) -> Div {
+    div()
+        .text_size(px(10.5))
+        .font_weight(brume::FONT_WEIGHT_STRONG)
+        .text_color(brume::OVERLAY1)
+        .mx(px(brume::GAP_SMALL))
+        .mt(px(if first { brume::GAP_SMALL } else { brume::GAP }))
+        .mb(px(brume::GAP_SMALL))
+        .child(text.into())
+}
+
+/// Compact menu A presentation over [`button`] or [`button_frame`]:
+/// full-width, left-aligned icon + label with an 8 px gap, borderless at
+/// rest. The primitive keeps its hover, press and keyboard focus feedback;
+/// the disabled state keeps the primitive's disabled fill and tint.
+pub(super) fn menu_row(button: Stateful<Div>) -> Stateful<Div> {
+    button
+        .w_full()
+        .justify_start()
+        .gap(px(brume::GAP))
+        .border_color(gpui::transparent_black())
+}
+
+/// The hairline rule separating a menu group's footer: divider-wide, inset
+/// to the row content edge, 8 px above and 4 px below.
+pub(super) fn separator() -> Div {
+    div()
+        .flex_shrink_0()
+        .h(px(brume::DIVIDER_WIDTH))
+        .bg(brume::DIVIDER)
+        .mx(px(brume::GAP_SMALL))
+        .mt(px(brume::GAP))
+        .mb(px(brume::GAP_SMALL))
 }
 
 /// Themed text button: sentence-case label with an optional leading glyph,
@@ -149,8 +194,38 @@ pub(super) fn button(
     regions: &HitRegions,
     activate: Option<Activate>,
 ) -> Stateful<Div> {
+    button_with_hover(
+        id,
+        label,
+        icon,
+        enabled,
+        regions,
+        activate,
+        brume::CONTROL_HOVER,
+    )
+}
+
+/// Select the hover fill before installing the control's single hover rule.
+pub(super) fn button_with_hover(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    icon: Option<brume::Icon>,
+    enabled: bool,
+    regions: &HitRegions,
+    activate: Option<Activate>,
+    hover_fill: Rgba,
+) -> Stateful<Div> {
     let label: SharedString = label.into();
-    button_frame(id, label.clone(), icon, enabled, regions, activate).child(label)
+    button_frame_with_hover(
+        id,
+        label.clone(),
+        icon,
+        enabled,
+        regions,
+        activate,
+        hover_fill,
+    )
+    .child(label)
 }
 
 /// The same action control with caller-owned visual content.
@@ -161,6 +236,26 @@ pub(super) fn button_frame(
     enabled: bool,
     regions: &HitRegions,
     activate: Option<Activate>,
+) -> Stateful<Div> {
+    button_frame_with_hover(
+        id,
+        accessible_name,
+        icon,
+        enabled,
+        regions,
+        activate,
+        brume::CONTROL_HOVER,
+    )
+}
+
+fn button_frame_with_hover(
+    id: &'static str,
+    accessible_name: impl Into<SharedString>,
+    icon: Option<brume::Icon>,
+    enabled: bool,
+    regions: &HitRegions,
+    activate: Option<Activate>,
+    hover_fill: Rgba,
 ) -> Stateful<Div> {
     let tint = if enabled {
         brume::FOREGROUND
@@ -198,7 +293,10 @@ pub(super) fn button_frame(
     }
 
     if enabled {
-        element = enabled_button(element).child(hit_layer(regions));
+        element = element
+            .hover(move |style| style.bg(hover_fill))
+            .active(|style| style.bg(brume::CONTROL_PRESSED))
+            .child(hit_layer(regions));
         if let Some(activate) = activate {
             element = with_activation(element, activate);
         }
@@ -231,13 +329,6 @@ fn glyph(icon: brume::Icon, size: f32, tint: Rgba) -> impl IntoElement {
         },
     )
     .size(px(size))
-}
-
-/// Brume hover and press feedback for an enabled control.
-fn enabled_button(element: Stateful<Div>) -> Stateful<Div> {
-    element
-        .hover(|style| style.bg(brume::CONTROL_HOVER))
-        .active(|style| style.bg(brume::CONTROL_PRESSED))
 }
 
 /// A transparent, full-bleed prepaint listener covering the control's padded

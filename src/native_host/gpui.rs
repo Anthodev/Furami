@@ -15,6 +15,7 @@ mod preferences_page;
 mod settings_menu;
 mod text_field;
 mod top_chrome;
+mod updates;
 mod volume;
 mod x11;
 
@@ -223,6 +224,7 @@ struct HostState {
     root: u32,
     companion: Option<WindowHandle<CompanionView>>,
     companion_paint: Rc<RefCell<Option<CompanionPaint>>>,
+    updates: updates::Updates,
     companion_input_popup: Option<chrome::Popup>,
     remap_popup_focus: Option<chrome::Popup>,
     keyboard_popup_focus: Option<chrome::Popup>,
@@ -326,6 +328,7 @@ impl HostState {
             root: 0,
             companion: None,
             companion_paint: Rc::default(),
+            updates: updates::Updates::default(),
             companion_input_popup: None,
             remap_popup_focus: None,
             keyboard_popup_focus: None,
@@ -826,6 +829,17 @@ impl HostState {
         // loss of chrome is neither a lost media surface nor an owner ACK.
         if !self.quit_authorized {
             self.request_close();
+        }
+    }
+
+    fn update_notice_changed(&mut self, previous: Option<updates::Ticket>) {
+        let current = self.updates.notice().map(|(ticket, _)| ticket);
+        if current != previous {
+            self.chrome.update_notice(current.is_some(), Instant::now());
+            // Reject queued paints with a previous notice's input rectangles.
+            self.overlay_epoch += 1;
+            self.companion_paint.borrow_mut().take();
+            self.redraw = true;
         }
     }
 
@@ -2108,6 +2122,12 @@ fn launch(cx: &mut App, state: Rc<RefCell<HostState>>, qualification_stdin: bool
             }
             if !qualification_stdin || start_qualification_input(&state) {
                 cx.update(|cx| cx.activate(true));
+                let companion = state.borrow().companion;
+                if let Some(companion) = companion {
+                    let _ = companion.update(cx, |view, window, cx| {
+                        view.check_updates_on_launch(window, cx);
+                    });
+                }
                 return;
             }
         }

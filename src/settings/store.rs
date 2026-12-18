@@ -47,13 +47,36 @@ use super::schema::{self, EncodeError, SchemaError};
 /// disk and follows the same convention: absent and explicit `false` both mean
 /// off, only `true` is encoded, and older strict readers refuse a document
 /// carrying it. A strictly refused document never yields a best-effort `true`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Update checks are on by default, so `check_updates_at_launch` uses the
+/// inverted marker: absent ≡ `true`, explicit `false` ≡ disabled, and only an
+/// explicit `false` is encoded. A document at the default therefore keeps the
+/// exact pre-feature shape and stays loadable by both current v1/v2/v3 strict
+/// readers and builds predating the key; a document carrying the explicit
+/// opt-out is refused untouched by pre-feature strict readers, like
+/// `stats_hidden`, `logging_enabled` and a manual `output`. There is no
+/// schema-version bump and no downgrade migration: the file is preserved.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPreferences {
     pub gain: PlaybackGain,
     pub fullscreen: bool,
     pub output: PersistentOutputChoice,
     pub stats_hidden: bool,
     pub logging_enabled: bool,
+    pub check_updates_at_launch: bool,
+}
+
+impl Default for LocalPreferences {
+    fn default() -> Self {
+        Self {
+            gain: PlaybackGain::default(),
+            fullscreen: false,
+            output: PersistentOutputChoice::default(),
+            stats_hidden: false,
+            logging_enabled: false,
+            check_updates_at_launch: true,
+        }
+    }
 }
 
 /// The complete persisted document: all verified source profiles, the exact

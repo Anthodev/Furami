@@ -572,6 +572,7 @@ fn choice_list() -> Div {
         .flex()
         .flex_col()
         .gap(px(brume::GAP_SMALL))
+        .mt(px(brume::GAP_SMALL))
         .p(px(1.0))
         .rounded(px(brume::RADIUS_SURFACE))
         .border_1()
@@ -614,12 +615,13 @@ fn paint_gpu_selector(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .gap(px(brume::GAP_SMALL))
-        .child(device_settings::label(GPU_LABEL, LabelVariant::Secondary).w_full())
+        .child(controls::group_label("VULKAN GPU", false).flex_shrink_0())
         .child(trigger)
         .when(selector.requires_off, |body| {
             body.child(
-                device_settings::label(FRAME_GENERATION_GPU_OFF_HINT, LabelVariant::Note).w_full(),
+                device_settings::label(FRAME_GENERATION_GPU_OFF_HINT, LabelVariant::Note)
+                    .w_full()
+                    .mt(px(brume::GAP_SMALL)),
             )
         });
     let list = open.then(|| {
@@ -735,6 +737,7 @@ fn mode_switch_control(
         .flex()
         .items_center()
         .gap(px(brume::GAP))
+        .px(px(brume::EDGE))
         .border_2()
         .border_color(gpui::rgba(0x00000000))
         .rounded(px(brume::RADIUS_CONTROL))
@@ -845,20 +848,27 @@ pub(super) fn paint(
             host.borrow_mut()
                 .frame_generation_dispatch(Some(popup), &intent);
         });
-        controls::button(
+        controls::menu_row(controls::button(
             INSTALL_ID,
             "Install RIFE 4.6",
             None,
             true,
             regions,
             Some(activate),
-        )
+        ))
         .track_focus(&page.install)
-        .w_full()
     });
 
-    let mut mode = page_group()
-        .child(device_settings::label("Frame generation", LabelVariant::Secondary).w_full())
+    // Compact menu A groups: captions carry the rhythm, notes hug their
+    // control at 4 px. The page heading already names the page, so the
+    // first caption names the generation switch group instead of repeating
+    // it. Group order and viewport children are unchanged (reveal indexes).
+    let mut mode = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .child(controls::group_label("GENERATION", true).flex_shrink_0())
         .child(switch_control);
     if let Some(reason) = &switch.reason {
         mode = mode.child(
@@ -867,7 +877,8 @@ pub(super) fn paint(
                     "{FRAME_GENERATION_TOGGLE_ID}_reason_{}",
                     row_key(switch.target)
                 ))
-                .w_full(),
+                .w_full()
+                .mt(px(brume::GAP_SMALL)),
         );
     }
     let mut viewport = viewport.child(mode);
@@ -887,48 +898,45 @@ pub(super) fn paint(
         );
         viewport = viewport.child(control).children(choices);
     }
-    let details = page_group()
+    let details = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .child(controls::group_label("DETAILS", false).flex_shrink_0())
         .children(install)
         .when_some(install_status(&generation.install), |body, text| {
             body.child(
                 device_settings::label(text, LabelVariant::Note)
                     .id(INSTALL_STATUS_ID)
-                    .w_full(),
+                    .w_full()
+                    .mt(px(brume::GAP_SMALL)),
             )
         })
         .when(generation.probing, |body| {
             body.child(
                 device_settings::label(PROBING_NOTE, LabelVariant::Note)
                     .id(FRAME_GENERATION_PROBING_ID)
-                    .w_full(),
+                    .w_full()
+                    .mt(px(brume::GAP_SMALL)),
             )
         })
         .when_some(gpu_line(generation), |body, text| {
             body.child(
                 device_settings::label(&text, LabelVariant::Note)
                     .id(FRAME_GENERATION_GPU_ID)
-                    .w_full(),
+                    .w_full()
+                    .mt(px(brume::GAP_SMALL)),
             )
         })
-        .child(device_settings::status_block(
-            lines,
-            FRAME_GENERATION_STATUS_ID,
-        ))
+        .child(device_settings::status_block(lines, FRAME_GENERATION_STATUS_ID).mt(px(brume::GAP)))
         .child(
             device_settings::label(NOTE, LabelVariant::Note)
                 .id(FRAME_GENERATION_NOTE_ID)
-                .w_full(),
+                .w_full()
+                .mt(px(brume::GAP_SMALL)),
         );
     viewport.child(details)
-}
-
-fn page_group() -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .gap(px(brume::GAP))
 }
 
 /// Inert projection used by the other GPUI test snapshots: every mode

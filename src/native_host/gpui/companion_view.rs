@@ -21,6 +21,7 @@ use super::{
     install_window_close,
     settings_menu::{Navigate, Section, SettingsMenu},
     top_chrome::{self, FocusTarget, SelectorKind, TopChrome},
+    updates::{self, NoticeAction, Outcome, Ticket},
     volume,
     x11::HitRect,
 };
@@ -58,6 +59,8 @@ pub(super) struct CompanionView {
     volume_mute: FocusHandle,
     menu_pause: FocusHandle,
     close: FocusHandle,
+    update_release: FocusHandle,
+    update_dismiss: FocusHandle,
     decision_focus: DecisionFocus,
     decision_scroll: gpui::ScrollHandle,
     suspended_focus: Option<SuspendedFocus>,
@@ -98,6 +101,8 @@ impl CompanionView {
             volume_mute: cx.focus_handle(),
             menu_pause: cx.focus_handle(),
             close: cx.focus_handle(),
+            update_release: cx.focus_handle(),
+            update_dismiss: cx.focus_handle(),
             decision_focus: DecisionFocus::new(cx),
             decision_scroll: gpui::ScrollHandle::new(),
             suspended_focus: None,
@@ -153,6 +158,10 @@ impl CompanionView {
             targets.extend(capture_context::targets(&self.capture_context, &state, cx));
             if state.view.snapshot.is_some() {
                 targets.push(focus_target(&self.options));
+            }
+            if state.updates.notice().is_some() {
+                targets.push(focus_target(&self.update_release));
+                targets.push(focus_target(&self.update_dismiss));
             }
             targets
         } else {
@@ -448,6 +457,148 @@ impl CompanionView {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    pub(super) fn check_updates_on_launch(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let check = {
+            let mut state = self.state.borrow_mut();
+            if !state.started || state.quit_requested || state.quit_authorized {
+                return;
+            }
+            let preference = state.runtime.check_updates_at_launch();
+            state.updates.launch(preference)
+        };
+        if let Some(check) = check {
+            check.spawn(window, cx);
+        }
+    }
+
+    pub(super) fn check_updates_manually(
+        &mut self,
+        popup: Popup,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let check = {
+            let mut state = self.state.borrow_mut();
+            if !matches!(state.runtime, RuntimeCoordinator::Capture(_))
+                || !state.can_dispatch_playback_menu(popup)
+            {
+                return;
+            }
+            state.updates.manual()
+        };
+        if let Some(check) = check {
+            check.spawn(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_update_check(
+        &mut self,
+        ticket: Ticket,
+        outcome: Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed = {
+            let mut state = self.state.borrow_mut();
+            if !state.started || state.quit_requested || state.quit_authorized {
+                return;
+            }
+            let previous = state.updates.notice().map(|(ticket, _)| ticket);
+            state.updates.finish(ticket, outcome);
+            state.update_notice_changed(previous);
+            previous.is_some() && state.updates.notice().is_none()
+        };
+        if removed {
+            self.restore_update_focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn dismiss_update_notice(
+        &mut self,
+        ticket: Ticket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.updates.dismiss(ticket) {
+                return;
+            }
+            state.update_notice_changed(Some(ticket));
+        }
+        self.restore_update_focus(window, cx);
+        cx.notify();
+    }
+
+    fn restore_update_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_release.is_focused(window) || self.update_dismiss.is_focused(window) {
+            let options = self.options.is_rendered(window) && accepts_chrome(&self.state.borrow());
+            let handle = if options { &self.options } else { &self.root };
+            handle.focus(window, cx);
+        }
+    }
+
+    fn arm_update_notice(&mut self, ticket: Ticket, window: &Window, cx: &mut Context<Self>) {
+        if !self.state.borrow_mut().updates.arm_notice(ticket) {
+            return;
+        }
+        let timer = cx.background_executor().timer(updates::NOTICE_DURATION);
+        cx.spawn_in(window, async move |view, cx| {
+            timer.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    view.dismiss_update_notice(ticket, window, cx)
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn paint_update_notice(
+        &mut self,
+        regions: &HitRegions,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let (ticket, offer) = self
+            .state
+            .borrow()
+            .updates
+            .notice()
+            .map(|(ticket, offer)| (ticket, offer.clone()))?;
+        let state = Rc::clone(&self.state);
+        let release: Activate = Rc::new(move |_, _, cx| {
+            let state = state.borrow();
+            if update_notice_is_actionable(&state, ticket) {
+                state.updates.open_offer(ticket, cx);
+            }
+        });
+        let view = cx.weak_entity();
+        let dismiss: Activate = Rc::new(move |_, window, cx| {
+            let _ = view.update(cx, |view, cx| {
+                if update_notice_is_actionable(&view.state.borrow(), ticket) {
+                    view.dismiss_update_notice(ticket, window, cx);
+                }
+            });
+        });
+        self.arm_update_notice(ticket, window, cx);
+        Some(updates::paint_notice(
+            window.viewport_size().width,
+            &offer,
+            regions,
+            NoticeAction {
+                activate: release,
+                focus: &self.update_release,
+            },
+            NoticeAction {
+                activate: dismiss,
+                focus: &self.update_dismiss,
+            },
+        ))
     }
 
     fn open_menu(
@@ -979,6 +1130,11 @@ impl Render for CompanionView {
                 );
             }
         }
+        // A popup still owns the entire native input shape. Keep a new
+        // notice pending until its buttons can be used without punching through.
+        if enabled && popup.is_none() && reset.is_none() {
+            chrome = chrome.children(self.paint_update_notice(&regions, window, cx));
+        }
         let pointer_panel = panel.clone();
 
         div()
@@ -1060,6 +1216,15 @@ fn focus_target(handle: &FocusHandle) -> FocusTarget {
 
 fn selector_popup(popup: Option<Popup>) -> bool {
     popup.is_some_and(|popup| SelectorKind::from_invoker(popup.invoker).is_some())
+}
+
+fn update_notice_is_actionable(state: &HostState, ticket: Ticket) -> bool {
+    accepts_chrome(state)
+        && state.chrome.popup().is_none()
+        && state
+            .updates
+            .notice()
+            .is_some_and(|(active, _)| active == ticket)
 }
 
 fn accepts_chrome(state: &HostState) -> bool {

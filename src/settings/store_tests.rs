@@ -120,6 +120,7 @@ fn preferences() -> LocalPreferences {
         output: PersistentOutputChoice::Auto,
         stats_hidden: false,
         logging_enabled: false,
+        check_updates_at_launch: true,
     }
 }
 
@@ -849,6 +850,7 @@ fn preferences_only_save_preserves_published_applied() {
         output: PersistentOutputChoice::Auto,
         stats_hidden: false,
         logging_enabled: false,
+        check_updates_at_launch: true,
     };
     persist_globals(&mut store, new_preferences.clone()).unwrap();
 
@@ -1435,6 +1437,203 @@ fn invalid_logging_preference_is_refused_without_best_effort_extraction() {
 }
 
 // ---------------------------------------------------------------------------
+// Update-check-at-launch preference (on by default)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn check_updates_at_launch_defaults_on_in_every_supported_version() {
+    assert!(LocalPreferences::default().check_updates_at_launch);
+    for version in [1, 2, 3] {
+        let directory = temp_dir("check-updates-absent");
+        let path = settings_path(&directory);
+        let document = if version == 1 {
+            canonical_document()
+        } else {
+            v2_document("[]", "null").replacen(
+                r#""schema_version":2"#,
+                &format!(r#""schema_version":{version}"#),
+                1,
+            )
+        };
+        fs::write(&path, document).unwrap();
+        let (_, outcome) = SettingsStore::load(path);
+        let LoadOutcome::Loaded { document, .. } = outcome else {
+            panic!("v{version} document must load")
+        };
+        assert!(document.preferences.check_updates_at_launch);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
+fn check_updates_opt_out_is_written_only_as_explicit_false_and_enabled_is_omitted() {
+    let directory = temp_dir("check-updates-roundtrip");
+    let path = settings_path(&directory);
+    let (mut store, outcome) = SettingsStore::load(path.clone());
+    assert!(matches!(outcome, LoadOutcome::Missing));
+
+    // The enabled default keeps the exact pre-feature shape: no key at all,
+    // so older strict readers still load the document.
+    let enabled = preferences();
+    assert!(enabled.check_updates_at_launch);
+    persist_globals(&mut store, enabled.clone()).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        document["preferences"]
+            .get("check_updates_at_launch")
+            .is_none()
+    );
+    let (_, outcome) = SettingsStore::load(path.clone());
+    let LoadOutcome::Loaded {
+        document: reloaded, ..
+    } = outcome
+    else {
+        panic!("enabled preference must reload");
+    };
+    assert_eq!(reloaded.preferences, enabled);
+
+    let mut opted_out = enabled.clone();
+    opted_out.check_updates_at_launch = false;
+    persist_globals(&mut store, opted_out.clone()).unwrap();
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""check_updates_at_launch":false"#)
+    );
+    let (_, outcome) = SettingsStore::load(path.clone());
+    let LoadOutcome::Loaded {
+        document: reloaded, ..
+    } = outcome
+    else {
+        panic!("opt-out preference must reload");
+    };
+    assert_eq!(reloaded.preferences, opted_out);
+
+    opted_out.check_updates_at_launch = true;
+    persist_globals(&mut store, opted_out.clone()).unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(
+        document["preferences"]
+            .get("check_updates_at_launch")
+            .is_none()
+    );
+    let (_, outcome) = SettingsStore::load(path);
+    let LoadOutcome::Loaded { document: on, .. } = outcome else {
+        panic!("re-enabled preference must reload");
+    };
+    assert_eq!(on.preferences, opted_out);
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn check_updates_preference_survives_reset_and_leaves_profiles_and_other_globals_unchanged() {
+    let directory = temp_dir("check-updates-reset");
+    let path = settings_path(&directory);
+    fs::write(&path, canonical_document()).unwrap();
+    let (mut store, outcome) = SettingsStore::load(path.clone());
+    let LoadOutcome::Loaded {
+        document: original, ..
+    } = outcome
+    else {
+        panic!("legacy document must load");
+    };
+    assert!(original.preferences.check_updates_at_launch);
+    let mut opted_out = original.preferences.clone();
+    opted_out.check_updates_at_launch = false;
+    persist_verified(
+        &mut store,
+        &applied_settings(draft_settings()),
+        opted_out.clone(),
+    )
+    .unwrap();
+    assert!(
+        !store
+            .snapshot()
+            .unwrap()
+            .preferences
+            .check_updates_at_launch
+    );
+    store.reset(opted_out.clone()).unwrap();
+    let (_, outcome) = SettingsStore::load(path.clone());
+    let LoadOutcome::Loaded {
+        document: reset, ..
+    } = outcome
+    else {
+        panic!("reset preference must reload");
+    };
+    assert!(reset.profiles.entries().is_empty());
+    assert!(reset.last_source.is_none());
+    assert_eq!(reset.preferences, opted_out);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains(r#""check_updates_at_launch":false"#)
+    );
+    // Reset conserves the preference it is handed, including the default-on
+    // value, rather than forcing either state.
+    let mut fresh_store = SettingsStore::load(path.clone()).0;
+    fresh_store.reset(original.preferences.clone()).unwrap();
+    let (_, outcome) = SettingsStore::load(path);
+    let LoadOutcome::Loaded {
+        document: reset_on, ..
+    } = outcome
+    else {
+        panic!("reset-on preference must reload");
+    };
+    assert_eq!(reset_on.preferences, original.preferences);
+    assert!(reset_on.profiles.entries().is_empty());
+    assert!(reset_on.last_source.is_none());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn invalid_check_updates_preference_is_refused_without_best_effort_extraction() {
+    let directory = temp_dir("check-updates-refusals");
+    for value in [
+        "null",
+        "\"true\"",
+        "1",
+        "{}",
+        "false,\"check_updates_at_launch\":true",
+    ] {
+        let document = format!(
+            r#"{{"schema_version":1,"applied":null,"preferences":{{"volume_percent":73,"muted":false,"fullscreen":true,"check_updates_at_launch":{value}}}}}"#
+        );
+        let (mut store, outcome) = refused_schema(&directory, value, &document);
+        assert!(matches!(outcome, LoadOutcome::Refused(_)));
+        assert!(persist_globals(&mut store, preferences()).is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), document.as_bytes());
+    }
+    // A refused document carrying the false opt-out beside an unrelated
+    // invalid field stays refused: the flag is never extracted best-effort.
+    let poisoned = r#"{"schema_version":1,"applied":null,"preferences":{"volume_percent":73,"muted":false,"fullscreen":true,"check_updates_at_launch":false,"output":null}}"#;
+    let (store, outcome) = refused_schema(&directory, "refused-false-opt-out", poisoned);
+    assert!(matches!(outcome, LoadOutcome::Refused(_)));
+    assert!(store.snapshot().is_none());
+    // Explicit true and false are both valid documents; resaving an explicit
+    // true canonicalizes it to the omitted default, a false stays explicit.
+    for (value, expected, resaved) in [(true, true, None), (false, false, Some(false))] {
+        let document = format!(
+            r#"{{"schema_version":1,"applied":null,"preferences":{{"volume_percent":73,"muted":false,"fullscreen":true,"check_updates_at_launch":{value}}}}}"#
+        );
+        let path = settings_path(&directory);
+        fs::write(&path, document).unwrap();
+        let (mut store, outcome) = SettingsStore::load(path.clone());
+        let LoadOutcome::Loaded { document, .. } = outcome else {
+            panic!("explicit {value} must load");
+        };
+        assert_eq!(document.preferences.check_updates_at_launch, expected);
+        persist_globals(&mut store, document.preferences).unwrap();
+        let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            wire["preferences"].get("check_updates_at_launch").cloned(),
+            resaved.map(serde_json::Value::Bool),
+        );
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // Output choice preference
 // ---------------------------------------------------------------------------
 
@@ -1453,6 +1652,7 @@ fn manual_output_preferences() -> LocalPreferences {
         output: PersistentOutputChoice::Manual(manual_sink_identity()),
         stats_hidden: false,
         logging_enabled: false,
+        check_updates_at_launch: true,
     }
 }
 
@@ -1705,6 +1905,7 @@ fn invalid_in_memory_preferences_preserve_file_and_published_snapshot() {
         output: PersistentOutputChoice::Auto,
         stats_hidden: false,
         logging_enabled: false,
+        check_updates_at_launch: true,
     };
     for operation in ["applied", "preferences", "reset"] {
         let result = match operation {
@@ -1742,6 +1943,7 @@ fn failed_reset_preserves_refusal_original_and_blocks_automatic_saves() {
         output: PersistentOutputChoice::Auto,
         stats_hidden: false,
         logging_enabled: false,
+        check_updates_at_launch: true,
     };
     assert!(matches!(
         store.reset(invalid),
@@ -1810,6 +2012,7 @@ fn precommit_faults_leave_original_file_intact_and_loadable() {
             output: PersistentOutputChoice::Auto,
             stats_hidden: false,
             logging_enabled: false,
+            check_updates_at_launch: true,
         };
         let result = persist_verified(&mut store, &applied, attempted_preferences.clone());
         let expected_error = match point {
@@ -1873,6 +2076,7 @@ fn partial_write_never_leaves_half_content_in_place() {
         output: PersistentOutputChoice::Auto,
         stats_hidden: false,
         logging_enabled: false,
+        check_updates_at_launch: true,
     };
     assert!(matches!(
         persist_verified(&mut store, &applied, attempted_preferences),
@@ -1925,6 +2129,7 @@ fn explicit_reset_clears_refusal_and_writes_null_applied() {
         output: PersistentOutputChoice::Auto,
         stats_hidden: false,
         logging_enabled: false,
+        check_updates_at_launch: true,
     };
     persist_globals(&mut reloaded, later.clone()).unwrap();
     let (_, outcome) = SettingsStore::load(path);
@@ -2047,6 +2252,7 @@ fn legacy_retired_values_are_ignored_lazily_and_v3_preserves_every_remaining_fie
         output: PersistentOutputChoice::Manual(manual_sink_identity()),
         stats_hidden: true,
         logging_enabled: true,
+        check_updates_at_launch: true,
     };
     for version in [1, 2] {
         let entries = if version == 1 {
@@ -2644,6 +2850,7 @@ fn source_profiles_round_trip_all_settings_and_globals_without_cross_source_inhe
         output: PersistentOutputChoice::Manual(manual_sink_identity()),
         stats_hidden: true,
         logging_enabled: true,
+        check_updates_at_launch: true,
     };
     let (mut store, _) = SettingsStore::load(path.clone());
     store

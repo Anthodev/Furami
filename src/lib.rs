@@ -6,6 +6,7 @@ pub mod media;
 pub mod native_host;
 pub mod settings;
 pub mod ui;
+pub mod update_check;
 
 // FUR-002 parser evidence is shared by library unit tests.
 #[cfg(test)]

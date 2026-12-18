@@ -7,7 +7,7 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::ui::projection::Snapshot;
+use crate::ui::projection::{Selection, Snapshot};
 
 use super::{
     HostState, brume,
@@ -163,26 +163,27 @@ impl SettingsMenu {
         window: &mut Window,
         cx: &mut Context<CompanionView>,
     ) -> AnyElement {
+        if section == Section::Root {
+            let on_settings = to_section(navigate, Section::Index);
+            return playback_menu::paint(
+                &mut self.playback,
+                state,
+                &MenuInputs {
+                    popup,
+                    height,
+                    on_settings: &on_settings,
+                },
+                regions,
+                window,
+                cx,
+            )
+            .into_any_element();
+        }
         let viewport = div()
             .id(section.invoker())
             .max_h(height)
             .overflow_y_scroll()
             .p(px(brume::EDGE));
-        if section == Section::Root {
-            let on_settings = to_section(navigate, Section::Index);
-            return viewport
-                .child(playback_menu::paint(
-                    &self.playback,
-                    state,
-                    &MenuInputs {
-                        popup,
-                        on_settings: &on_settings,
-                    },
-                    regions,
-                    cx,
-                ))
-                .into_any_element();
-        }
         let header = self.header(section, regions, navigate);
         if section == Section::FrameGeneration {
             self.devices.close_open_choice();
@@ -193,11 +194,13 @@ impl SettingsMenu {
                 regions,
                 window,
                 cx,
+                // No flex gap: the page's group captions carry the compact
+                // menu A rhythm (first caption 4 px under the heading's
+                // 8 px margin, later groups 8 px), as on the root menu.
                 viewport
                     .flex()
                     .flex_col()
-                    .gap(px(brume::GAP))
-                    .child(header.flex_shrink_0()),
+                    .child(header.flex_shrink_0().mb(px(brume::GAP))),
                 height,
             )
             .into_any_element();
@@ -261,84 +264,120 @@ impl SettingsMenu {
         regions: &HitRegions,
         navigate: &Navigate,
     ) -> Div {
-        let selection = snapshot.and_then(|snapshot| snapshot.selection.as_ref());
-        let capture = selection.map_or("No source", |selection| {
-            nonempty(&selection.source_label, "No source")
-        });
-        let audio = selection
-            .filter(|selection| selection.audio_enabled)
-            .map_or("Disabled", |selection| {
-                nonempty(&selection.audio_input_label, "Input to choose")
-            });
-        let preferences =
-            snapshot.map_or("—", |snapshot| nonempty(&snapshot.settings.status, "—"));
-        let frame_generation = snapshot.map_or("—", |snapshot| {
-            snapshot.frame_generation.requested.label()
-        });
-        let rows = [
-            (
-                Section::Capture,
-                "settingsCaptureEntry",
-                "Capture",
-                "Capture settings",
-                "camera",
-                capture,
-            ),
-            (
-                Section::FrameGeneration,
-                "settingsFrameGenerationEntry",
-                "Frame generation",
-                "Frame generation settings",
-                "device-desktop",
-                frame_generation,
-            ),
-            (
-                Section::Audio,
-                "settingsAudioEntry",
-                "Audio",
-                "Audio settings",
-                "headphones",
-                audio,
-            ),
-            (
-                Section::Preferences,
-                "settingsPreferencesEntry",
-                "Preferences",
-                "Preferences",
-                "adjustments",
-                preferences,
-            ),
-        ];
-        div().flex().flex_col().gap(px(brume::GAP_SMALL)).children(
-            rows.into_iter().zip(&self.entries).map(
-                |((section, id, label, accessible, icon, summary), focus)| {
-                    let summary: SharedString = summary.to_owned().into();
-                    controls::button_frame(
-                        id,
-                        accessible,
-                        brume::icon(icon),
-                        true,
-                        regions,
-                        Some(to_section(navigate, section)),
-                    )
-                    .h(px(52.))
-                    .min_w(px(0.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .flex_col()
-                            .min_w(px(0.))
-                            .text_center()
-                            .child(div().truncate().child(label))
-                            .child(div().truncate().child(summary.clone())),
-                    )
-                    .aria_description(summary)
-                    .track_focus(focus)
-                },
-            ),
-        )
+        let rows = index_rows(snapshot);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .child(controls::group_label("SETTINGS", true).flex_shrink_0());
+        for (position, (row, focus)) in rows.iter().zip(&self.entries).enumerate() {
+            let id = row.id;
+            let summary: SharedString = row.summary.clone().into();
+            body = body.child(
+                controls::menu_row(controls::button_frame(
+                    row.id,
+                    row.accessible,
+                    brume::icon(row.icon),
+                    true,
+                    regions,
+                    Some(to_section(navigate, row.section)),
+                ))
+                .h(px(INDEX_ROW_HEIGHT))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .flex_col()
+                        .min_w(px(0.))
+                        .child(div().truncate().child(row.label))
+                        .child(controls::label(row.summary.clone(), LabelVariant::Note).truncate()),
+                )
+                .aria_description(summary)
+                .track_focus(focus)
+                .debug_selector(move || id.to_owned())
+                .flex_shrink_0()
+                .when(position > 0, |row| row.mt(px(brume::GAP_SMALL))),
+            );
+        }
+        body
     }
+}
+
+/// Compact two-line index row height: the label and its projected summary
+/// stay visible (unlike the single-line root rows), at the prototype's
+/// normal menu-row height instead of the previous 52 px.
+const INDEX_ROW_HEIGHT: f32 = 44.;
+
+/// One settings-index entry as painted and announced: destination, stable
+/// identity, visible label, accessible name, glyph and projected summary.
+struct IndexRow {
+    section: Section,
+    id: &'static str,
+    label: &'static str,
+    accessible: &'static str,
+    icon: &'static str,
+    summary: String,
+}
+
+/// The index entries in paint (= Tab) order, with the summaries projected
+/// from the rendered snapshot. Presentation grouping changed for compact
+/// menu A; the order, identities and projected values did not.
+fn index_rows(snapshot: Option<&Snapshot>) -> [IndexRow; 4] {
+    let selection: Option<&Selection> = snapshot.and_then(|snapshot| snapshot.selection.as_ref());
+    let capture = selection
+        .map_or("No source", |selection| {
+            nonempty(&selection.source_label, "No source")
+        })
+        .to_owned();
+    let audio = selection
+        .filter(|selection| selection.audio_enabled)
+        .map_or("Disabled", |selection| {
+            nonempty(&selection.audio_input_label, "Input to choose")
+        })
+        .to_owned();
+    let preferences = snapshot
+        .map_or("—", |snapshot| nonempty(&snapshot.settings.status, "—"))
+        .to_owned();
+    let frame_generation = snapshot
+        .map_or("—", |snapshot| {
+            snapshot.frame_generation.requested.label()
+        })
+        .to_owned();
+    [
+        IndexRow {
+            section: Section::Capture,
+            id: "settingsCaptureEntry",
+            label: "Capture",
+            accessible: "Capture settings",
+            icon: "camera",
+            summary: capture,
+        },
+        IndexRow {
+            section: Section::FrameGeneration,
+            id: "settingsFrameGenerationEntry",
+            label: "Frame generation",
+            accessible: "Frame generation settings",
+            icon: "device-desktop",
+            summary: frame_generation,
+        },
+        IndexRow {
+            section: Section::Audio,
+            id: "settingsAudioEntry",
+            label: "Audio",
+            accessible: "Audio settings",
+            icon: "headphones",
+            summary: audio,
+        },
+        IndexRow {
+            section: Section::Preferences,
+            id: "settingsPreferencesEntry",
+            label: "Preferences",
+            accessible: "Preferences",
+            icon: "adjustments",
+            summary: preferences,
+        },
+    ]
 }
 
 pub(super) fn heading(
@@ -457,6 +496,222 @@ mod tests {
         assert_eq!(SECTIONS[2], Section::Capture);
         assert_eq!(SECTIONS[3], Section::FrameGeneration);
         assert_eq!(SECTIONS[4], Section::Audio);
+    }
+
+    fn index_snapshot(selection: Option<Selection>) -> Snapshot {
+        use crate::ui::projection::{
+            Catalog, Diagnostics, Live, Output, Recovery, Renderer, Settings,
+        };
+        Snapshot {
+            schema: 2,
+            session_kind: crate::ui::projection::SessionKind::Capture,
+            state_token: "state:1".into(),
+            generation: "7".into(),
+            product_phase: "Active".into(),
+            gate_phase: "Ready".into(),
+            paused: false,
+            opening: false,
+            closing: false,
+            can_edit_selection: true,
+            can_restart: false,
+            can_reconnect: false,
+            can_toggle_pause: true,
+            can_set_gain: true,
+            selection_revision: "1".into(),
+            selection,
+            applied: None,
+            last_valid: None,
+            live: Live::default(),
+            stream_stats: None,
+            catalog: Catalog::default(),
+            renderer: Renderer::default(),
+            output: Output {
+                revision: "1".into(),
+                ..Default::default()
+            },
+            recovery: Recovery::default(),
+            settings: Settings {
+                status: "Saved".into(),
+                ..Default::default()
+            },
+            diagnostics: Diagnostics {
+                status: "Healthy",
+                path: String::new(),
+                message: "",
+                has_problem: false,
+                dropped_events: "0".into(),
+                oversized_records: "0".into(),
+                oversized_reports: "0".into(),
+                folder_state: "Idle",
+            },
+            frame_generation: super::super::frame_generation::test_projection(),
+            intent_error: None,
+        }
+    }
+
+    #[test]
+    fn index_rows_keep_order_labels_icons_and_projected_summaries() {
+        let absent = index_rows(None);
+        let sections: Vec<_> = absent.iter().map(|row| row.section).collect();
+        assert_eq!(
+            sections,
+            [
+                Section::Capture,
+                Section::FrameGeneration,
+                Section::Audio,
+                Section::Preferences
+            ]
+        );
+        let ids: Vec<_> = absent.iter().map(|row| row.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "settingsCaptureEntry",
+                "settingsFrameGenerationEntry",
+                "settingsAudioEntry",
+                "settingsPreferencesEntry"
+            ]
+        );
+        let summaries: Vec<&str> = absent.iter().map(|row| row.summary.as_str()).collect();
+        assert_eq!(summaries, ["No source", "—", "Disabled", "—"]);
+
+        let selection = Selection {
+            source_key: "source:1".into(),
+            source_label: "ShadowCast 3".into(),
+            source_available: true,
+            size: None,
+            rate: None,
+            format_policy: "auto",
+            manual_format_key: String::new(),
+            requested_format_label: String::new(),
+            resolved_format_label: String::new(),
+            audio_enabled: true,
+            audio_input_key: "input:1".into(),
+            audio_input_label: "USB Audio".into(),
+            renderer: Default::default(),
+        };
+        let snapshot = index_snapshot(Some(selection));
+        let rows = index_rows(Some(&snapshot));
+        let summaries: Vec<&str> = rows.iter().map(|row| row.summary.as_str()).collect();
+        assert_eq!(summaries, ["ShadowCast 3", "Off", "USB Audio", "Saved"]);
+        let icons: Vec<_> = rows.iter().map(|row| row.icon).collect();
+        assert_eq!(
+            icons,
+            ["camera", "device-desktop", "headphones", "adjustments"]
+        );
+        let labels: Vec<_> = rows.iter().map(|row| row.label).collect();
+        assert_eq!(
+            labels,
+            ["Capture", "Frame generation", "Audio", "Preferences"]
+        );
+    }
+
+    #[cfg(all(feature = "gpui-tests", debug_assertions))]
+    #[gpui::test]
+    fn gpui_host_update_preference_switch_dispatches_from_preferences(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::native_host::gpui::RuntimeCoordinator;
+        use gpui::{Modifiers, px, size};
+        use std::{cell::RefCell, rc::Rc, time::Instant};
+
+        let mut runtime = RuntimeCoordinator::for_companion_view_test();
+        let snapshot = runtime.poll().ui_snapshot;
+        let mut host = HostState::new(runtime, None, "");
+        host.view.snapshot = snapshot;
+        host.overlay_opacity = 1.;
+        host.started = true;
+        let now = Instant::now();
+        host.chrome
+            .reconcile(true, host.view.snapshot.as_deref(), now);
+        host.chrome.open_popup(Section::Preferences.invoker(), now);
+
+        let mailbox = Rc::clone(&host.companion_paint);
+        let state = Rc::new(RefCell::new(host));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        cx.simulate_resize(size(px(480.), px(540.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let switch = cx
+            .debug_bounds(preferences_page::UPDATE_CHECK_ID)
+            .expect("launch switch");
+        assert_eq!(state.borrow().runtime.check_updates_at_launch(), Some(true));
+        cx.simulate_click(switch.center(), Modifiers::default());
+        assert_eq!(
+            state.borrow().runtime.check_updates_at_launch(),
+            Some(false)
+        );
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_click(switch.center(), Modifiers::default());
+        assert_eq!(state.borrow().runtime.check_updates_at_launch(), Some(true));
+        assert!(state.borrow().updates.notice().is_none());
+    }
+
+    #[cfg(all(feature = "gpui-tests", debug_assertions))]
+    #[gpui::test]
+    fn gpui_host_settings_index_rows_are_compact_and_left_aligned(cx: &mut gpui::TestAppContext) {
+        use crate::native_host::gpui::RuntimeCoordinator;
+        use gpui::{Modifiers, point, px, size};
+        use std::{cell::RefCell, rc::Rc, time::Instant};
+
+        let (runtime, cleanup) =
+            crate::ui::runtime::CaptureRuntime::for_frame_generation_gpu_test();
+        let mut host = HostState::new(RuntimeCoordinator::Capture(runtime), None, "");
+        host.view.snapshot = Some(Rc::new(index_snapshot(None)));
+        host.overlay_opacity = 1.;
+        host.started = true;
+        host.chrome
+            .reconcile(true, host.view.snapshot.as_deref(), Instant::now());
+        let mailbox = Rc::clone(&host.companion_paint);
+        let state = Rc::new(RefCell::new(host));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        cx.simulate_resize(size(px(480.), px(360.)));
+        let options = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let viewport = window.viewport_size();
+            point(
+                viewport.width - px(brume::WINDOW_MARGIN + brume::EDGE),
+                viewport.height - px(brume::WINDOW_MARGIN + brume::CONTROL_HEIGHT / 2.),
+            )
+        });
+        cx.simulate_click(options, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let settings = cx
+            .debug_bounds("menuSettings")
+            .expect("Settings row laid out");
+        cx.simulate_click(settings.center(), Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let entries = [
+            "settingsCaptureEntry",
+            "settingsFrameGenerationEntry",
+            "settingsAudioEntry",
+            "settingsPreferencesEntry",
+        ];
+        let mut previous: Option<gpui::Bounds<gpui::Pixels>> = None;
+        for entry in entries {
+            let bounds = cx.debug_bounds(entry).expect("index entry laid out");
+            assert_eq!(
+                bounds.size.height,
+                px(INDEX_ROW_HEIGHT),
+                "{entry} keeps the compact two-line height"
+            );
+            if let Some(previous) = previous {
+                assert_eq!(bounds.left(), previous.left(), "{entry} stays left-aligned");
+                assert!(
+                    bounds.top() > previous.bottom(),
+                    "{entry} follows in paint order"
+                );
+            }
+            previous = Some(bounds);
+        }
+
+        if let RuntimeCoordinator::Capture(runtime) = &mut state.borrow_mut().runtime {
+            cleanup(runtime);
+        }
     }
 
     #[test]

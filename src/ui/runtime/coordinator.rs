@@ -96,6 +96,14 @@ impl RuntimeCoordinator {
             diagnostics,
         ))
     }
+    /// None for qualification or when the settings file was refused.
+    pub(crate) fn check_updates_at_launch(&self) -> Option<bool> {
+        match self {
+            Self::Capture(runtime) => runtime.check_updates_at_launch(),
+            Self::Qualification(_) => None,
+        }
+    }
+
     capture_intents! {
         refresh_catalogs();
         request_frame_generation_probe();
@@ -113,6 +121,7 @@ impl RuntimeCoordinator {
         retry_save(); close_without_save(); request_reset();
         decide_reset(token: u64, confirmed: bool);
         set_stats_hidden(hidden: bool); set_logging_enabled(enabled: bool);
+        set_check_updates_at_launch(enabled: bool);
         open(); restart(attempt: u64); reconnect(attempt: u64);
         choose_recovery(attempt: u64, watch: u64, epoch: u64, candidate: u64);
         open_log_folder();

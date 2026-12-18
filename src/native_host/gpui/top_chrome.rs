@@ -39,7 +39,7 @@ use std::{
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Pixels, Role,
     ScrollHandle, SharedString, Size, Stateful, Subscription, Toggled, TransformationMatrix,
-    WeakEntity, Window, canvas, div, prelude::*, px,
+    WeakEntity, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 
 use crate::ui::projection::{Selection, Size as ProjectedSize, Snapshot};
@@ -66,13 +66,19 @@ pub(super) const RATE_ID: &str = "rate";
 /// Catalog refresh cadence while a source/size/rate popup is open.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const RIBBON_HEIGHT: f32 = brume::CONTROL_HEIGHT + 2. * brume::DIVIDER_WIDTH;
-const RIBBON_INSET: f32 = brume::GAP_SMALL + brume::DIVIDER_WIDTH;
+/// Joint segments touch the ribbon border directly: no container padding
+/// and no inter-cell gap, so hover fills a whole segment and only the
+/// outer contour is rounded.
+const RIBBON_INSET: f32 = brume::DIVIDER_WIDTH;
+const RIBBON_INNER_RADIUS: f32 = brume::RADIUS_RIBBON - RIBBON_INSET;
+/// Inset of the inner segment seam from the segment's top and bottom
+/// edges, so the discreet 1 px trait never touches the ribbon border.
+const RIBBON_SEPARATOR_INSET: f32 = 2. * brume::GAP_SMALL;
 const RIBBON_ICON: f32 = 16.;
 /// Mini lock overlaid on the frame-generation pictogram while disabled.
 const FRAME_GENERATION_LOCK_SIZE: f32 = 9.;
 const RIBBON_FOCUS_BORDER: f32 = 2.;
 const RIBBON_DENSE_PADDING: f32 = 3.;
-const RIBBON_DENSE_GAP: f32 = 2.;
 const RIBBON_OUTPUT_PREVIEW: f32 = 64.;
 const PICKER_TITLE_INSET: f32 = 16.;
 
@@ -278,7 +284,6 @@ struct RibbonLayout {
     cell_widths: [f32; RIBBON_CELLS],
     truncated: [bool; 2],
     padding: f32,
-    gap: f32,
 }
 
 impl RibbonLayout {
@@ -296,16 +301,16 @@ impl RibbonLayout {
         })
     }
 
-    /// Insets around the cells and the gaps between them.
-    fn frame(gap: f32) -> f32 {
-        2. * RIBBON_INSET + (RIBBON_CELLS - 1) as f32 * gap
+    /// The border-only insets around the joint cells.
+    fn frame() -> f32 {
+        2. * RIBBON_INSET
     }
 
     /// Width of everything but the two device names, the only values that
     /// are ever shortened.
-    fn fixed(mut text: [f32; RIBBON_CELLS], padding: f32, gap: f32) -> f32 {
+    fn fixed(mut text: [f32; RIBBON_CELLS], padding: f32) -> f32 {
         text[..2].fill(0.);
-        Self::frame(gap) + Self::cells(text, padding).iter().sum::<f32>()
+        Self::frame() + Self::cells(text, padding).iter().sum::<f32>()
     }
 
     /// A smaller font when the values that are never shortened (resolution,
@@ -313,8 +318,8 @@ impl RibbonLayout {
     /// width with two font sizes left for the device names; `None` keeps the
     /// font.
     fn shrunk_font(viewport_width: f32, text: [f32; RIBBON_CELLS], font_size: f32) -> Option<f32> {
-        let chrome = Self::fixed([0.; RIBBON_CELLS], RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP);
-        let fixed = Self::fixed(text, RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP) - chrome;
+        let chrome = Self::fixed([0.; RIBBON_CELLS], RIBBON_DENSE_PADDING);
+        let fixed = Self::fixed(text, RIBBON_DENSE_PADDING) - chrome;
         let limit = viewport_width - 2. * brume::WINDOW_MARGIN - chrome - 2. * font_size;
         (fixed > limit && limit > 0.).then(|| font_size * limit / fixed)
     }
@@ -341,15 +346,15 @@ impl RibbonLayout {
 
     fn new(viewport_width: f32, mut text: [f32; RIBBON_CELLS]) -> Self {
         let available = (viewport_width - 2. * brume::WINDOW_MARGIN).max(1.);
-        let natural = Self::frame(4.) + Self::cells(text, 6.).iter().sum::<f32>();
-        let (padding, gap) = if natural <= available {
-            (6., 4.)
+        let natural = Self::frame() + Self::cells(text, 6.).iter().sum::<f32>();
+        let padding = if natural <= available {
+            6.
         } else {
-            (RIBBON_DENSE_PADDING, RIBBON_DENSE_GAP)
+            RIBBON_DENSE_PADDING
         };
 
         let [source, output, ..] = text;
-        let budget = (available - Self::fixed(text, padding, gap)).max(0.);
+        let budget = (available - Self::fixed(text, padding)).max(0.);
         let remaining = budget - source;
         let output_budget = if remaining >= output.min(RIBBON_OUTPUT_PREVIEW) {
             remaining
@@ -361,22 +366,18 @@ impl RibbonLayout {
         let truncated = [text[0] < source, text[1] < output];
 
         let cell_widths = Self::cells(text, padding);
-        let width = Self::frame(gap) + cell_widths.iter().sum::<f32>();
+        let width = Self::frame() + cell_widths.iter().sum::<f32>();
         Self {
             left: (viewport_width - width) * 0.5,
             width,
             cell_widths,
             truncated,
             padding,
-            gap,
         }
     }
 
     fn cell_left(&self, index: usize) -> f32 {
-        self.left
-            + RIBBON_INSET
-            + index as f32 * self.gap
-            + self.cell_widths[..index].iter().sum::<f32>()
+        self.left + RIBBON_INSET + self.cell_widths[..index].iter().sum::<f32>()
     }
 
     fn hovered(&self, window: &Window) -> Option<RibbonControl> {
@@ -1155,10 +1156,9 @@ pub(super) fn paint(
         .w(px(layout.width))
         .h(px(RIBBON_HEIGHT))
         .flex()
-        .items_center()
-        .px(px(brume::GAP_SMALL))
-        .gap(px(layout.gap))
-        .rounded(px(brume::RADIUS_SURFACE))
+        .items_stretch()
+        .overflow_hidden()
+        .rounded(px(brume::RADIUS_RIBBON))
         .bg(brume::SURFACE)
         .border_1()
         .border_color(brume::DIVIDER);
@@ -1222,17 +1222,16 @@ pub(super) fn paint(
             brume::DISABLED_TEXT
         };
         let focus = control.focus(top);
+        let segment = RibbonSegment::at(index);
         let mut cell = div()
             .id(id)
             .accessibility_id(id)
             .w(px(layout.cell_widths[index]))
-            .h(px(brume::CONTROL_HEIGHT))
             .flex()
             .flex_shrink_0()
             .items_center()
             .px(px(layout.padding - RIBBON_FOCUS_BORDER))
             .gap(px(brume::GAP_SMALL))
-            .rounded(px(brume::RADIUS_CONTROL))
             .border_2()
             .border_color(
                 if interactive && keyboard_focused && focus.is_focused(window) {
@@ -1244,6 +1243,7 @@ pub(super) fn paint(
             .role(Role::Button)
             .aria_label(name)
             .tab_stop(enabled)
+            .map(|cell| segment.style(cell))
             .when(checked && enabled, |cell| cell.bg(brume::CONTROL_PRESSED))
             .when(picker.is_some() && picker == control.selector(), |cell| {
                 cell.bg(brume::CONTROL_HOVER)
@@ -1279,6 +1279,11 @@ pub(super) fn paint(
                         .child(value),
                 )
             });
+        if index > 0 {
+            // Paint-only seam on the joint with the previous segment: it
+            // adds no width, spacing or hit area (see `ribbon_separator`).
+            cell = cell.child(ribbon_separator(index));
+        }
         if enabled || (interactive && is_framegen && focus.is_focused(window)) {
             cell = cell
                 .track_focus(focus)
@@ -1290,7 +1295,7 @@ pub(super) fn paint(
                 .on_hover(move |_, _, cx| {
                     let _ = view.update(cx, |_, cx| cx.notify());
                 })
-                .child(hit_layer(regions, -RIBBON_FOCUS_BORDER));
+                .child(hit_layer(regions, -RIBBON_FOCUS_BORDER, segment));
         }
         if let Some(activation) = activation {
             cell = with_activation(
@@ -2076,7 +2081,7 @@ fn icon_button(
         element = element
             .hover(|style| style.bg(brume::CONTROL_HOVER))
             .active(|style| style.bg(brume::CONTROL_PRESSED));
-        element = element.child(hit_layer(regions, 0.));
+        element = element.child(hit_layer(regions, 0., RibbonSegment::Inner));
         if let Some(activate) = activate {
             element = with_activation(element, activate);
         }
@@ -2177,15 +2182,121 @@ fn with_activation(element: Stateful<Div>, activate: Activate) -> Stateful<Div> 
         )
 }
 
+#[derive(Clone, Copy)]
+enum RibbonSegment {
+    Left,
+    Inner,
+    Right,
+}
+
+impl RibbonSegment {
+    fn at(index: usize) -> Self {
+        match index {
+            0 => Self::Left,
+            index if index == RIBBON_CELLS - 1 => Self::Right,
+            _ => Self::Inner,
+        }
+    }
+
+    // GPUI's overflow clip is rectangular. Paint only the two outward
+    // corners of each end cell on the curve just inside the common border.
+    fn style(self, cell: Stateful<Div>) -> Stateful<Div> {
+        let radius = px(RIBBON_INNER_RADIUS);
+        match self {
+            Self::Left => cell.rounded_l(radius),
+            Self::Inner => cell,
+            Self::Right => cell.rounded_r(radius),
+        }
+    }
+
+    fn record_hits(self, bounds: Bounds<Pixels>, regions: &HitRegions) {
+        if matches!(self, Self::Inner) {
+            regions.record(bounds);
+            return;
+        }
+
+        // X Shape consumes rectangles, as do GPUI's hitboxes. Approximate
+        // the rounded end in the native hit region with 1px-high logical
+        // bands inset at their narrowest point. Near the antialias fringe,
+        // rounding to device pixels may differ from the painted curve.
+        let radius = px(RIBBON_INNER_RADIUS).min(bounds.size.width.min(bounds.size.height) / 2.);
+        regions.record(Bounds::new(
+            point(bounds.left(), bounds.top() + radius),
+            size(bounds.size.width, bounds.size.height - 2. * radius),
+        ));
+        let radius = f32::from(radius);
+        for band in 0..radius.ceil() as u32 {
+            let from_end = band as f32;
+            let height = px((radius - from_end).min(1.));
+            let dy = radius - from_end;
+            let inset = px(radius - (radius * radius - dy * dy).sqrt());
+            let left = match self {
+                Self::Left => bounds.left() + inset,
+                _ => bounds.left(),
+            };
+            for top in [
+                bounds.top() + px(from_end),
+                bounds.bottom() - px(from_end) - height,
+            ] {
+                regions.record(Bounds::new(
+                    point(left, top),
+                    size(bounds.size.width - inset, height),
+                ));
+            }
+        }
+    }
+}
+
+/// The discreet vertical seam of segment `index` inside its cell bounds:
+/// on the joint with the previous segment, 1 px wide, and slightly inset
+/// from the top and bottom edges. The first segment (and any index past
+/// the ribbon) has none, so no trait touches the ribbon's extremities.
+/// Pure geometry: the rectangle is only ever painted, never hit-tested.
+fn ribbon_separator_bounds(index: usize, cell: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    if index == 0 || index >= RIBBON_CELLS {
+        return None;
+    }
+    let inset = px(RIBBON_SEPARATOR_INSET);
+    Some(Bounds::new(
+        point(cell.left(), cell.top() + inset),
+        size(
+            px(brume::DIVIDER_WIDTH),
+            (cell.size.height - 2. * inset).max(px(0.)),
+        ),
+    ))
+}
+
+/// Paint-only segment separator: a canvas covering the cell's border box
+/// (like `hit_layer`, so its bounds are the cell's) that fills only the
+/// seam rectangle in a softer tint than the ribbon border. As a plain canvas child
+/// of the cell it takes no space in the row, intercepts no click, hover
+/// or focus, and leaves the cell's full-height hover and outer rounded
+/// corners untouched.
+fn ribbon_separator(index: usize) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            if let Some(seam) = ribbon_separator_bounds(index, bounds) {
+                window.paint_quad(fill(seam, brume::RIBBON_SEPARATOR));
+            }
+        },
+    )
+    .absolute()
+    .inset(px(-RIBBON_FOCUS_BORDER))
+}
+
 /// A transparent, full-bleed prepaint listener recording the rendered
 /// rectangle, so the companion's X input region names the pixels GPUI actually
 /// committed. Rows never record: while a popup is open the input region is the
 /// whole panel rectangle.
-fn hit_layer(regions: &HitRegions, inset: f32) -> impl IntoElement {
+fn hit_layer(regions: &HitRegions, inset: f32, segment: RibbonSegment) -> impl IntoElement {
     let regions = regions.clone();
-    canvas(move |bounds, _, _| regions.record(bounds), |_, _, _, _| {})
-        .absolute()
-        .inset(px(inset))
+    canvas(
+        move |bounds, _, _| segment.record_hits(bounds, &regions),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset(px(inset))
 }
 
 #[cfg(test)]
@@ -2306,6 +2417,127 @@ mod tests {
         let wide_panel = short.picker(gpui::size(px(320.), px(540.)));
         assert!(wide_panel.origin.x < px(short.left));
         assert_eq!(wide_panel.origin.x + wide_panel.size.width, px(312.));
+    }
+
+    #[test]
+    fn gpui_host_ribbon_segments_are_joint_inside_the_outer_radius() {
+        // The validated matched ribbon: a centred natural-width capsule whose
+        // only rounding is the outer 12 px contour; segments touch each other
+        // (no inter-cell gap, no container padding) behind the 1 px border.
+        assert_eq!(brume::RADIUS_RIBBON, 12.);
+        let layout = RibbonLayout::new(960., [86., 29., 80., 63., 16., 0.]);
+        assert_eq!(layout.cell_left(0), layout.left + brume::DIVIDER_WIDTH);
+        for index in 0..RIBBON_CELLS - 1 {
+            assert_eq!(
+                layout.cell_left(index + 1),
+                layout.cell_left(index) + layout.cell_widths[index],
+                "segments {index} and {} must be joint",
+                index + 1
+            );
+        }
+        assert_eq!(
+            layout.cell_left(RIBBON_CELLS - 1) + layout.cell_widths[RIBBON_CELLS - 1],
+            layout.left + layout.width - brume::DIVIDER_WIDTH
+        );
+        assert_eq!(
+            layout.width,
+            2. * brume::DIVIDER_WIDTH + layout.cell_widths.iter().sum::<f32>()
+        );
+    }
+
+    #[test]
+    fn gpui_host_ribbon_separators_sit_on_inner_seams_only() {
+        // One discreet 1 px trait per inner seam, painted on the joint
+        // between segments, slightly inset top and bottom, and never on
+        // the ribbon extremities — at natural and narrow widths alike.
+        // The trait is paint-only geometry: it adds no width, gap or cell
+        // of its own (the joint-layout assertions above stay in force).
+        assert_eq!(brume::DIVIDER_WIDTH, 1.);
+        const { assert!(RIBBON_SEPARATOR_INSET > 0.) }
+        let cell_top = brume::WINDOW_MARGIN + brume::DIVIDER_WIDTH;
+        for viewport_width in [960., 480., 320.] {
+            let layout = RibbonLayout::new(viewport_width, [86., 29., 80., 63., 16., 0.]);
+            let cell = |index: usize| {
+                Bounds::new(
+                    point(px(layout.cell_left(index)), px(cell_top)),
+                    size(px(layout.cell_widths[index]), px(brume::CONTROL_HEIGHT)),
+                )
+            };
+            assert_eq!(
+                ribbon_separator_bounds(0, cell(0)),
+                None,
+                "no trait on the left extremity at {viewport_width}px"
+            );
+            assert_eq!(ribbon_separator_bounds(RIBBON_CELLS, cell(0)), None);
+            for index in 1..RIBBON_CELLS {
+                let seam = ribbon_separator_bounds(index, cell(index))
+                    .expect("every inner segment carries its seam");
+                assert_eq!(
+                    seam.origin.x,
+                    px(layout.cell_left(index)),
+                    "seam {index} lies exactly on the joint at {viewport_width}px"
+                );
+                assert_eq!(
+                    seam.origin.x,
+                    px(layout.cell_left(index - 1) + layout.cell_widths[index - 1])
+                );
+                assert_eq!(seam.size.width, px(brume::DIVIDER_WIDTH));
+                assert_eq!(seam.top(), px(cell_top + RIBBON_SEPARATOR_INSET));
+                assert_eq!(
+                    seam.bottom(),
+                    px(cell_top + brume::CONTROL_HEIGHT - RIBBON_SEPARATOR_INSET)
+                );
+                assert!(
+                    seam.origin.x > px(layout.left + brume::DIVIDER_WIDTH)
+                        && seam.origin.x + seam.size.width
+                            < px(layout.left + layout.width - brume::DIVIDER_WIDTH),
+                    "seam {index} stays inside the outer contour at {viewport_width}px"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpui_host_ribbon_feedback_rounds_only_outward_inner_corners() {
+        let r = Some(px(RIBBON_INNER_RADIUS).into());
+        for index in 0..RIBBON_CELLS {
+            let mut cell = RibbonSegment::at(index).style(div().id("test-ribbon-cell"));
+            let corners = &cell.style().corner_radii;
+            let expected = match index {
+                0 => [r, None, None, r],
+                i if i == RIBBON_CELLS - 1 => [None, r, r, None],
+                _ => [None; 4],
+            };
+            assert_eq!(
+                [
+                    corners.top_left,
+                    corners.top_right,
+                    corners.bottom_right,
+                    corners.bottom_left
+                ],
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn gpui_host_ribbon_input_keeps_empty_corners_and_joint_seams() {
+        let bounds = Bounds::new(gpui::point(px(0.), px(0.)), gpui::size(px(30.), px(36.)));
+        for (index, outside, seam) in [(0, 0.5, 29.5), (RIBBON_CELLS - 1, 29.5, 0.5)] {
+            let regions = HitRegions::new();
+            RibbonSegment::at(index).record_hits(bounds, &regions);
+            let hits = regions.rects();
+            let hit = |x, y| {
+                hits.iter()
+                    .any(|rect| rect.contains(&gpui::point(px(x), px(y))))
+            };
+            assert!(!hit(outside, 0.5) && !hit(outside, 35.5));
+            assert!(hit(outside, 18.));
+            assert!(hit(seam, 0.5) && hit(seam, 35.5));
+        }
+        let regions = HitRegions::new();
+        RibbonSegment::at(1).record_hits(bounds, &regions);
+        assert_eq!(regions.rects(), vec![bounds]);
     }
 
     #[test]

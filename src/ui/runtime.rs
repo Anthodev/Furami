@@ -2638,6 +2638,25 @@ impl CaptureRuntime {
             .map_err(|rejection| error("unavailable", rejection.to_string()))
     }
 
+    pub(crate) fn check_updates_at_launch(&self) -> Option<bool> {
+        (!self.persistence.refused())
+            .then(|| self.persistence.preferences().check_updates_at_launch)
+    }
+
+    pub(crate) fn set_check_updates_at_launch(&mut self, enabled: bool) -> UiUpdate {
+        if self.persistence.mutations_open()
+            && self
+                .check_updates_at_launch()
+                .is_some_and(|current| current != enabled)
+        {
+            let mut preferences = self.persistence.preferences().clone();
+            preferences.check_updates_at_launch = enabled;
+            self.persistence.set_preferences(preferences);
+            self.dirty = true;
+        }
+        self.poll()
+    }
+
     pub(crate) fn set_logging_enabled(&mut self, enabled: bool) -> UiUpdate {
         if !self.persistence.mutations_open() {
             return self.poll();
@@ -6699,6 +6718,10 @@ mod tests {
         assert_eq!(hidden.context_diagnostic, initial.context_diagnostic);
         let logging = runtime.set_logging_enabled(true);
         assert!(logging.logging_enabled && !logging.create_native && !logging.release_native);
+        assert_eq!(runtime.check_updates_at_launch(), Some(true));
+        let updates = runtime.set_check_updates_at_launch(false);
+        assert!(!updates.create_native && !updates.release_native);
+        assert_eq!(runtime.check_updates_at_launch(), Some(false));
         assert!(
             !path.exists(),
             "the preference switch does not eagerly save"
@@ -6723,6 +6746,8 @@ mod tests {
         assert!(final_update.quit);
         assert!(runtime.set_stats_hidden(false).stats_hidden);
         assert!(runtime.set_logging_enabled(false).logging_enabled);
+        runtime.set_check_updates_at_launch(true);
+        assert_eq!(runtime.check_updates_at_launch(), Some(false));
         let reloaded = PersistenceSession::load(Ok(path));
         assert_eq!(
             reloaded.preferences().gain,
@@ -6731,6 +6756,7 @@ mod tests {
         assert!(reloaded.preferences().fullscreen && reloaded.saved_selection().is_none());
         assert!(reloaded.preferences().stats_hidden);
         assert!(reloaded.preferences().logging_enabled);
+        assert!(!reloaded.preferences().check_updates_at_launch);
         finish_diagnostic_writer(&writer);
         std::fs::remove_dir_all(temp).unwrap();
     }
@@ -8428,6 +8454,7 @@ mod tests {
         let mut a = profile_fixture_settings(1);
         let b = profile_fixture_settings(2);
         let globals = crate::settings::LocalPreferences {
+            check_updates_at_launch: true,
             gain: PlaybackGain::new(17, true).unwrap(),
             fullscreen: true,
             stats_hidden: true,
@@ -9694,6 +9721,7 @@ mod tests {
         let b = profile_fixture_settings(2);
         let mut session = PersistenceSession::load(Ok(store.path()));
         let globals = crate::settings::LocalPreferences {
+            check_updates_at_launch: true,
             gain: PlaybackGain::new(0, true).unwrap(),
             fullscreen: true,
             stats_hidden: true,

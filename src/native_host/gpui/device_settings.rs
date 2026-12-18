@@ -45,7 +45,7 @@ use super::{
     HostState, brume,
     chrome::Popup,
     companion_view::CompanionView,
-    controls::{Activate, Activation, HitRegions},
+    controls::{self, Activate, Activation, HitRegions},
     top_chrome::FocusTarget,
 };
 
@@ -599,21 +599,22 @@ fn paint_capture(
         )
     });
 
-    let mut header = div()
+    // Compact menu A: the group caption shares its line with the trailing
+    // refresh icon button (Tab order refresh -> trigger is unchanged).
+    let caption_row = div()
         .w_full()
         .flex()
         .items_center()
-        .gap(px(brume::GAP))
-        .child(div().flex_1().min_w(px(0.)));
-    header = header.child(icon_button(
-        CAPTURE_REFRESH_ID,
-        "refresh",
-        REFRESH_LABEL,
-        refreshable,
-        &settings.capture_refresh,
-        regions,
-        refresh_activate,
-    ));
+        .child(controls::group_label("INPUT FORMAT", true).flex_1())
+        .child(icon_button(
+            CAPTURE_REFRESH_ID,
+            "refresh",
+            REFRESH_LABEL,
+            refreshable,
+            &settings.capture_refresh,
+            regions,
+            refresh_activate,
+        ));
 
     let selected_key = snapshot
         .selection
@@ -649,53 +650,58 @@ fn paint_capture(
         editable.then_some(trigger),
     );
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(brume::GAP))
-        .child(header)
-        .when(!snapshot.catalog.error.is_empty(), |body| {
-            body.child(
-                label(&snapshot.catalog.error, LabelVariant::Error)
-                    .id(CAPTURE_FORMAT_ERROR_ID)
-                    .w_full(),
-            )
-        })
-        .child(format_trigger)
-        .when(open, |body| {
-            body.child(choice_list(
-                snapshot
-                    .catalog
-                    .format_rows
-                    .iter()
-                    .map(|row| OptionModel {
-                        key: row.key.clone(),
-                        label: row.label.clone(),
-                        reason: row.reason.clone(),
-                        selected: row.key == selected_key,
-                        enabled: editable && row.eligible,
-                        intent: format_intent(snapshot, &row.key),
-                    })
-                    .collect(),
-                Choice::CaptureFormat,
-                settings,
-                host,
-                weak.clone(),
-                popup,
-                &settings.capture_format,
-                regions,
-                cx,
-            ))
-        })
-        .when_some(snapshot.selection.as_ref(), |body, selection| {
-            body.child(
-                label(&format_state_text(selection), LabelVariant::Note)
-                    .id(CAPTURE_FORMAT_RESOLVED_ID)
-                    .w_full(),
-            )
-        })
-        .child(label(CAPTURE_NOTE, LabelVariant::Note).w_full())
+    // Compact menu A rhythm: no flex gap; the caption carries the spacing
+    // and notes hug their control at 4 px. The catalog error stays fully
+    // visible above the trigger whenever it is present.
+    let has_error = !snapshot.catalog.error.is_empty();
+    let mut body = div().w_full().flex().flex_col().child(caption_row);
+    if has_error {
+        body = body.child(
+            label(&snapshot.catalog.error, LabelVariant::Error)
+                .id(CAPTURE_FORMAT_ERROR_ID)
+                .w_full()
+                .mt(px(brume::GAP_SMALL)),
+        );
+    }
+    body = body.child(format_trigger.when(has_error, |trigger| trigger.mt(px(brume::GAP_SMALL))));
+    if open {
+        body = body.child(choice_list(
+            snapshot
+                .catalog
+                .format_rows
+                .iter()
+                .map(|row| OptionModel {
+                    key: row.key.clone(),
+                    label: row.label.clone(),
+                    reason: row.reason.clone(),
+                    selected: row.key == selected_key,
+                    enabled: editable && row.eligible,
+                    intent: format_intent(snapshot, &row.key),
+                })
+                .collect(),
+            Choice::CaptureFormat,
+            settings,
+            host,
+            weak.clone(),
+            popup,
+            &settings.capture_format,
+            regions,
+            cx,
+        ));
+    }
+    if let Some(selection) = snapshot.selection.as_ref() {
+        body = body.child(
+            label(&format_state_text(selection), LabelVariant::Note)
+                .id(CAPTURE_FORMAT_RESOLVED_ID)
+                .w_full()
+                .mt(px(brume::GAP_SMALL)),
+        );
+    }
+    body.child(
+        label(CAPTURE_NOTE, LabelVariant::Note)
+            .w_full()
+            .mt(px(brume::GAP_SMALL)),
+    )
 }
 
 fn paint_audio(
@@ -896,21 +902,24 @@ fn paint_audio(
         mute_activate,
     );
 
+    // Compact menu A rhythm: group captions carry the spacing, notes hug
+    // their control at 4 px, status blocks sit 8 px below their group.
+    // Control order (Tab chain) and every gate/identity are unchanged.
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(brume::GAP))
-        .child(label("Captured audio", LabelVariant::Secondary).w_full())
+        .child(controls::group_label("CAPTURED AUDIO", true).flex_shrink_0())
         .child(capture_toggle)
         .when(missing, |body| {
             body.child(
                 label(MISSING_INPUT_NOTE, LabelVariant::Note)
                     .id(AUDIO_MISSING_INPUT_ID)
-                    .w_full(),
+                    .w_full()
+                    .mt(px(brume::GAP_SMALL)),
             )
         })
-        .child(capture_row)
+        .child(capture_row.mt(px(brume::GAP_SMALL)))
         .when(input_open, |body| {
             body.child(choice_list(
                 snapshot
@@ -940,17 +949,13 @@ fn paint_audio(
             body.child(
                 label(&text, LabelVariant::Note)
                     .id(AUDIO_RETAINED_ID)
-                    .w_full(),
+                    .w_full()
+                    .mt(px(brume::GAP_SMALL)),
             )
         })
-        .child(status_block(status_lines, AUDIO_CAPTURE_STATUS_ID))
-        .child(
-            div()
-                .w_full()
-                .h(px(brume::DIVIDER_WIDTH))
-                .bg(brume::DIVIDER),
-        )
-        .child(label("Playback output", LabelVariant::Secondary).w_full())
+        .child(status_block(status_lines, AUDIO_CAPTURE_STATUS_ID).mt(px(brume::GAP)))
+        .child(controls::separator())
+        .child(controls::group_label("PLAYBACK OUTPUT", true).flex_shrink_0())
         .child(output_trigger)
         .when(output_open, |body| {
             body.child(choice_list(
@@ -977,11 +982,15 @@ fn paint_audio(
                 cx,
             ))
         })
-        .child(mute)
+        .child(mute.mt(px(brume::GAP_SMALL)))
         .when(!output_status.is_empty(), |body| {
-            body.child(status_block(output_status, AUDIO_OUTPUT_STATUS_ID))
+            body.child(status_block(output_status, AUDIO_OUTPUT_STATUS_ID).mt(px(brume::GAP_SMALL)))
         })
-        .child(label(MUTE_NOTE, LabelVariant::Note).w_full())
+        .child(
+            label(MUTE_NOTE, LabelVariant::Note)
+                .w_full()
+                .mt(px(brume::GAP_SMALL)),
+        )
 }
 
 /// One dropdown option rendered from the frame that painted it.
@@ -1013,6 +1022,7 @@ fn choice_list(
         .flex()
         .flex_col()
         .gap(px(brume::GAP_SMALL))
+        .mt(px(brume::GAP_SMALL))
         .p(px(1.0))
         .rounded(px(brume::RADIUS_SURFACE))
         .border_1()
@@ -1089,7 +1099,6 @@ fn choice_row_id(choice: Choice, key: &str) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LabelVariant {
-    Secondary,
     Note,
     Error,
 }
@@ -1098,7 +1107,6 @@ pub(super) enum LabelVariant {
 /// names, reasons and diagnostics paint directly.
 pub(super) fn label(text: &str, variant: LabelVariant) -> Div {
     let (size, color) = match variant {
-        LabelVariant::Secondary => (brume::FONT_SIZE, brume::SECONDARY),
         LabelVariant::Note => (brume::FONT_SIZE_SMALL, brume::SECONDARY),
         LabelVariant::Error => (brume::FONT_SIZE, brume::ERROR),
     };
@@ -1175,7 +1183,8 @@ fn icon_button(
 }
 
 /// Collapsed dropdown trigger: the projected choice label, a chevron and the
-/// shared 36 px control geometry.
+/// shared 36 px control geometry, borderless at rest like the compact menu
+/// A rows (`controls::menu_row` presentation over the shared geometry).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn choice_trigger(
     id: &'static str,
@@ -1204,11 +1213,11 @@ pub(super) fn choice_trigger(
         .h(px(brume::CONTROL_HEIGHT))
         .flex()
         .items_center()
-        .gap(px(brume::GAP_SMALL))
-        .px(px(brume::GAP))
+        .gap(px(brume::GAP))
+        .px(px(brume::EDGE))
         .rounded(px(brume::RADIUS_CONTROL))
         .border_1()
-        .border_color(brume::DIVIDER)
+        .border_color(gpui::transparent_black())
         .bg(if enabled {
             brume::CONTROL
         } else {
@@ -1288,7 +1297,7 @@ pub(super) fn choice_option(
         .items_center()
         .gap(px(brume::GAP))
         .py(px(brume::GAP_SMALL))
-        .px(px(brume::GAP))
+        .px(px(brume::EDGE))
         .rounded(px(brume::RADIUS_CONTROL))
         .role(Role::RadioButton)
         .aria_label(accessible)
@@ -1372,6 +1381,7 @@ fn toggle(
         .flex()
         .items_center()
         .gap(px(brume::GAP))
+        .px(px(brume::EDGE))
         .role(Role::CheckBox)
         .aria_label(accessible)
         .aria_toggled(if checked {

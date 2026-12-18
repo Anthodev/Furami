@@ -362,6 +362,10 @@ struct PreferencesV1 {
     output: Option<OutputV1>,
     stats_hidden: bool,
     logging_enabled: bool,
+    /// Optional and on by default: an absent key means checks are enabled;
+    /// only an explicit `false` disables them. An explicit `null` or any
+    /// other non-boolean is a schema violation, as for the other markers.
+    check_updates_at_launch: bool,
 }
 
 #[derive(Debug)]
@@ -399,6 +403,7 @@ const PREFS_FIELDS: &[&str] = &[
     "output",
     "stats_hidden",
     "logging_enabled",
+    "check_updates_at_launch",
 ];
 const OUTPUT_FIELDS: &[&str] = &["kind", "sink"];
 
@@ -495,7 +500,7 @@ impl<'de> Visitor<'de> for PreferencesVisitor {
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(
-            "a preferences object with volume_percent, muted, fullscreen and optional output, stats_hidden and logging_enabled",
+            "a preferences object with volume_percent, muted, fullscreen and optional output, stats_hidden, logging_enabled and check_updates_at_launch",
         )
     }
 
@@ -509,6 +514,7 @@ impl<'de> Visitor<'de> for PreferencesVisitor {
         let mut output: Option<Option<OutputV1>> = None;
         let mut stats_hidden: Option<bool> = None;
         let mut logging_enabled: Option<bool> = None;
+        let mut check_updates_at_launch: Option<bool> = None;
 
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
@@ -551,6 +557,12 @@ impl<'de> Visitor<'de> for PreferencesVisitor {
                     }
                     logging_enabled = Some(map.next_value::<bool>()?);
                 }
+                "check_updates_at_launch" => {
+                    if check_updates_at_launch.is_some() {
+                        return Err(de::Error::duplicate_field("check_updates_at_launch"));
+                    }
+                    check_updates_at_launch = Some(map.next_value::<bool>()?);
+                }
                 other => return Err(de::Error::unknown_field(other, PREFS_FIELDS)),
             }
         }
@@ -563,6 +575,7 @@ impl<'de> Visitor<'de> for PreferencesVisitor {
             output: output.flatten(),
             stats_hidden: stats_hidden.unwrap_or(false),
             logging_enabled: logging_enabled.unwrap_or(false),
+            check_updates_at_launch: check_updates_at_launch.unwrap_or(true),
         })
     }
 }
@@ -1172,6 +1185,9 @@ impl Serialize for ProfilesWrite<'_> {
 
 /// Borrowed preferences retain their existing optional output/stats markers.
 /// `Auto` omits the output key; manual choices carry only the user's identity.
+/// `check_updates_at_launch` is inverted: the enabled default omits the key
+/// and only the explicit opt-out writes `false`, so default documents keep
+/// the exact pre-feature shape for older strict readers.
 #[derive(Serialize)]
 struct PreferencesWrite<'a> {
     volume_percent: u8,
@@ -1183,6 +1199,8 @@ struct PreferencesWrite<'a> {
     stats_hidden: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     logging_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_updates_at_launch: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1490,6 +1508,7 @@ fn preferences_to_dto(
         output,
         stats_hidden: preferences.stats_hidden.then_some(true),
         logging_enabled: preferences.logging_enabled.then_some(true),
+        check_updates_at_launch: (!preferences.check_updates_at_launch).then_some(false),
     })
 }
 
@@ -1513,5 +1532,6 @@ fn preferences_from_dto(
         output,
         stats_hidden: preferences.stats_hidden,
         logging_enabled: preferences.logging_enabled,
+        check_updates_at_launch: preferences.check_updates_at_launch,
     })
 }

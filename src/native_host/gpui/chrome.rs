@@ -62,6 +62,7 @@ pub(super) struct ChromeState {
     pointer: Option<Point<Pixels>>,
     pressed: bool,
     keyboard_focus: bool,
+    update_notice: bool,
     popup: Option<Popup>,
     next_epoch: u64,
 }
@@ -77,6 +78,7 @@ impl Default for ChromeState {
             pointer: None,
             pressed: false,
             keyboard_focus: false,
+            update_notice: false,
             popup: None,
             next_epoch: 0,
         }
@@ -85,7 +87,11 @@ impl Default for ChromeState {
 
 impl ChromeState {
     fn holds(&self) -> bool {
-        !self.auto_hide || self.pressed || self.keyboard_focus || self.popup.is_some()
+        !self.auto_hide
+            || self.pressed
+            || self.keyboard_focus
+            || self.update_notice
+            || self.popup.is_some()
     }
 
     fn reveal(&mut self, now: Instant) {
@@ -135,6 +141,20 @@ impl ChromeState {
             self.keyboard_focus = false;
             self.popup = None;
         } else if reveal {
+            self.reveal(now);
+        } else {
+            self.reconcile_holds(now);
+        }
+    }
+
+    /// Keep the companion mapped for the temporary update notice without
+    /// requesting native/keyboard focus or opening a popup.
+    pub(super) fn update_notice(&mut self, visible: bool, now: Instant) {
+        if self.update_notice == visible {
+            return;
+        }
+        self.update_notice = visible;
+        if visible {
             self.reveal(now);
         } else {
             self.reconcile_holds(now);
@@ -286,6 +306,23 @@ mod tests {
         assert_eq!(chrome.opacity(hidden), 0.);
         chrome.pointer(point(px(20.), px(20.)), hidden);
         assert_eq!(chrome.opacity(hidden + FADE_DURATION), 1.);
+    }
+
+    #[test]
+    fn gpui_host_update_notice_holds_auto_hide_without_claiming_focus() {
+        let now = Instant::now();
+        let mut chrome = ChromeState {
+            available: true,
+            auto_hide: true,
+            ..ChromeState::default()
+        };
+        chrome.update_notice(true, now);
+        let later = now + IDLE + Duration::from_secs(1);
+        assert_eq!(chrome.opacity(later), 1.);
+        assert!(!chrome.keyboard_focused());
+        assert_eq!(chrome.popup(), None);
+        chrome.update_notice(false, later);
+        assert_eq!(chrome.opacity(later + IDLE + Duration::from_secs(1)), 0.);
     }
 
     #[test]

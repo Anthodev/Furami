@@ -436,7 +436,8 @@ fn notify(view: WeakEntity<CompanionView>, cx: &mut App) {
 /// Brume text button with a dynamic element id. `controls::button` requires a
 /// `'static` identity, but recovery rows are keyed by their opaque candidate
 /// key, so the shared button styling is reproduced here for a `SharedString`
-/// identity (same 36 px box, border, glyph and focus ring).
+/// identity, with the compact menu A treatment (`controls::menu_row`:
+/// 36 px box, 8 px icon gap, borderless at rest, same glyph and focus ring).
 fn reconnect_button(
     key: String,
     focus: Option<&FocusHandle>,
@@ -456,13 +457,13 @@ fn reconnect_button(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(brume::GAP_SMALL))
+        .gap(px(brume::GAP))
         .h(px(brume::CONTROL_HEIGHT))
         .py(px(6.0))
         .px(px(brume::EDGE))
         .rounded(px(brume::RADIUS_CONTROL))
         .border_1()
-        .border_color(brume::DIVIDER)
+        .border_color(gpui::transparent_black())
         .bg(if enabled {
             brume::CONTROL
         } else {

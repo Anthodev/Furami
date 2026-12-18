@@ -59,6 +59,7 @@ pub(super) const ROOT_ID: &str = "preferences-root";
 pub(super) const ATTENTION_ID: &str = "preferencesAttention";
 pub(super) const STATS_ID: &str = "preferencesStatsHidden";
 pub(super) const LOGGING_ID: &str = "preferencesLoggingEnabled";
+pub(super) const UPDATE_CHECK_ID: &str = "preferencesCheckUpdatesAtLaunch";
 pub(super) const RESET_ID: &str = "preferencesReset";
 pub(super) const DETAILS_ID: &str = "preferencesTechnicalDetails";
 pub(super) const STATUS_ID: &str = "preferencesStatus";
@@ -75,6 +76,8 @@ pub(super) const WIDTH: f32 = brume::SETTINGS_WIDTH;
 
 const LOGGING_NOTE: &str =
     "Write diagnostic logs and technical terminal output. Existing logs are kept when disabled.";
+const UPDATE_CHECK_NOTE: &str =
+    "Checks GitHub once at launch. You can still check manually from the main menu.";
 const RESET_NOTE: &str = "Clears saved source profiles and the last source. Keeps global preferences and the current capture.";
 const DETAILS_LABEL: &str = "Technical details";
 
@@ -90,6 +93,7 @@ const DETAILS_LABEL: &str = "Technical details";
 enum Intent {
     SetStatsHidden { hidden: bool },
     SetLoggingEnabled { enabled: bool },
+    SetCheckUpdatesAtLaunch { enabled: bool },
     RequestReset,
 }
 
@@ -104,6 +108,7 @@ struct PreferencesFacts<'a> {
     stats_hidden: bool,
     /// `ViewState::logging_enabled`, the published persisted preference.
     logging_enabled: bool,
+    check_updates_at_launch: Option<bool>,
     /// `ViewState::fullscreen`, the persisted window preference.
     fullscreen: bool,
     /// Local disclosure state, never persisted.
@@ -119,6 +124,8 @@ struct PreferencesModel {
     stats_enabled: bool,
     logging_checked: bool,
     logging_enabled_control: bool,
+    update_check_checked: bool,
+    update_check_enabled: bool,
     reset_enabled: bool,
     expanded: bool,
     status: String,
@@ -148,6 +155,8 @@ impl PreferencesModel {
             stats_enabled: editable,
             logging_checked: facts.logging_enabled,
             logging_enabled_control: editable,
+            update_check_checked: facts.check_updates_at_launch.unwrap_or(false),
+            update_check_enabled: editable && facts.check_updates_at_launch.is_some(),
             // `!closing && settings.path.length > 0`.
             reset_enabled: !closing && !path.is_empty(),
             expanded: facts.expanded,
@@ -183,6 +192,7 @@ impl PreferencesModel {
             closing: state.view.closing,
             stats_hidden: state.view.stats_hidden,
             logging_enabled: state.view.logging_enabled,
+            check_updates_at_launch: state.runtime.check_updates_at_launch(),
             fullscreen: state.view.fullscreen,
             expanded,
         };
@@ -230,6 +240,13 @@ impl HostState {
                 let update = self.runtime.set_logging_enabled(enabled);
                 self.consume(update);
             }
+            Intent::SetCheckUpdatesAtLaunch { enabled } => {
+                if !editable || self.runtime.check_updates_at_launch().is_none() {
+                    return false;
+                }
+                let update = self.runtime.set_check_updates_at_launch(enabled);
+                self.consume(update);
+            }
             Intent::RequestReset => {
                 if !reset_ready {
                     return false;
@@ -247,6 +264,7 @@ impl HostState {
 pub(super) struct PreferencesPage {
     stats: FocusHandle,
     logging: FocusHandle,
+    update_check: FocusHandle,
     reset: FocusHandle,
     details: FocusHandle,
     expanded: Rc<Cell<bool>>,
@@ -260,6 +278,7 @@ impl PreferencesPage {
         Self {
             stats: cx.focus_handle(),
             logging: cx.focus_handle(),
+            update_check: cx.focus_handle(),
             reset: cx.focus_handle(),
             details: cx.focus_handle(),
             expanded: Rc::new(Cell::new(false)),
@@ -286,6 +305,9 @@ impl PreferencesPage {
         }
         if model.logging_enabled_control {
             targets.push(FocusTarget::plain(&self.logging));
+        }
+        if model.update_check_enabled {
+            targets.push(FocusTarget::plain(&self.update_check));
         }
         if model.reset_enabled {
             targets.push(FocusTarget::plain(&self.reset));
@@ -338,11 +360,24 @@ pub(super) fn paint(
             },
         )
     });
+    let update_check_activate = model.update_check_enabled.then(|| {
+        preferences_activation(
+            state,
+            weak.clone(),
+            popup,
+            Intent::SetCheckUpdatesAtLaunch {
+                enabled: !model.update_check_checked,
+            },
+        )
+    });
     let reset_activate = model
         .reset_enabled
         .then(|| preferences_activation(state, weak.clone(), popup, Intent::RequestReset));
     let details_activate = disclosure_activation(state, weak, popup, Rc::clone(&page.expanded));
 
+    // Compact menu A rhythm: no flex gap on the page; the group captions
+    // carry the spacing (first 4 px, later groups 8 px, notes hugging
+    // their control at 4 px), exactly as on the root menu.
     let mut body = div()
         .id(ROOT_ID)
         .accessibility_id(ROOT_ID)
@@ -350,7 +385,6 @@ pub(super) fn paint(
         .aria_label("Preferences")
         .flex()
         .flex_col()
-        .gap(px(brume::GAP_LARGE))
         .w_full();
 
     // Projected persistence attention: always outside the disclosure.
@@ -361,63 +395,57 @@ pub(super) fn paint(
                 .accessibility_id(ATTENTION_ID)
                 .role(Role::Label)
                 .aria_label(model.attention.clone())
-                .w_full(),
+                .w_full()
+                .mb(px(brume::GAP)),
         );
     }
 
-    body = body.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(brume::GAP_SMALL))
-            .w_full()
-            .child(section_title("Display"))
-            .child(toggle(
-                STATS_ID,
-                "Show stream statistics",
-                model.stats_checked,
-                model.stats_enabled,
-                &page.stats,
-                regions,
-                stats_activate,
-            )),
-    );
-
-    body = body.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(brume::GAP_SMALL))
-            .w_full()
-            .child(section_title("Diagnostics"))
-            .child(toggle(
-                LOGGING_ID,
-                "Diagnostic logging",
-                model.logging_checked,
-                model.logging_enabled_control,
-                &page.logging,
-                regions,
-                logging_activate,
-            ))
-            .child(note_label(LOGGING_NOTE, Tone::Note).w_full()),
-    );
-
-    body = body.child(
-        div()
-            .w_full()
-            .h(px(brume::DIVIDER_WIDTH))
-            .bg(brume::DIVIDER),
-    );
-
-    body = body.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(brume::GAP_SMALL))
-            .w_full()
-            .child(section_title("Saved settings"))
-            .child(note_label(RESET_NOTE, Tone::Note).w_full())
-            .child(
+    body = body
+        .child(controls::group_label("DISPLAY", true).flex_shrink_0())
+        .child(toggle(
+            STATS_ID,
+            "Show stream statistics",
+            model.stats_checked,
+            model.stats_enabled,
+            &page.stats,
+            regions,
+            stats_activate,
+        ))
+        .child(controls::group_label("DIAGNOSTICS", false).flex_shrink_0())
+        .child(toggle(
+            LOGGING_ID,
+            "Diagnostic logging",
+            model.logging_checked,
+            model.logging_enabled_control,
+            &page.logging,
+            regions,
+            logging_activate,
+        ))
+        .child(
+            note_label(LOGGING_NOTE, Tone::Note)
+                .w_full()
+                .mt(px(brume::GAP_SMALL)),
+        )
+        .child(controls::group_label("UPDATES", false).flex_shrink_0())
+        .child(toggle(
+            UPDATE_CHECK_ID,
+            "Check for updates at launch",
+            model.update_check_checked,
+            model.update_check_enabled,
+            &page.update_check,
+            regions,
+            update_check_activate,
+        ))
+        .child(
+            note_label(UPDATE_CHECK_NOTE, Tone::Note)
+                .w_full()
+                .mt(px(brume::GAP_SMALL)),
+        )
+        .child(controls::separator())
+        .child(controls::group_label("SAVED SETTINGS", true).flex_shrink_0())
+        .child(note_label(RESET_NOTE, Tone::Note).w_full())
+        .child(
+            controls::menu_row(
                 controls::button(
                     RESET_ID,
                     "Reset saved file…",
@@ -430,18 +458,17 @@ pub(super) fn paint(
                     button.track_focus(&page.reset)
                 })
                 .aria_label("Reset the settings file with confirmation"),
-            ),
+            )
+            .mt(px(brume::GAP_SMALL)),
+        );
+
+    body = body.child(
+        disclosure_button(model.expanded, &page.details, regions, details_activate)
+            .mt(px(brume::GAP)),
     );
 
-    body = body.child(disclosure_button(
-        model.expanded,
-        &page.details,
-        regions,
-        details_activate,
-    ));
-
     if model.expanded {
-        body = body.child(technical_details(&model));
+        body = body.child(technical_details(&model).mt(px(brume::GAP)));
     }
 
     body
@@ -544,12 +571,14 @@ fn toggle(
     let mut row = div()
         .id(id)
         .accessibility_id(id)
+        .debug_selector(move || id.to_owned())
         .relative()
         .w_full()
         .min_h(px(brume::CONTROL_HEIGHT))
         .flex()
         .items_center()
         .gap(px(brume::GAP))
+        .px(px(brume::EDGE))
         .border_2()
         .border_color(gpui::rgba(0x00000000))
         .rounded(px(brume::RADIUS_CONTROL))
@@ -579,6 +608,8 @@ fn toggle(
         row = row
             .track_focus(focus)
             .cursor_pointer()
+            .hover(|style| style.bg(brume::CONTROL_HOVER))
+            .active(|style| style.bg(brume::CONTROL_PRESSED))
             .focus_visible(|style| style.border_color(brume::ACCENT))
             .on_mouse_down(MouseButton::Left, press)
             .child(hit_layer(regions));
@@ -616,7 +647,7 @@ fn disclosure_button(
             .gap(px(brume::GAP_SMALL))
             .rounded(px(brume::RADIUS_CONTROL))
             .border_1()
-            .border_color(brume::DIVIDER)
+            .border_color(gpui::transparent_black())
             .bg(brume::CONTROL)
             .text_size(px(brume::FONT_SIZE))
             .text_color(brume::FOREGROUND)
@@ -752,17 +783,6 @@ fn note_label(text: impl Into<SharedString>, tone: Tone) -> Div {
 
 fn note_strong_label(text: impl Into<SharedString>) -> Div {
     note_label(text, Tone::Note).font_weight(brume::FONT_WEIGHT_STRONG)
-}
-
-/// Body-size section heading in the strong note weight.
-fn section_title(text: impl Into<SharedString>) -> Div {
-    let text: SharedString = text.into();
-    div()
-        .w_full()
-        .text_size(px(brume::FONT_SIZE))
-        .font_weight(brume::FONT_WEIGHT_STRONG)
-        .text_color(brume::FOREGROUND)
-        .child(text)
 }
 
 /// One bundled SVG glyph painted at its stable asset path, like every other
@@ -906,6 +926,7 @@ mod tests {
             closing: false,
             stats_hidden: false,
             logging_enabled: false,
+            check_updates_at_launch: Some(true),
             fullscreen: false,
             expanded: false,
         }
@@ -951,6 +972,29 @@ mod tests {
             !model.reset_enabled,
             "closing disables reset even with a persisted path"
         );
+    }
+
+    #[test]
+    fn update_check_switch_projects_opt_out_and_is_disabled_after_refusal() {
+        let open = snapshot(false);
+        let mut facts = facts(Some(&open));
+        let model = PreferencesModel::project(&facts);
+        assert!(model.update_check_checked);
+        assert!(model.update_check_enabled);
+
+        facts.check_updates_at_launch = Some(false);
+        let model = PreferencesModel::project(&facts);
+        assert!(!model.update_check_checked);
+        assert!(model.update_check_enabled);
+
+        facts.check_updates_at_launch = None;
+        let model = PreferencesModel::project(&facts);
+        assert!(!model.update_check_checked);
+        assert!(!model.update_check_enabled);
+
+        facts.check_updates_at_launch = Some(true);
+        facts.closing = true;
+        assert!(!PreferencesModel::project(&facts).update_check_enabled);
     }
 
     #[test]

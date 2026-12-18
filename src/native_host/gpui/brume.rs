@@ -50,6 +50,8 @@ pub(super) const TEXT: Rgba = color(0xcad3f5);
 pub(super) const SUBTEXT1: Rgba = color(0xb8c0e0);
 pub(super) const BLUE: Rgba = color(0x8aadf4);
 pub(super) const RED: Rgba = color(0xed8796);
+/// Playback-paused indicator amber (validated menu prototype dot).
+pub(super) const PLAYBACK_PAUSED: Rgba = color(0xe5c07b);
 
 // ── Role aliases (stable names consumed by the controls) ───────────────────
 // window & menus = base; ribbon & surfaces = surface0; controls = surface0
@@ -80,12 +82,17 @@ pub(super) const DISABLED_FILL: Rgba = CONTROL_PRESSED;
 pub(super) const DISABLED_TEXT: Rgba = OVERLAY1;
 /// `separator` at 75 % opacity.
 pub(super) const DIVIDER: Rgba = rgba(0x5b6078, 0.75);
+pub(super) const RIBBON_SEPARATOR: Rgba = rgba(0x5b6078, 0.32);
 /// Black at 28 % opacity.
 pub(super) const SHADOW: Rgba = rgba(0x000000, 0.28);
+/// Destructive-row hover wash: semantic red at 14 % opacity.
+pub(super) const DANGER_HOVER: Rgba = rgba(0xed8796, 0.14);
 
 // ── Geometry (logical pixels) ──────────────────────────────────────────────
 pub(super) const RADIUS_SURFACE: f32 = 10.0;
 pub(super) const RADIUS_CONTROL: f32 = 7.0;
+/// The floating ribbon's common outer contour. Internal joins stay square.
+pub(super) const RADIUS_RIBBON: f32 = 12.0;
 pub(super) const GAP_SMALL: f32 = 4.0;
 pub(super) const GAP: f32 = 8.0;
 pub(super) const GAP_LARGE: f32 = 16.0;
@@ -323,6 +330,8 @@ mod tests {
         assert!(icon("pause").is_some());
         assert!(icon("play").is_some());
         assert!(icon("settings").is_some());
+        // Reused by Restart/Reconnect and by "Check for updates".
+        assert!(icon("refresh").is_some());
         assert!(icon("missing").is_none());
     }
 

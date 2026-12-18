@@ -68,7 +68,7 @@ flowchart LR
 | Operating system | Linux x86_64. See the [portability notes](packaging/appimage/PORTABILITY.md). |
 | Graphics | A host Vulkan loader and a working driver for your GPU. Software rendering is not supported. |
 | Display | A reachable X11 display with the SHAPE 1.1 extension. Wayland sessions need XWayland. |
-| Audio (optional) | An existing host PipeWire session providing `pw-loopback` and `pw-metadata`. Video-only viewing works without audio. See the [media recipe](packaging/media/README.md#host-audio-helpers-runtime-requirement-audio-enabled-only). |
+| Audio (optional) | PipeWire 1.x with its PulseAudio compatibility service. Legacy audio also needs `pw-loopback` and `pw-metadata`. Video-only viewing works without audio. See the [media recipe](packaging/media/README.md#host-audio-helpers-runtime-requirement-audio-enabled-only). |
 
 Download the AppImage from the [Releases page](https://github.com/Anthodev/furami/releases) and check it against the `SHA256SUMS` file published alongside it. Then make the file executable — for example, right-click it in your file manager, open **Properties → Permissions** and enable **Allow executing file as a program** — and launch it by double-clicking.
 
@@ -134,12 +134,14 @@ Pausing freezes the picture and silences the output, and resuming jumps to the c
 
 Furami keeps one settings file: a saved profile per capture card, plus global preferences that source changes never replace.
 
+**Audio backend.** Native PipeWire is the default. If audio fails, turn on **Settings → Audio → Legacy audio (pw-loopback)**, then quit and relaunch Furami. Turn it off and relaunch to return to native audio. Furami never switches automatically.
+
 When upgrading from 1.x, keep your existing settings file; capture profiles need no conversion. If a launch script passes `--gpui`, remove that argument: GPUI is always used.
 
 | Scope | Contents |
 | --- | --- |
 | Per-card profile | Resolution, framerate, input format, renderer settings and capture audio, restored when that source is selected again. |
-| Global preferences | Output routing, playback volume, mute, fullscreen, statistics visibility and diagnostic-logging opt-in. |
+| Global preferences | Audio backend, output routing, playback volume, mute, fullscreen, statistics visibility and diagnostic-logging opt-in. |
 
 <details>
 <summary>Settings file</summary>

@@ -366,6 +366,7 @@ struct PreferencesV1 {
     /// only an explicit `false` disables them. An explicit `null` or any
     /// other non-boolean is a schema violation, as for the other markers.
     check_updates_at_launch: bool,
+    legacy_audio: bool,
 }
 
 #[derive(Debug)]
@@ -404,6 +405,7 @@ const PREFS_FIELDS: &[&str] = &[
     "stats_hidden",
     "logging_enabled",
     "check_updates_at_launch",
+    "legacy_audio",
 ];
 const OUTPUT_FIELDS: &[&str] = &["kind", "sink"];
 
@@ -515,6 +517,7 @@ impl<'de> Visitor<'de> for PreferencesVisitor {
         let mut stats_hidden: Option<bool> = None;
         let mut logging_enabled: Option<bool> = None;
         let mut check_updates_at_launch: Option<bool> = None;
+        let mut legacy_audio: Option<bool> = None;
 
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
@@ -557,6 +560,12 @@ impl<'de> Visitor<'de> for PreferencesVisitor {
                     }
                     logging_enabled = Some(map.next_value::<bool>()?);
                 }
+                "legacy_audio" => {
+                    if legacy_audio.is_some() {
+                        return Err(de::Error::duplicate_field("legacy_audio"));
+                    }
+                    legacy_audio = Some(map.next_value::<bool>()?);
+                }
                 "check_updates_at_launch" => {
                     if check_updates_at_launch.is_some() {
                         return Err(de::Error::duplicate_field("check_updates_at_launch"));
@@ -576,6 +585,7 @@ impl<'de> Visitor<'de> for PreferencesVisitor {
             stats_hidden: stats_hidden.unwrap_or(false),
             logging_enabled: logging_enabled.unwrap_or(false),
             check_updates_at_launch: check_updates_at_launch.unwrap_or(true),
+            legacy_audio: legacy_audio.unwrap_or_default(),
         })
     }
 }
@@ -1201,6 +1211,8 @@ struct PreferencesWrite<'a> {
     logging_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     check_updates_at_launch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_audio: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1509,6 +1521,7 @@ fn preferences_to_dto(
         stats_hidden: preferences.stats_hidden.then_some(true),
         logging_enabled: preferences.logging_enabled.then_some(true),
         check_updates_at_launch: (!preferences.check_updates_at_launch).then_some(false),
+        legacy_audio: preferences.legacy_audio.then_some(true),
     })
 }
 
@@ -1533,5 +1546,6 @@ fn preferences_from_dto(
         stats_hidden: preferences.stats_hidden,
         logging_enabled: preferences.logging_enabled,
         check_updates_at_launch: preferences.check_updates_at_launch,
+        legacy_audio: preferences.legacy_audio,
     })
 }

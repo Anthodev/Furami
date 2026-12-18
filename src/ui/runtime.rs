@@ -2171,7 +2171,14 @@ impl CaptureRuntime {
             }
         };
         let renderer = projection::treatments(&treatment_capabilities);
-        let runner = GateRunner::new(prefix, treatment_capabilities);
+        // Freeze the transport for this application lifetime, including all
+        // reconnects and retries. Preference changes apply on the next launch.
+        let backend = if persistence.preferences().legacy_audio {
+            crate::media::loopback::AudioBackend::Legacy
+        } else {
+            crate::media::loopback::AudioBackend::Native
+        };
+        let runner = GateRunner::new(prefix, treatment_capabilities, backend);
         let cli_audio = (startup.audio_policy == crate::app::settings::StartupAudioPolicy::Cli)
             .then(|| {
                 startup
@@ -2636,6 +2643,20 @@ impl CaptureRuntime {
         engine
             .set_frame_generation(expected, plan)
             .map_err(|rejection| error("unavailable", rejection.to_string()))
+    }
+
+    pub(crate) fn legacy_audio(&self) -> Option<bool> {
+        (!self.persistence.refused()).then(|| self.persistence.preferences().legacy_audio)
+    }
+
+    pub(crate) fn set_legacy_audio(&mut self, enabled: bool) -> UiUpdate {
+        if self.persistence.mutations_open() && self.legacy_audio() == Some(!enabled) {
+            let mut preferences = self.persistence.preferences().clone();
+            preferences.legacy_audio = enabled;
+            self.persistence.set_preferences(preferences);
+            self.dirty = true;
+        }
+        self.poll()
     }
 
     pub(crate) fn check_updates_at_launch(&self) -> Option<bool> {
@@ -6719,6 +6740,10 @@ mod tests {
         let logging = runtime.set_logging_enabled(true);
         assert!(logging.logging_enabled && !logging.create_native && !logging.release_native);
         assert_eq!(runtime.check_updates_at_launch(), Some(true));
+        assert_eq!(runtime.legacy_audio(), Some(false));
+        let audio = runtime.set_legacy_audio(true);
+        assert!(!audio.create_native && !audio.release_native);
+        assert_eq!(runtime.legacy_audio(), Some(true));
         let updates = runtime.set_check_updates_at_launch(false);
         assert!(!updates.create_native && !updates.release_native);
         assert_eq!(runtime.check_updates_at_launch(), Some(false));
@@ -6746,6 +6771,8 @@ mod tests {
         assert!(final_update.quit);
         assert!(runtime.set_stats_hidden(false).stats_hidden);
         assert!(runtime.set_logging_enabled(false).logging_enabled);
+        runtime.set_legacy_audio(false);
+        assert_eq!(runtime.legacy_audio(), Some(true));
         runtime.set_check_updates_at_launch(true);
         assert_eq!(runtime.check_updates_at_launch(), Some(false));
         let reloaded = PersistenceSession::load(Ok(path));
@@ -6757,6 +6784,7 @@ mod tests {
         assert!(reloaded.preferences().stats_hidden);
         assert!(reloaded.preferences().logging_enabled);
         assert!(!reloaded.preferences().check_updates_at_launch);
+        assert!(reloaded.preferences().legacy_audio);
         finish_diagnostic_writer(&writer);
         std::fs::remove_dir_all(temp).unwrap();
     }
@@ -8101,6 +8129,7 @@ mod tests {
         runtime.ui.bootstrap_runner = Some(GateRunner::new(
             String::new(),
             fixture_treatment_capabilities(),
+            Default::default(),
         ));
         runtime.ui.catalog = capture_catalog::Model::fixture(
             session_fixture(&["/dev/video0"], settings().video.fixture_mode()),
@@ -8136,6 +8165,7 @@ mod tests {
         runtime.ui.bootstrap_runner = Some(GateRunner::new(
             String::new(),
             fixture_treatment_capabilities(),
+            Default::default(),
         ));
         runtime.ui.partial = Some(PartialDraft::default());
         runtime.ui.selected = None;
@@ -8455,6 +8485,7 @@ mod tests {
         let b = profile_fixture_settings(2);
         let globals = crate::settings::LocalPreferences {
             check_updates_at_launch: true,
+            legacy_audio: false,
             gain: PlaybackGain::new(17, true).unwrap(),
             fullscreen: true,
             stats_hidden: true,
@@ -9722,6 +9753,7 @@ mod tests {
         let mut session = PersistenceSession::load(Ok(store.path()));
         let globals = crate::settings::LocalPreferences {
             check_updates_at_launch: true,
+            legacy_audio: false,
             gain: PlaybackGain::new(0, true).unwrap(),
             fullscreen: true,
             stats_hidden: true,

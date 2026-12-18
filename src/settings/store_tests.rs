@@ -121,6 +121,7 @@ fn preferences() -> LocalPreferences {
         stats_hidden: false,
         logging_enabled: false,
         check_updates_at_launch: true,
+        legacy_audio: false,
     }
 }
 
@@ -851,6 +852,7 @@ fn preferences_only_save_preserves_published_applied() {
         stats_hidden: false,
         logging_enabled: false,
         check_updates_at_launch: true,
+        legacy_audio: false,
     };
     persist_globals(&mut store, new_preferences.clone()).unwrap();
 
@@ -1441,7 +1443,8 @@ fn invalid_logging_preference_is_refused_without_best_effort_extraction() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn check_updates_at_launch_defaults_on_in_every_supported_version() {
+fn global_defaults_in_every_supported_version() {
+    assert!(!LocalPreferences::default().legacy_audio);
     assert!(LocalPreferences::default().check_updates_at_launch);
     for version in [1, 2, 3] {
         let directory = temp_dir("check-updates-absent");
@@ -1461,8 +1464,35 @@ fn check_updates_at_launch_defaults_on_in_every_supported_version() {
             panic!("v{version} document must load")
         };
         assert!(document.preferences.check_updates_at_launch);
+        assert!(!document.preferences.legacy_audio);
         fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[test]
+fn legacy_audio_is_explicit_and_native_keeps_the_old_shape() {
+    let directory = temp_dir("legacy-audio");
+    let path = settings_path(&directory);
+    let (mut store, _) = SettingsStore::load(path.clone());
+    for legacy_audio in [true, false] {
+        let expected = LocalPreferences {
+            legacy_audio,
+            ..preferences()
+        };
+        persist_globals(&mut store, expected.clone()).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            data["preferences"]
+                .get("legacy_audio")
+                .and_then(|v| v.as_bool()),
+            legacy_audio.then_some(true)
+        );
+        let (_, LoadOutcome::Loaded { document, .. }) = SettingsStore::load(path.clone()) else {
+            panic!("reload")
+        };
+        assert_eq!(document.preferences, expected);
+    }
+    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -1540,6 +1570,7 @@ fn check_updates_preference_survives_reset_and_leaves_profiles_and_other_globals
     assert!(original.preferences.check_updates_at_launch);
     let mut opted_out = original.preferences.clone();
     opted_out.check_updates_at_launch = false;
+    opted_out.legacy_audio = true;
     persist_verified(
         &mut store,
         &applied_settings(draft_settings()),
@@ -1604,6 +1635,16 @@ fn invalid_check_updates_preference_is_refused_without_best_effort_extraction() 
         assert!(persist_globals(&mut store, preferences()).is_err());
         assert_eq!(fs::read(store.path()).unwrap(), document.as_bytes());
     }
+    for value in ["null", "\"true\"", "1", "{}", "false,\"legacy_audio\":true"] {
+        let document = format!(
+            r#"{{"schema_version":1,"applied":null,"preferences":{{"volume_percent":73,"muted":false,"fullscreen":true,"legacy_audio":{value}}}}}"#
+        );
+        let (mut store, outcome) =
+            refused_schema(&directory, &format!("legacy-{value}"), &document);
+        assert!(matches!(outcome, LoadOutcome::Refused(_)));
+        assert!(persist_globals(&mut store, preferences()).is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), document.as_bytes());
+    }
     // A refused document carrying the false opt-out beside an unrelated
     // invalid field stays refused: the flag is never extracted best-effort.
     let poisoned = r#"{"schema_version":1,"applied":null,"preferences":{"volume_percent":73,"muted":false,"fullscreen":true,"check_updates_at_launch":false,"output":null}}"#;
@@ -1653,6 +1694,7 @@ fn manual_output_preferences() -> LocalPreferences {
         stats_hidden: false,
         logging_enabled: false,
         check_updates_at_launch: true,
+        legacy_audio: false,
     }
 }
 
@@ -1906,6 +1948,7 @@ fn invalid_in_memory_preferences_preserve_file_and_published_snapshot() {
         stats_hidden: false,
         logging_enabled: false,
         check_updates_at_launch: true,
+        legacy_audio: false,
     };
     for operation in ["applied", "preferences", "reset"] {
         let result = match operation {
@@ -1944,6 +1987,7 @@ fn failed_reset_preserves_refusal_original_and_blocks_automatic_saves() {
         stats_hidden: false,
         logging_enabled: false,
         check_updates_at_launch: true,
+        legacy_audio: false,
     };
     assert!(matches!(
         store.reset(invalid),
@@ -2013,6 +2057,7 @@ fn precommit_faults_leave_original_file_intact_and_loadable() {
             stats_hidden: false,
             logging_enabled: false,
             check_updates_at_launch: true,
+            legacy_audio: false,
         };
         let result = persist_verified(&mut store, &applied, attempted_preferences.clone());
         let expected_error = match point {
@@ -2077,6 +2122,7 @@ fn partial_write_never_leaves_half_content_in_place() {
         stats_hidden: false,
         logging_enabled: false,
         check_updates_at_launch: true,
+        legacy_audio: false,
     };
     assert!(matches!(
         persist_verified(&mut store, &applied, attempted_preferences),
@@ -2130,6 +2176,7 @@ fn explicit_reset_clears_refusal_and_writes_null_applied() {
         stats_hidden: false,
         logging_enabled: false,
         check_updates_at_launch: true,
+        legacy_audio: false,
     };
     persist_globals(&mut reloaded, later.clone()).unwrap();
     let (_, outcome) = SettingsStore::load(path);
@@ -2253,6 +2300,7 @@ fn legacy_retired_values_are_ignored_lazily_and_v3_preserves_every_remaining_fie
         stats_hidden: true,
         logging_enabled: true,
         check_updates_at_launch: true,
+        legacy_audio: false,
     };
     for version in [1, 2] {
         let entries = if version == 1 {
@@ -2851,6 +2899,7 @@ fn source_profiles_round_trip_all_settings_and_globals_without_cross_source_inhe
         stats_hidden: true,
         logging_enabled: true,
         check_updates_at_launch: true,
+        legacy_audio: false,
     };
     let (mut store, _) = SettingsStore::load(path.clone());
     store

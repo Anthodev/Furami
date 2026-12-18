@@ -17,6 +17,8 @@ REPO = HERE.parents[1]
 
 def load(name):
     spec = importlib.util.spec_from_file_location('furami_' + name, HERE / (name + '.py'))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load packaging module: {name}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -27,7 +29,7 @@ inventory = load('inventory')
 
 # Launch entries every extracted payload must carry executable: AppRun, the
 # application, and the media provider's own renderer program seeded by stage.py.
-REQUIRED_EXECUTABLES = ('AppRun', 'usr/bin/furami', 'usr/bin/mpv')
+REQUIRED_EXECUTABLES = ('AppRun', 'usr/bin/furami', 'usr/bin/mpv', stage.PW_HELPER)
 
 
 def dump(path, value):
@@ -226,11 +228,20 @@ def audit(image, provenance, output):
     if errors:
         raise ValueError('; '.join(errors))
     inventory.require_qt_free(actual, elf)
+    if stage.PW_HELPER not in {item['path'] for item in elf}:
+        raise ValueError('missing PipeWire helper ELF')
+    for item in elf:
+        stage.verify_pipewire_linkage(item['path'], item['needed'])
+        if item.get('soname') == stage.PW_LIBRARY:
+            raise ValueError('PipeWire must remain host-owned')
     dependency_warnings = []
     dependencies = inventory.resolve_dependency_closure(str(root), elf,
         {item['path']: item['sha256'] for item in files}, symlinks, ['usr/lib'], dependency_warnings)
     for entry in dependencies:
-        if entry['resolution']['kind'] == 'missing' and entry['name'] in stage.HOST_LIBS:
+        pipewire = entry['name'] == stage.PW_LIBRARY and entry['requester'] == stage.PW_HELPER
+        if pipewire and entry['resolution']['kind'] != 'missing':
+            raise ValueError('unexpected bundled PipeWire dependency')
+        if entry['resolution']['kind'] == 'missing' and (pipewire or entry['name'] in stage.HOST_LIBS):
             entry['resolution'] = {'kind': 'declared-host-ABI', 'soname': entry['name'], 'loader_verified': False}
             warning = f'missing dependency: {entry["name"]} (required by {entry["requester"]})'
             if warning in dependency_warnings:

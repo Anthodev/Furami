@@ -1559,7 +1559,7 @@ mod interaction_tests {
         let full_panel = cx.debug_bounds("capture-menu-panel").unwrap();
         assert!(full_panel.size.width <= px(510.), "{full_panel:?}");
         // This fixture includes a persistence warning above the ordinary groups.
-        assert!(full_panel.size.height <= px(585.), "{full_panel:?}");
+        assert!(full_panel.size.height <= px(670.), "{full_panel:?}");
         let full_bounds = |cx: &mut VisualTestContext, id| cx.debug_bounds(id).expect(id);
         let stats = full_bounds(cx, preferences_page::STATS_ID);
         let logging = full_bounds(cx, preferences_page::LOGGING_ID);
@@ -1855,7 +1855,9 @@ mod interaction_tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let targets = view.read(cx).focus_targets(cx);
-            targets[targets.len() - 3].handle.focus(window, cx);
+            // Audio page targets end with refresh, output, mute, legacy:
+            // focus refresh so Tab lands on the output trigger.
+            targets[targets.len() - 4].handle.focus(window, cx);
         });
         cx.simulate_keystrokes("tab");
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1913,7 +1915,8 @@ mod interaction_tests {
             window.draw(cx).clear(cx);
             let targets = view.read(cx).focus_targets(cx);
             assert!(
-                targets.last().unwrap().handle.is_focused(window),
+                // Mute immediately follows Output; Legacy audio is last.
+                targets[targets.len() - 2].handle.is_focused(window),
                 "Tab from Output must move to Mute, not an invisible choice"
             );
         });

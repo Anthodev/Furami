@@ -35,7 +35,7 @@ CARGO_ENCODED_RUSTFLAGS=$'-Clinker-features=-lld\x1f-Clink-arg=-fuse-ld=bfd' \
 rustup run "$(rustup show active-toolchain | cut -d' ' -f1)" cargo build --locked
 ```
 
-Run from the repository root with the pinned toolchain active. Using `rustup` ensures `cargo`, `RUSTC` and `RUSTDOC` come from that toolchain even if the system Rust binaries precede the rustup proxies on `PATH`. `\x1f` separates the two encoded flags. The GPUI build needs development files for X11/XCB, fontconfig, FreeType and xkbcommon (including xkbcommon-x11).
+Run from the repository root with the pinned toolchain active. Using `rustup` ensures `cargo`, `RUSTC` and `RUSTDOC` come from that toolchain even if the system Rust binaries precede the rustup proxies on `PATH`. `\x1f` separates the two encoded flags. Build both binaries together: `cargo run` alone does not build the sibling `furami-pw-native`. The helper requires a C compiler and the PipeWire 1.x development headers (`libpipewire-0.3-dev` on Ubuntu). The GPUI build needs development files for X11/XCB, fontconfig, FreeType and xkbcommon (including xkbcommon-x11).
 
 ## Local RIFE checks
 
@@ -49,10 +49,12 @@ With `FURAMI_RIFE_LIVE_TRACE=1` in the environment, the filter writes one cumula
 
 ## Host audio helpers (runtime requirement, audio enabled only)
 
-When audio output is enabled, Furami drives a single owned `pw-loopback` child for the capture→output transport and uses `pw-metadata` to validate the loopback node's ownership before launch. Both helpers must already be present on the host at `/usr/bin/pw-loopback` and `/usr/bin/pw-metadata`; Furami never ships, installs, downloads, or launches a PipeWire daemon, session manager, or WirePlumber — the normal user session must already provide them.
+Native audio uses the version-matched `furami-pw-native` beside `furami`. Only this helper links to the host's `libpipewire-0.3.so.0` (PipeWire 1.x). Both backends require an existing local PipeWire graph with PulseAudio compatibility and session management. Furami does not start a daemon.
 
-- Supported helper environment: the qualified target is PipeWire 1.6.9 with WirePlumber 0.5.18; other combinations are unsupported. A missing or unusable helper is a typed runtime failure reported to the user, never a silent fallback to another audio path and never an automatic install.
-- This is a host dependency contract plus the recorded mechanical-gate result (the same helper child and capture route were exercised across EasyEffects/default/quality-mode sink loss and recreation, control, and cleanup). It is not a certification of which library paths the helper resolves at runtime; host installations may differ.
+**Settings → Audio → Legacy audio (pw-loopback)** selects the previous transport after quitting and relaunching Furami. Only Legacy needs `/usr/bin/pw-loopback` and `/usr/bin/pw-metadata`. There is no automatic fallback.
+
+- Legacy helper environment: the qualified target is PipeWire 1.6.9 with WirePlumber 0.5.18; other combinations are unsupported. A missing or unusable helper is a typed runtime failure reported to the user, never a silent fallback to another audio path and never an automatic install.
+- Legacy qualification is a host dependency contract plus the recorded mechanical-gate result (the same helper child and capture route were exercised across EasyEffects/default/quality-mode sink loss and recreation, control, and cleanup). It is not a certification of which library paths the helper resolves at runtime; host installations may differ.
 - Without audio enabled, none of these helpers are required or launched.
 
 The AppImage qualification (FUR-005) does not bundle these helpers and does not certify audio, A/V, or release clearance.

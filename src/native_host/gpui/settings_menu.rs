@@ -757,6 +757,16 @@ mod tests {
         assert_eq!(state.borrow().runtime.check_updates_at_launch(), Some(true));
         assert!(state.borrow().updates.notice().is_none());
 
+        // The legacy-audio backend choice moved to the Audio menu; it is
+        // no longer painted (or dispatchable) from Preferences.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds(crate::native_host::gpui::device_settings::LEGACY_AUDIO_ID)
+                .is_none(),
+            "Legacy audio must not remain in Preferences"
+        );
+        assert_eq!(state.borrow().runtime.legacy_audio(), Some(false));
+
         // Reset remains in its own group above the disclosure at the
         // minimum width, and collapsed details don't paint technical data.
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -799,6 +809,104 @@ mod tests {
             .debug_bounds(preferences_page::DETAILS_ID)
             .expect("Details button stays visible");
         assert!(status.top() > expanded_disclosure.bottom());
+    }
+
+    #[cfg(all(feature = "gpui-tests", debug_assertions))]
+    #[gpui::test]
+    fn gpui_host_legacy_audio_dispatches_from_audio_menu(cx: &mut gpui::TestAppContext) {
+        use crate::native_host::gpui::RuntimeCoordinator;
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, point, px, size};
+        use std::{cell::RefCell, rc::Rc, time::Instant};
+
+        const LEGACY_AUDIO_ID: &str = crate::native_host::gpui::device_settings::LEGACY_AUDIO_ID;
+
+        let mut runtime = RuntimeCoordinator::for_companion_view_test();
+        let mut snapshot = runtime.poll().ui_snapshot;
+        // Capture audio off and not editable: the global backend choice
+        // must stay controllable (no live stream / helper is required).
+        if let Some(view) = snapshot.as_mut() {
+            let view = Rc::make_mut(view);
+            view.can_edit_selection = false;
+            if let Some(selection) = view.selection.as_mut() {
+                selection.audio_enabled = false;
+            }
+        }
+        let mut host = HostState::new(runtime, None, "");
+        host.view.snapshot = snapshot;
+        host.overlay_opacity = 1.;
+        host.started = true;
+        let now = Instant::now();
+        host.chrome
+            .reconcile(true, host.view.snapshot.as_deref(), now);
+        host.chrome.open_popup(Section::Preferences.invoker(), now);
+
+        let mailbox = Rc::clone(&host.companion_paint);
+        let state = Rc::new(RefCell::new(host));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        cx.simulate_resize(size(px(1000.), px(850.)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds(LEGACY_AUDIO_ID).is_none(),
+            "Legacy audio must not remain in Preferences"
+        );
+
+        // The existing Audio section surface hosts the moved control; no
+        // concurrent menu is created.
+        state
+            .borrow_mut()
+            .chrome
+            .open_popup(Section::Audio.invoker(), Instant::now());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            state.borrow().chrome.popup().map(|popup| popup.invoker),
+            Some(Section::Audio.invoker())
+        );
+        let mut legacy = cx
+            .debug_bounds(LEGACY_AUDIO_ID)
+            .expect("Legacy audio in Audio menu");
+        let mut panel = cx.debug_bounds("capture-menu-panel").expect("Audio panel");
+        if legacy.bottom() > panel.bottom() {
+            // Bounds can lie outside the viewport: scroll, then remeasure
+            // before clicking (project UI-test guidance).
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: panel.center(),
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+            legacy = cx
+                .debug_bounds(LEGACY_AUDIO_ID)
+                .expect("Legacy audio after scroll");
+            panel = cx
+                .debug_bounds("capture-menu-panel")
+                .expect("Audio panel after scroll");
+        }
+        assert!(
+            legacy.top() >= panel.top() && legacy.bottom() <= panel.bottom(),
+            "Legacy audio {legacy:?} must be visible inside panel {panel:?}"
+        );
+        assert_eq!(state.borrow().runtime.legacy_audio(), Some(false));
+        for expected in [true, false] {
+            cx.simulate_click(legacy.center(), Modifiers::default());
+            assert_eq!(
+                state.borrow().runtime.legacy_audio(),
+                Some(expected),
+                "Audio-menu toggle must dispatch the global legacy preference"
+            );
+            assert_eq!(
+                state.borrow().chrome.popup().map(|popup| popup.invoker),
+                Some(Section::Audio.invoker()),
+                "toggle must stay in the Audio menu"
+            );
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
     }
 
     #[cfg(all(feature = "gpui-tests", debug_assertions))]

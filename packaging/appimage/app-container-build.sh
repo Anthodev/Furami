@@ -157,6 +157,21 @@ export CXXFLAGS="$CFLAGS"
 export RUSTFLAGS='-C linker-features=-lld -C linker=/build/wrappers/linker --remap-path-prefix=/workspace=/usr/src/furami --remap-path-prefix=/build=/usr/src/furami-build'
 export SOURCE_DATE_EPOCH
 
+# Extract pinned headers and link-time .so only. Keep the media pkg-config
+# closure untouched and never install these packages into the build image.
+mkdir /build/pw-sdk
+python3 - <<'PY'
+import hashlib, json, pathlib, subprocess
+lock = json.loads(pathlib.Path('/workspace/packaging/appimage/app.lock.json').read_text())
+for package in lock['pipewire_sdk']:
+    archive = pathlib.Path('/sources') / package['archive']
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != package['sha256']:
+        raise SystemExit(f'PipeWire SDK checksum mismatch: {archive.name}')
+    subprocess.run(['dpkg-deb', '-x', archive, '/build/pw-sdk'], check=True)
+PY
+cp /build/pw-sdk/usr/share/doc/libpipewire-0.3-0t64/copyright /build/pipewire-copyright
+export FURAMI_PW_SYSROOT=/build/pw-sdk
+
 cargo metadata --offline --locked --format-version=1 \
   --filter-platform x86_64-unknown-linux-gnu > /build/evidence/cargo-metadata.json
 cargo rustc --release --offline --frozen --verbose --bin furami -- \
@@ -164,7 +179,10 @@ cargo rustc --release --offline --frozen --verbose --bin furami -- \
   cat /build/evidence/cargo-build.log
   exit 1
 }
-cp /build/target/release/furami /build/bin/furami
+cargo rustc --release --offline --frozen --bin furami-pw-native -- \
+  -C 'link-arg=-Wl,-rpath,$ORIGIN/../lib'
+cp /build/target/release/{furami,furami-pw-native} /build/bin/
+readelf -d /build/bin/furami-pw-native > /build/evidence/furami-pw-native.dynamic.txt
 [[ -s /build/evidence/furami.link.map && -s /build/evidence/furami-link-args.txt ]]
 readelf -h /build/bin/furami > /build/evidence/furami.elf-header.txt
 readelf -d /build/bin/furami > /build/evidence/furami.dynamic.txt

@@ -97,6 +97,13 @@ impl RuntimeCoordinator {
         ))
     }
     /// None for qualification or when the settings file was refused.
+    pub(crate) fn legacy_audio(&self) -> Option<bool> {
+        match self {
+            Self::Capture(runtime) => runtime.legacy_audio(),
+            Self::Qualification(_) => None,
+        }
+    }
+
     pub(crate) fn check_updates_at_launch(&self) -> Option<bool> {
         match self {
             Self::Capture(runtime) => runtime.check_updates_at_launch(),
@@ -122,6 +129,7 @@ impl RuntimeCoordinator {
         decide_reset(token: u64, confirmed: bool);
         set_stats_hidden(hidden: bool); set_logging_enabled(enabled: bool);
         set_check_updates_at_launch(enabled: bool);
+        set_legacy_audio(enabled: bool);
         open(); restart(attempt: u64); reconnect(attempt: u64);
         choose_recovery(attempt: u64, watch: u64, epoch: u64, candidate: u64);
         open_log_folder();

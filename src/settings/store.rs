@@ -64,6 +64,7 @@ pub struct LocalPreferences {
     pub stats_hidden: bool,
     pub logging_enabled: bool,
     pub check_updates_at_launch: bool,
+    pub legacy_audio: bool,
 }
 
 impl Default for LocalPreferences {
@@ -75,6 +76,7 @@ impl Default for LocalPreferences {
             stats_hidden: false,
             logging_enabled: false,
             check_updates_at_launch: true,
+            legacy_audio: false,
         }
     }
 }

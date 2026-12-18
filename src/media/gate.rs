@@ -104,9 +104,10 @@ impl GateRunner {
     pub(crate) fn new(
         prefix: String,
         capabilities: Result<RendererCapabilities, RendererCatalogError>,
+        audio_backend: super::loopback::AudioBackend,
     ) -> Self {
         Self::with_spawner(capabilities, move |generation, config| {
-            OwnerEndpoint::spawn(generation, prefix.clone(), config)
+            OwnerEndpoint::spawn(generation, prefix.clone(), config, audio_backend)
         })
     }
     pub(crate) fn with_spawner(

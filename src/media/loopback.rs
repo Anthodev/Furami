@@ -1,4 +1,4 @@
-//! One owned host pw-loopback child and public Pulse controls. No PCM processing.
+//! One owned loopback child and public Pulse controls. No in-process PCM.
 
 use super::controller::Generation;
 use crate::{
@@ -61,6 +61,7 @@ const REMOVED_ENV: &[&str] = &[
 /// supplied by a caller or restored from preferences.
 #[derive(Clone, Debug)]
 pub struct LoopbackOpen {
+    pub backend: AudioBackend,
     pub generation: Generation,
     pub attempt: AttemptId,
     pub epoch: AudioEpoch,
@@ -243,7 +244,17 @@ pub enum LoopbackEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioBackend {
+    #[default]
+    Native,
+    Legacy,
+}
+
 struct Seed {
+    backend: AudioBackend,
+    #[cfg(test)]
+    native: Option<native_canary::Mode>,
     generation: Generation,
     attempt: AttemptId,
     epoch: AudioEpoch,
@@ -256,6 +267,9 @@ struct Seed {
 impl From<LoopbackOpen> for Seed {
     fn from(open: LoopbackOpen) -> Self {
         Self {
+            #[cfg(test)]
+            native: None,
+            backend: open.backend,
             generation: open.generation,
             attempt: open.attempt,
             epoch: open.epoch,
@@ -276,6 +290,7 @@ struct Desired {
 }
 #[derive(Clone, Copy, Debug)]
 enum HelperKind {
+    Native,
     PwLoopback,
     PwMetadata,
 }
@@ -665,6 +680,7 @@ impl OwnedChild {
             match kind {
                 HelperKind::PwLoopback => helpers.pw_loopback = observation,
                 HelperKind::PwMetadata => helpers.pw_metadata = observation,
+                HelperKind::Native => (),
             }
         }
         let child = spawned.map_err(|error| AudioError::Backend {
@@ -686,7 +702,7 @@ impl OwnedChild {
             Ok(Some(status)) => {
                 self.reaped = true;
                 Err(AudioError::RecordingLost {
-                    detail: format!("owned pw-loopback exited: {status}"),
+                    detail: format!("owned loopback helper exited: {status}"),
                 })
             }
             Err(error) => Err(AudioError::Control(format!("owned child status: {error}"))),
@@ -1258,6 +1274,7 @@ fn run(seed: Seed, names: Names, shared: &Shared) -> Result<(), AudioError> {
     same_source(&source, &pulse.source(&seed.source)?)?;
     let watch = seed.watch;
     let open = LoopbackOpen {
+        backend: seed.backend,
         generation: seed.generation,
         attempt: seed.attempt,
         epoch: seed.epoch,
@@ -1279,28 +1296,52 @@ fn run(seed: Seed, names: Names, shared: &Shared) -> Result<(), AudioError> {
     if shared.cancelled() {
         return Ok(());
     }
-    let mut child = OwnedChild::spawn(
-        &mut child_command(Path::new(HELPER), &names, source.serial, source.rate)?,
-        shared,
-        HelperKind::PwLoopback,
-    )?;
-    let mut result = run_child(&open, &names, shared, &mut pulse, &source, &mut child);
-    if matches!(&result, Err(AudioError::RecordingLost { .. })) && !shared.cancelled() {
-        // Helper teardown can arrive before Pulse's source-removal callback.
-        // One fresh read attributes a confirmed source loss; it is not a
-        // reconnect/restart or an excuse to blame an unexplained helper exit.
-        pulse.deadline(Instant::now() + OPERATION_TIMEOUT);
-        match pulse.source(&open.source) {
-            Err(error @ (AudioError::SourceMissing { .. } | AudioError::SourceChanged { .. })) => {
-                result = Err(error)
-            }
-            Ok(current) => {
-                if let Err(error) = same_source(&source, &current) {
-                    result = Err(error);
-                }
-            }
-            Err(_) => {}
+    // One transport per owner. Failure is terminal for this audio epoch.
+    if open.backend == AudioBackend::Native {
+        let result = fixed::Helper::sibling()
+            .and_then(|helper| fixed::fixed_owner(&open, &names, shared, &source, pulse, helper));
+        if result.is_err() && !shared.cancelled() {
+            tracing::warn!(
+                event_code = "audio_helper",
+                code = "NativeLaunch",
+                kind = "SessionFailed",
+                success = false
+            );
         }
+        return result;
+    }
+    #[cfg(test)]
+    if matches!(seed.native, Some(native_canary::Mode::Fixed)) {
+        return fixed::fixed_owner(
+            &open,
+            &names,
+            shared,
+            &source,
+            pulse,
+            fixed::Helper::private(),
+        );
+    }
+    let launch = || {
+        OwnedChild::spawn(
+            &mut child_command(Path::new(HELPER), &names, source.serial, source.rate)?,
+            shared,
+            HelperKind::PwLoopback,
+        )
+    };
+    #[cfg(test)]
+    let launch = || {
+        if matches!(seed.native, Some(native_canary::Mode::Silent)) {
+            native_canary::spawn(&names, &source, shared)
+        } else {
+            launch()
+        }
+    };
+    let mut child = launch()?;
+    let result = run_child(&open, &names, shared, &mut pulse, &source, &mut child)
+        .map_err(|error| classify_recording_loss(error, shared, &mut pulse, &open.source, &source));
+    #[cfg(test)]
+    if seed.native.is_some() {
+        native_canary::close(&mut child, shared);
     }
     let cleanup = child.retire(shared);
     // The PA context is retired on this worker after real helper reaping.
@@ -1309,6 +1350,28 @@ fn run(seed: Seed, names: Names, shared: &Shared) -> Result<(), AudioError> {
         (_, Err(error)) => Err(error),
         (Err(AudioError::Cancelled), Ok(())) if shared.cancelled() => Ok(()),
         (result, Ok(())) => result,
+    }
+}
+
+// Either helper may exit before Pulse delivers the source-removal callback.
+// A single fresh observation can confirm loss, never justify a blind restart.
+fn classify_recording_loss(
+    error: AudioError,
+    shared: &Shared,
+    pulse: &mut LoopbackPulse,
+    selected: &AudioSourceIdentity,
+    source: &NativeSourceSnapshot,
+) -> AudioError {
+    if !matches!(error, AudioError::RecordingLost { .. }) || shared.cancelled() {
+        return error;
+    }
+    pulse.deadline(Instant::now() + OPERATION_TIMEOUT);
+    match pulse
+        .source(selected)
+        .and_then(|current| same_source(source, &current))
+    {
+        Err(loss @ (AudioError::SourceMissing { .. } | AudioError::SourceChanged { .. })) => loss,
+        _ => error,
     }
 }
 
@@ -1630,6 +1693,14 @@ fn run_child(
     }
 }
 
+#[path = "pipewire/dev_protocol.rs"]
+mod dev;
+#[path = "pipewire/native_canary/fixed.rs"]
+mod fixed;
+#[cfg(test)]
+#[path = "pipewire/native_canary/owner.rs"]
+mod native_canary;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1731,7 +1802,7 @@ mod tests {
         assert!(!effective_mute(false, false, false, false));
     }
 
-    fn mailbox_owner() -> LoopbackOwner {
+    pub(super) fn mailbox_owner() -> LoopbackOwner {
         LoopbackOwner {
             shared: Arc::new(Shared {
                 stop: Arc::new(AtomicBool::new(false)),

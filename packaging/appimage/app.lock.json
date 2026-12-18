@@ -3,6 +3,23 @@
   "rust_version": "1.100.1",
   "target": "x86_64-unknown-linux-gnu",
   "media_lock_sha256": "3bb6062bfef448e31a39b3a627a5f638e07579750d1a6398e7a0f089a82283d9",
+  "pipewire_sdk": [
+    {
+      "archive": "libpipewire-0.3-0t64_1.0.5-1ubuntu3.3_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20260920T000000Z/pool/main/p/pipewire/libpipewire-0.3-0t64_1.0.5-1ubuntu3.3_amd64.deb",
+      "sha256": "225786f83ecb81075b820652038e20f38ae8f72a9787b766c4e0aa1bd7dfead8"
+    },
+    {
+      "archive": "libpipewire-0.3-dev_1.0.5-1ubuntu3.3_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20260920T000000Z/pool/main/p/pipewire/libpipewire-0.3-dev_1.0.5-1ubuntu3.3_amd64.deb",
+      "sha256": "1a0267989f02a8729cdb4df36d9acf3a5ac1a525200d428baffe8961ccb0e0ba"
+    },
+    {
+      "archive": "libspa-0.2-dev_1.0.5-1ubuntu3.3_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20260920T000000Z/pool/main/p/pipewire/libspa-0.2-dev_1.0.5-1ubuntu3.3_amd64.deb",
+      "sha256": "93a60e7656fb35c97a78159fd0556842c62c2d8b9aff096009f9a20c64c1f272"
+    }
+  ],
   "toolchain": {
     "rustc": {
       "url": "https://static.rust-lang.org/dist/rustc-1.100.1-x86_64-unknown-linux-gnu.tar.xz",

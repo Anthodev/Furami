@@ -15,3 +15,8 @@ pub mod session;
 pub mod loopback;
 #[doc(hidden)]
 pub mod output_catalog;
+
+// Exercise the helper's PCM core in library tests without linking PipeWire.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "pipewire/bridge.rs"]
+mod pipewire_bridge;

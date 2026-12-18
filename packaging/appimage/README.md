@@ -2,6 +2,10 @@
 
 Builds the x86_64 Furami AppImage with the GPUI/X11 frontend against the frozen Ubuntu 24.04 media provider. The host needs Python 3.11+, rootless Podman, binutils `readelf`, HTTPS access and free space for the locked inputs and build outputs. No host Qt, mpv or FFmpeg is used to compile the application.
 
+## Native audio
+
+The offline application build extracts the checksum-pinned Ubuntu PipeWire 1.0.5 SDK from `app.lock.json` into a separate build sysroot. The SDK packages are build inputs, not runtime payloads. Stage and audit require the executable `usr/bin/furami-pw-native` next to `furami`, and allow only this helper to depend on the host's `libpipewire-0.3.so.0` (PipeWire 1.x with matching SPA modules). A missing or incompatible library prevents native audio, not application startup. Select **Settings → Audio → Legacy audio (pw-loopback)** and relaunch to use the [host utilities](../media/README.md#host-audio-helpers-runtime-requirement-audio-enabled-only).
+
 ## Source-only reassembly of retained cold builds
 
 ```sh

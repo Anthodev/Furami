@@ -158,6 +158,9 @@ def registry(providers, owners, static, digest, *, payload_root, elf_paths):
                 identifiers += static_components
         elif label == 'app':
             identifiers = app_components
+            if path in ('usr/bin/furami-pw-native', 'usr/share/licenses/pipewire/copyright'):
+                identifiers = [*identifiers, add('pipewire-headers', 'MIT', 'usr/share/licenses/pipewire/copyright',
+                                                 role='build-headers', source_refs=app['pipewire_sdk'])]
         elif label == 'source-built-runtime':
             identifiers = runtime_components
         elif label == 'app-crate-source':

@@ -85,6 +85,14 @@ class MediaProgramAttributionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'media owner lacks component mapping'):
                 audit.media_evidence(self.media, owners)
 
+    def test_pipewire_host_abi_is_private_to_the_sibling(self):
+        helper = 'usr/bin/furami-pw-native'
+        lib = 'libpipewire-0.3.so.0'
+        audit.stage.verify_pipewire_linkage(helper, [lib])
+        for path, needed in [(helper, []), ('usr/bin/furami', [lib]), ('usr/lib/libmpv.so', [lib])]:
+            with self.assertRaisesRegex(ValueError, 'PipeWire'):
+                audit.stage.verify_pipewire_linkage(path, needed)
+
     def test_required_executables_include_staged_provider_program(self):
         root = self.media / 'AppDir'
         (root / 'usr/bin').mkdir(parents=True)
@@ -99,6 +107,11 @@ class MediaProgramAttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not executable by recipients: usr/bin/mpv'):
             audit.verify_executables(root, audit.REQUIRED_EXECUTABLES)
         program.chmod(0o755)
+        helper = root / 'usr/bin/furami-pw-native'
+        with self.assertRaisesRegex(ValueError, 'not executable by recipients: usr/bin/furami-pw-native'):
+            audit.verify_executables(root, audit.REQUIRED_EXECUTABLES)
+        helper.write_bytes(b'helper')
+        helper.chmod(0o755)
         audit.verify_executables(root, audit.REQUIRED_EXECUTABLES)
 
 

@@ -27,6 +27,8 @@ REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 RUST_VERSION = "1.100.1"
 RUST_TARGET = "x86_64-unknown-linux-gnu"
 MEDIA_BUILD_SPEC = importlib.util.spec_from_file_location("furami_app_media_build", STACK_LOCK.with_name("build.py"))
+if MEDIA_BUILD_SPEC is None or MEDIA_BUILD_SPEC.loader is None:
+    raise ImportError(f"cannot load media build spec: {STACK_LOCK.with_name('build.py')}")
 media_build = importlib.util.module_from_spec(MEDIA_BUILD_SPEC)
 MEDIA_BUILD_SPEC.loader.exec_module(media_build)
 source_patches = media_build.source_patches
@@ -285,7 +287,10 @@ def verified_rust_std_notices(directory, app_lock):
             member = tar.getmember(item["path"])
             if not member.isfile():
                 raise ValueError(f"Rust std notice member not a regular file: {item['path']}")
-            content = tar.extractfile(member).read()
+            extracted = tar.extractfile(member)
+            if extracted is None:
+                raise ValueError(f"Rust std notice member cannot be extracted: {item['path']}")
+            content = extracted.read()
             if hashlib.sha256(content).hexdigest() != item["sha256"]:
                 raise ValueError(f"Rust std notice hash mismatch: {item['path']}")
             verified.append((item, content))
@@ -539,7 +544,9 @@ def build_app(media, output, cache, rife_helper=None, apt_deb_cache=None):
     output.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     ca = stack["sources"]["ca_certificates"]
-    all_sources = [*sources.values(), ca, *crates]
+    # Build-only sysroot. Do not redistribute SDK binaries in the source offer.
+    sdk = app_lock["pipewire_sdk"]
+    all_sources = [*sources.values(), ca, *crates, *sdk]
     with ThreadPoolExecutor(max_workers=8) as executor:
         list(executor.map(lambda entry: obtain(entry, cache), all_sources))
     # Keep every pinned input available to staging and recipient source assembly.
@@ -571,6 +578,10 @@ def build_app(media, output, cache, rife_helper=None, apt_deb_cache=None):
     binary = output / "bin/furami"
     binary.parent.mkdir()
     shutil.copy2(first, binary)
+    helper = output / "bin/furami-pw-native"
+    shutil.copy2(first.with_name(helper.name), helper)
+    notice = output / "pipewire-copyright"
+    shutil.copy2(output / "first/pipewire-copyright", notice)
     evidence = output / "first/evidence"
     metadata = json.loads((evidence / "cargo-metadata.json").read_text())
     roles = dependency_roles(metadata)
@@ -612,7 +623,8 @@ def build_app(media, output, cache, rife_helper=None, apt_deb_cache=None):
                 "compilation": {"mode": "fresh",
                                 "input_receipt_sha256": sha256(receipt_path)},
                 "inputs": before, "toolchain": sources, "source_archives": [
-                    {"archive": entry["archive"], "sha256": entry["sha256"]} for entry in all_sources],
+                    {"archive": entry["archive"], "sha256": entry["sha256"]} for entry in all_sources if entry not in sdk],
+                "pipewire_sdk": sdk,
                 "crates": crate_inventory,
                 "binary": {"path": "bin/furami", "sha256": sha256(binary),
                            "needed": needed, "linked_archives": linked_archives,
@@ -622,7 +634,8 @@ def build_app(media, output, cache, rife_helper=None, apt_deb_cache=None):
                            "linker_args_evidence": "first/evidence/furami-link-args.txt",
                            "linker_map_evidence": "first/evidence/furami.link.map",
                            "elf": dynamic},
-                "artifacts": {"bin/furami": {"type": "file", "sha256": sha256(binary)}},
+                "artifacts": {p.relative_to(output).as_posix(): {"type": "file", "sha256": sha256(p)}
+                              for p in (binary, helper, notice)},
                 "builds": comparison,
                 "evidence": {p.relative_to(output).as_posix(): sha256(p) for p in sorted(output.glob("*/evidence/*")) if p.is_file()},
                 "known_gaps": ["Cargo graph names possible compiled code, not retained functions; linker map and DT_NEEDED provide actual linkage."],

@@ -64,6 +64,7 @@ pub(super) const AUDIO_CAPTURE_STATUS_ID: &str = "audioCaptureStatus";
 pub(super) const AUDIO_OUTPUT_ID: &str = "audioOutputSelector";
 pub(super) const AUDIO_OUTPUT_MUTE_ID: &str = "audioOutputMute";
 pub(super) const AUDIO_OUTPUT_STATUS_ID: &str = "audioOutputStatus";
+pub(super) const LEGACY_AUDIO_ID: &str = "audioLegacyAudio";
 
 const REFRESH_LABEL: &str = "Refresh catalogs";
 const FORMAT_UNAVAILABLE: &str = "Format unavailable";
@@ -72,6 +73,7 @@ const CAPTURE_NOTE: &str = "If the selected format becomes incompatible, it stay
 const RETAINED_PREFIX: &str = "Input retained when audio is disabled: ";
 const MISSING_INPUT_NOTE: &str = "No input selected: choose an input, then enable audio capture.";
 const MUTE_NOTE: &str = "Muting keeps the selected output route.";
+const LEGACY_AUDIO_NOTE: &str = "Off: native PipeWire. Restart Furami to apply.";
 
 /// The settings section this module renders. The parent owns navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +115,9 @@ enum Intent {
         revision: u64,
     },
     SetMuted(bool),
+    SetLegacyAudio {
+        enabled: bool,
+    },
 }
 
 /// Page state owned by the companion: fixed focus handles plus the per-row
@@ -128,6 +133,8 @@ pub(super) struct DeviceSettings {
     audio_output: FocusHandle,
     audio_mute: FocusHandle,
     audio_mute_bounds: PanelBounds,
+    audio_legacy: FocusHandle,
+    audio_legacy_bounds: PanelBounds,
     format_rows: RefCell<HashMap<String, FocusHandle>>,
     input_rows: RefCell<HashMap<String, FocusHandle>>,
     output_rows: RefCell<HashMap<String, FocusHandle>>,
@@ -149,6 +156,8 @@ impl DeviceSettings {
             audio_output: cx.focus_handle(),
             audio_mute: cx.focus_handle(),
             audio_mute_bounds: Rc::default(),
+            audio_legacy: cx.focus_handle(),
+            audio_legacy_bounds: Rc::default(),
             format_rows: RefCell::default(),
             input_rows: RefCell::default(),
             output_rows: RefCell::default(),
@@ -251,6 +260,20 @@ pub(super) fn decimal_token(value: &str) -> Option<u64> {
     } else {
         value.parse().ok()
     }
+}
+
+/// Projected `(checked, enabled)` for the global legacy-audio preference.
+/// Deliberately independent of the capture selection, its `audio_enabled`
+/// flag and any live helper/stream: the choice must stay reachable while
+/// capture audio is off or a helper is missing, so the backend can be
+/// changed before the next launch. Only a closing snapshot or the runtime's
+/// `None` projection (settings refused, or qualification) disables it.
+/// Native stays the default: `None` never renders as checked.
+fn legacy_audio_state(snapshot: &Snapshot, legacy_audio: Option<bool>) -> (bool, bool) {
+    (
+        legacy_audio.unwrap_or(false),
+        !snapshot.closing && legacy_audio.is_some(),
+    )
 }
 
 /// Editable gate: the selection can be edited and one is actually projected.
@@ -415,6 +438,23 @@ impl HostState {
             Intent::SetMuted(muted) => {
                 let _status = self.runtime.set_muted(*muted);
                 let update = self.runtime.poll();
+                self.consume(update);
+            }
+            Intent::SetLegacyAudio { enabled } => {
+                // Same persistent global preference and restart policy as
+                // the former Preferences entry: re-check the rendered
+                // closing/refusal gates, then hand off to the runtime,
+                // which owns persistence. Nothing switches live here.
+                if self
+                    .view
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.closing)
+                    || self.runtime.legacy_audio().is_none()
+                {
+                    return false;
+                }
+                let update = self.runtime.set_legacy_audio(*enabled);
                 self.consume(update);
             }
         }
@@ -601,6 +641,13 @@ pub(super) fn focus_targets(
                 settings.page_scroll(Page::Audio),
                 &settings.audio_mute_bounds,
             ));
+            if legacy_audio_state(snapshot, state.runtime.legacy_audio()).1 {
+                targets.push(FocusTarget::scroll_control(
+                    &settings.audio_legacy,
+                    settings.page_scroll(Page::Audio),
+                    &settings.audio_legacy_bounds,
+                ));
+            }
         }
     }
     targets
@@ -1045,6 +1092,40 @@ fn paint_audio(
     .debug_selector(|| AUDIO_OUTPUT_MUTE_ID.to_owned())
     .child(measure_panel(Rc::clone(&settings.audio_mute_bounds)));
 
+    // Global backend preference, moved here from Preferences: same
+    // persistent flag, same restart-to-apply policy, and enabled
+    // independently of capture-audio enablement and helper presence.
+    let (legacy_checked, legacy_enabled) =
+        legacy_audio_state(snapshot, state.runtime.legacy_audio());
+    let legacy_activate = legacy_enabled.then(|| {
+        intent_activation(
+            Rc::clone(host),
+            weak.clone(),
+            popup,
+            Rc::clone(&settings.open),
+            None,
+            Intent::SetLegacyAudio {
+                enabled: !legacy_checked,
+            },
+        )
+    });
+    let legacy_toggle = toggle(
+        LEGACY_AUDIO_ID,
+        "Legacy audio (pw-loopback)",
+        "Legacy audio (pw-loopback): off uses native PipeWire; restart Furami to apply",
+        legacy_checked,
+        legacy_enabled,
+        &settings.audio_legacy,
+        regions,
+        legacy_activate,
+    )
+    .debug_selector(|| LEGACY_AUDIO_ID.to_owned())
+    .child(measure_panel(Rc::clone(&settings.audio_legacy_bounds)));
+    let backend = leaf_card()
+        .child(leaf_caption("AUDIO BACKEND"))
+        .child(legacy_toggle)
+        .child(label(LEGACY_AUDIO_NOTE, LabelVariant::Note));
+
     let capture = leaf_card()
         .child(leaf_caption("CAPTURED AUDIO"))
         .child(capture_toggle)
@@ -1072,6 +1153,7 @@ fn paint_audio(
         .gap(px(brume::MENU_GROUP_GAP))
         .child(capture)
         .child(output)
+        .child(backend)
 }
 
 /// One dropdown option rendered from the frame that painted it.
@@ -1554,8 +1636,8 @@ fn svg_glyph(icon: brume::Icon, size: f32, tint: Rgba) -> impl IntoElement {
 mod tests {
     use super::{
         audio_status_lines, capture_editable, choice_display, decimal_token, format_state_text,
-        input_intent, missing_input_note, output_intent, output_status_lines, retained_input_note,
-        selected_format_key,
+        input_intent, legacy_audio_state, missing_input_note, output_intent, output_status_lines,
+        retained_input_note, selected_format_key,
     };
     use crate::ui::projection::{
         AudioInputRow, Catalog, Diagnostics, FormatRow, Live, Output, OutputRow, Selection,
@@ -1684,6 +1766,28 @@ mod tests {
         value.selection = Some(selection());
         value.can_edit_selection = false;
         assert!(!capture_editable(&value));
+    }
+
+    #[test]
+    fn legacy_audio_state_ignores_capture_audio_state_but_not_closing_or_refusal() {
+        // The fixture has capture audio disabled and no live stream: the
+        // global backend choice stays controllable (native is the default).
+        let value = snapshot();
+        assert_eq!(legacy_audio_state(&value, Some(false)), (false, true));
+        assert_eq!(legacy_audio_state(&value, Some(true)), (true, true));
+
+        // No projected selection (hence no editable capture) must not
+        // disable the persistent global preference either.
+        let mut unselected = snapshot();
+        unselected.selection = None;
+        unselected.can_edit_selection = false;
+        assert_eq!(legacy_audio_state(&unselected, Some(false)), (false, true));
+
+        let mut closing = snapshot();
+        closing.closing = true;
+        assert_eq!(legacy_audio_state(&closing, Some(true)), (true, false));
+        // `None` is the runtime's refused/qualification projection.
+        assert_eq!(legacy_audio_state(&value, None), (false, false));
     }
 
     #[test]

@@ -460,6 +460,7 @@ impl OwnerEndpoint {
         generation: Generation,
         prefix: String,
         config: SessionConfig,
+        audio_backend: super::loopback::AudioBackend,
     ) -> Result<Self, MediaError> {
         let requested = config.video.requested();
         let settings = crate::domain::state::DraftSettings {
@@ -512,6 +513,7 @@ impl OwnerEndpoint {
                         config.watch,
                         config.output,
                     )
+                    .with_audio_backend(audio_backend)
                     .with_treatments(config.treatment_key, config.treatments)
                     .with_frame_generation(config.frame_generation),
                     surface,

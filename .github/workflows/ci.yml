@@ -37,6 +37,7 @@ jobs:
             lld \
             libgl1-mesa-dev \
             libx11-dev \
+            libpipewire-0.3-dev \
             libpulse0 \
             libxcb1-dev \
             libxcb-shape0-dev \
@@ -68,6 +69,13 @@ jobs:
 
       - name: Build
         run: cargo build --locked
+
+      - name: Check isolated PipeWire linkage
+        run: |
+          readelf -d target/debug/furami > "$RUNNER_TEMP/furami.dynamic"
+          readelf -d target/debug/furami-pw-native > "$RUNNER_TEMP/helper.dynamic"
+          grep -F 'libpipewire-0.3.so.0' "$RUNNER_TEMP/helper.dynamic"
+          if grep -F libpipewire "$RUNNER_TEMP/furami.dynamic"; then exit 1; fi
 
       - name: Test
         # Run the RIFE installer tests, but leave frame-generation tests manual.

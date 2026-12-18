@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Features
+
+- feat(audio): make the native PipeWire bridge the default audio backend. Audio now uses the bundled native PipeWire helper by default, avoiding a backend switch when capture opens. The persistent Legacy audio (pw-loopback) option in Settings → Audio keeps the previous transport available; restart Furami to apply it.
+
 ## [2.6.0] - 2026-12-18
 
 ### Features

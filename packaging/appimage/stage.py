@@ -23,9 +23,13 @@ ALPINE_SOURCE_LOCK = REPO / "packaging/appimage-runtime/alpine-source.lock.json"
 TOOL_URL = "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
 TOOL_SHA256 = "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
 PATCH_SPEC = importlib.util.spec_from_file_location("furami_stage_media_patches", STACK_LOCK.with_name("source-patches.py"))
+if PATCH_SPEC is None or PATCH_SPEC.loader is None:
+    raise ImportError(f"cannot load media patch spec: {STACK_LOCK.with_name('source-patches.py')}")
 source_patches = importlib.util.module_from_spec(PATCH_SPEC)
 PATCH_SPEC.loader.exec_module(source_patches)
 APP_BUILD_SPEC = importlib.util.spec_from_file_location("furami_stage_app_build", HERE / "build-app.py")
+if APP_BUILD_SPEC is None or APP_BUILD_SPEC.loader is None:
+    raise ImportError(f"cannot load app build spec: {HERE / 'build-app.py'}")
 app_build = importlib.util.module_from_spec(APP_BUILD_SPEC)
 APP_BUILD_SPEC.loader.exec_module(app_build)
 # The only non-prefix absolute loader path observed in 84 staged ELF objects.
@@ -49,6 +53,15 @@ HOST_LIBS = frozenset({
     "libGLdispatch.so.0", "libOpenGL.so.0", "libvulkan.so.1",
     "libdrm.so.2", "libgbm.so.1",
 })
+PW_HELPER = "usr/bin/furami-pw-native"
+PW_LIBRARY = "libpipewire-0.3.so.0"
+
+
+def verify_pipewire_linkage(relative, needed):
+    if (relative == PW_HELPER) != (PW_LIBRARY in needed):
+        raise ValueError(f"unexpected PipeWire linkage: {relative}")
+
+
 NEEDED = re.compile(r"\(NEEDED\).*?\[([^]]+)\]")
 PATH_TAG = re.compile(r"\((RUNPATH|RPATH)\).*?\[([^]]*)\]")
 SONAME = re.compile(r"\(SONAME\).*?\[([^]]*)\]")
@@ -249,6 +262,13 @@ def check_inputs(media_root, app_root, runtime_root):
     if binary.get("path") != "bin/furami" or binary.get("sha256") != digest(app_root / "bin/furami"):
         raise ValueError("application executable checksum differs from build manifest")
     verify_artifacts(app_root, app["artifacts"])
+    for relative in ("bin/furami-pw-native", "pipewire-copyright"):
+        artifact = app_root / relative
+        if (relative not in app["artifacts"] or artifact.is_symlink()
+                or digest(artifact) != digest(app_root / "first" / relative)):
+            raise ValueError(f"unverified PipeWire artifact: {relative}")
+    if (app_root / "bin/furami-pw-native").read_bytes()[:4] != b"\x7fELF":
+        raise ValueError("invalid PipeWire helper")
     artifact = runtime.get("artifact", {})
     if artifact.get("path") != "runtime-x86_64" or artifact.get("sha256") != digest(runtime_root / "runtime-x86_64") or artifact.get("elf_machine") != "EM_X86_64" or not artifact.get("static"):
         raise ValueError("source-built runtime manifest/integrity/architecture invalid")
@@ -337,6 +357,7 @@ def stage_media_programs(prefix, manifest, appdir, owners):
 def stage_elf_roots(prefix, manifest, app_root, appdir, owners):
     """Seed exactly the same loader roots for observation and release."""
     copy_component(app_root, "bin/furami", appdir, "usr/bin/furami", owners, "app")
+    copy_component(app_root, "bin/furami-pw-native", appdir, PW_HELPER, owners, "app")
     for pattern in ("libmpv.so*", "libplacebo.so*", "libav*.so*", "libsw*.so*"):
         matches = sorted((prefix / "lib").glob(pattern))
         if not matches:
@@ -470,13 +491,19 @@ def stage_libraries(prefix, manifest, appdir, owners, base_origin):
                                             "after": replacement, "before_sha256": owners[rel]["source_sha256"],
                                             "after_sha256": digest(target)})
             shipped = elf_metadata(target)
+            if shipped is None:
+                raise ValueError(f"ELF metadata unavailable after RPATH relocation: {rel}")
             if shipped["needed"] != metadata["needed"]:
                 raise ValueError(f"ELF dependency names changed during RPATH relocation: {rel}")
             for _, search in shipped["paths"]:
                 if any(segment.startswith("/") for segment in search.split(":")):
                     raise ValueError(f"absolute build RPATH survived relocation: {rel}: {search}")
             elf[rel] = {"before": metadata, "after": shipped}
+            verify_pipewire_linkage(rel, metadata["needed"])
             for needed in metadata["needed"]:
+                if needed == PW_LIBRARY:
+                    host[needed] = {"requester": rel, "reason": "host PipeWire >= 1.0 and matching SPA modules"}
+                    continue
                 nested = pulse_common_path(needed, rel, owners[rel]["owner"], metadata["paths"])
                 dest = nested[0] if nested else "usr/lib/" + needed
                 if (appdir / dest).exists():
@@ -602,7 +629,10 @@ def crate_notice_inventory(app_root, app_manifest):
                     raise ValueError(f"crate notice member must be unique and regular: {member.name}")
                 present.add(relative)
                 if is_notice:
-                    with archive.extractfile(member) as stream:
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        raise ValueError(f"crate notice member cannot be extracted: {member.name}")
+                    with extracted as stream:
                         add(relative, stream.read(), f"{archive_rel}:{member.name}", crate_member=relative)
         if declared is not None and declared not in present:
             raise ValueError(f"declared crate license missing/unsafe: {slug}: {declared}")
@@ -702,8 +732,11 @@ def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
             member = sources.getmember(source["path"] + "/" + archive["source_path"] + "/Cargo.toml")
             if not member.isfile():
                 raise ValueError(f"Rust std crate source missing: {archive['source_path']}")
+            member_stream = sources.extractfile(member)
+            if member_stream is None:
+                raise ValueError(f"Rust std crate source cannot be extracted: {archive['source_path']}")
             declared, expression = app_build.rust_std_crate_license(
-                archive["name"], archive["source_path"], sources.extractfile(member).read(), app_lock)
+                archive["name"], archive["source_path"], member_stream.read(), app_lock)
             if archive.get("declared_license", archive["license_expression"]) != declared:
                 raise ValueError(f"Rust std crate license differs from source: {archive['source_path']}")
             if archive["license_expression"] != expression:
@@ -716,7 +749,10 @@ def rust_std_notices(app_root, app_manifest, appdir, owners, *, app_lock=None):
                             or "/" in notice.name[len(directory):]
                             or not notice.name[len(directory):].upper().startswith(("LICENSE", "COPYING", "NOTICE"))):
                         continue
-                    content = sources.extractfile(notice).read()
+                    notice_stream = sources.extractfile(notice)
+                    if notice_stream is None:
+                        raise ValueError(f"Rust std vendored notice cannot be extracted: {notice.name}")
+                    content = notice_stream.read()
                     destination = f"{notice_dir}/vendor/{archive['name']}/{notice.name[len(directory):]}"
                     target = appdir / destination
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -765,9 +801,13 @@ def verify_runtime_linked_sources(runtime_root, manifest, lock, *, linked_source
     # validators without invoking downloads, authentication, or a provider build.
     spec = importlib.util.spec_from_file_location(
         "furami_staged_runtime_sources", REPO / "packaging/appimage-runtime/build.py")
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load runtime recipe spec: "
+                          f"{REPO / 'packaging/appimage-runtime/build.py'}")
     recipe = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(recipe)
-    recipe.SOURCE_LOCK_FILE = ALPINE_SOURCE_LOCK
+    # The recipe is loaded dynamically; inject the reviewed lock path directly.
+    recipe.__dict__["SOURCE_LOCK_FILE"] = ALPINE_SOURCE_LOCK
     for name in recipe.RELINK_RECIPE_FILES:
         canonical = ALPINE_SOURCE_LOCK if name == ALPINE_SOURCE_LOCK.name else recipe.HERE / name
         if canonical.is_symlink() or not canonical.is_file() or relink.get("relink/" + name) != digest(canonical):
@@ -936,7 +976,10 @@ def internal(media_root, app_root, runtime_root, out, version, linked_source_roo
                     relative = f"usr/share/licenses/media/{name}/{parts[-1]}"
                     target = appdir / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(tar.extractfile(member).read())
+                    notice_stream = tar.extractfile(member)
+                    if notice_stream is None:
+                        raise ValueError(f"core source notice cannot be extracted: {member.name}")
+                    target.write_bytes(notice_stream.read())
                     owners[relative] = {"owner": "checked-source-notice",
                                         "source": source["archive"] + ":" + member.name,
                                         "source_sha256": digest(target)}
@@ -944,6 +987,7 @@ def internal(media_root, app_root, runtime_root, out, version, linked_source_roo
         if not count:
             raise ValueError(f"core source archive lacks upstream notices: {name}")
     stage_source_patches(media_root, media, appdir, owners)
+    copy_component(app_root, "pipewire-copyright", appdir, "usr/share/licenses/pipewire/copyright", owners, "app")
     for src, dest in ((HERE / "AppRun", "AppRun"), (HERE / "furami.desktop", "usr/share/applications/furami.desktop"),
                       (REPO / "assets/logo.svg", "usr/share/icons/hicolor/scalable/apps/furami.svg"),
                       (REPO / "assets/logo.png", "usr/share/icons/hicolor/1024x1024/apps/furami.png"),
@@ -980,7 +1024,10 @@ def internal(media_root, app_root, runtime_root, out, version, linked_source_roo
     if runtime_manifest.get("lock_sha256") != digest(REPO / "packaging/appimage-runtime/runtime.lock.json"):
         raise ValueError("runtime does not match pinned source/runtime lock")
     runtime_file = runtime_root / "runtime-x86_64"
-    if elf_metadata(runtime_file)["needed"] or "INTERP" in run(["readelf", "-l", "--", runtime_file]):
+    runtime_metadata = elf_metadata(runtime_file)
+    if runtime_metadata is None:
+        raise ValueError("runtime must be static x86_64 ELF without interpreter")
+    if runtime_metadata["needed"] or "INTERP" in run(["readelf", "-l", "--", runtime_file]):
         raise ValueError("runtime must be static x86_64 ELF without interpreter")
     runtime_materials = copy_runtime_materials(
         runtime_root, runtime_manifest, appdir, owners,
@@ -1111,6 +1158,7 @@ def main():
     cache = args.tool_cache.resolve()
     release_mounts = []
     cache_exclusions = [media, app, runtime, out, cache]
+    linked_sources = None
     if not args.capture_ubuntu_only:
         runtime_manifest = json.loads((runtime / "manifest.json").read_text())
         runtime_lock = json.loads((REPO / "packaging/appimage-runtime/runtime.lock.json").read_text())
@@ -1123,6 +1171,8 @@ def main():
         apt_cache = app_build.media_build.prepare_apt_deb_cache(args.apt_deb_cache, *cache_exclusions)
         release_mounts += ["--volume", f"{apt_cache}:/apt-deb-cache"]
     if not args.capture_ubuntu_only:
+        if linked_sources is None:
+            raise ValueError("runtime linked source path unavailable")
         tool = cached_download(cache, "appimagetool-1.9.1-x86_64.AppImage", TOOL_URL, TOOL_SHA256)
         tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
         release_mounts += ["--volume", f"{linked_sources}:/runtime-linked-sources:ro",

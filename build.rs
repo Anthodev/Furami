@@ -15,7 +15,68 @@ fn tool_output(command: &mut Command, name: &str) -> String {
         .to_owned()
 }
 
+fn build_native_helper() {
+    assert_eq!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux"));
+    assert_eq!(
+        std::env::var_os("HOST"),
+        std::env::var_os("TARGET"),
+        "the PipeWire helper requires a native Linux build"
+    );
+    const SOURCE: &str = "src/media/pipewire/native_stream.c";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    for key in [
+        "FURAMI_PW_SYSROOT",
+        "PKG_CONFIG_PATH",
+        "PKG_CONFIG_LIBDIR",
+        "PKG_CONFIG_SYSROOT_DIR",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let pkg = |flag: &str| {
+        let mut command = Command::new("pkg-config");
+        if let Some(root) = std::env::var_os("FURAMI_PW_SYSROOT") {
+            command
+                .env("PKG_CONFIG_SYSROOT_DIR", &root)
+                .env(
+                    "PKG_CONFIG_LIBDIR",
+                    Path::new(&root).join("usr/lib/x86_64-linux-gnu/pkgconfig"),
+                )
+                .env_remove("PKG_CONFIG_PATH");
+        }
+        let flags = tool_output(
+            command.args([flag, "libpipewire-0.3 >= 1.0"]),
+            "native PipeWire SDK",
+        );
+        assert!(
+            !flags.contains(['\\', '\'', '"']),
+            "escaped pkg-config flags unsupported"
+        );
+        flags
+    };
+    let object = PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("native_stream.o");
+    tool_output(
+        Command::new("cc")
+            .args(["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fPIC"])
+            .args(["-ffunction-sections", "-fdata-sections"])
+            .args(pkg("--cflags").split_ascii_whitespace())
+            .args(["-c", SOURCE, "-o"])
+            .arg(&object),
+        "native PipeWire shim",
+    );
+    // Package-wide rustc-link-lib would also affect the application library.
+    let link = |arg: &str| println!("cargo:rustc-link-arg-bin=furami-pw-native={arg}");
+    link(object.to_str().expect("non-UTF-8 build path"));
+    for flag in pkg("--libs-only-L").split_ascii_whitespace() {
+        link(flag);
+    }
+    link("-lpipewire-0.3");
+}
+
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(audible_owner)");
+    println!("cargo:rustc-check-cfg=cfg(silent_owner)");
+    println!("cargo:rustc-cfg=audible_owner");
+    build_native_helper();
     println!("cargo:rerun-if-env-changed=FURAMI_MEDIA_PREFIX");
     println!("cargo:rerun-if-changed=packaging/media/stack.lock.json");
 

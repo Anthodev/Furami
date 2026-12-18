@@ -808,6 +808,7 @@ pub(crate) struct MpvBackend {
     frame_generation: Option<FrameGenerationPlan>,
     rife_live_trace: Option<RifeLiveTrace>,
     audio: AudioSelection,
+    audio_backend: super::loopback::AudioBackend,
     gain: PlaybackGain,
     output: OutputPlan,
     audio_status: AudioAvailability,
@@ -923,6 +924,7 @@ impl MpvBackend {
             frame_generation: None,
             rife_live_trace: None,
             audio,
+            audio_backend: Default::default(),
             gain,
             audio_status: if audio_enabled {
                 AudioAvailability::Silent {
@@ -984,6 +986,11 @@ impl MpvBackend {
             frame_generation_commands: None,
         }
     }
+    pub(crate) fn with_audio_backend(mut self, backend: super::loopback::AudioBackend) -> Self {
+        self.audio_backend = backend;
+        self
+    }
+
     pub(crate) fn with_treatments(
         mut self,
         key: TreatmentAttemptKey,
@@ -1350,6 +1357,7 @@ impl MpvBackend {
         let generation = super::controller::Generation::new(self.generation)
             .ok_or_else(|| MediaError::new("audio_admission", "session generation absent"))?;
         let open = LoopbackOpen {
+            backend: self.audio_backend,
             generation,
             attempt: AttemptId::new(self.generation).expect("valid generation"),
             epoch,

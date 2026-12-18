@@ -49,7 +49,7 @@ use super::{
     capture_context::capture_incident,
     chrome::Popup,
     companion_view::{CompanionView, PanelBounds, measure_panel},
-    controls::{Activate, Activation, HitRegions, rate_fps},
+    controls::{self, Activate, Activation, HitRegions, rate_fps},
     frame_generation,
     text_field::TextField,
 };
@@ -219,7 +219,13 @@ fn frame_generation_icon(checked: bool, enabled: bool) -> (&'static str, bool) {
 pub(super) struct FocusTarget {
     pub(super) handle: FocusHandle,
     outer: Option<(ScrollHandle, usize)>,
-    inner: Option<(ScrollHandle, usize)>,
+    reveal: Option<FocusReveal>,
+}
+
+#[derive(Clone, Debug)]
+enum FocusReveal {
+    Item(ScrollHandle, usize),
+    Control(ScrollHandle, PanelBounds),
 }
 
 impl FocusTarget {
@@ -227,27 +233,59 @@ impl FocusTarget {
         Self {
             handle: handle.clone(),
             outer: None,
-            inner: None,
+            reveal: None,
         }
     }
 
     pub(super) fn scroll_item(handle: &FocusHandle, scroll: &ScrollHandle, index: usize) -> Self {
         Self {
-            inner: Some((scroll.clone(), index)),
+            reveal: Some(FocusReveal::Item(scroll.clone(), index)),
             ..Self::plain(handle)
         }
     }
 
-    pub(super) fn within(mut self, scroll: &ScrollHandle, index: usize) -> Self {
+    fn within(mut self, scroll: &ScrollHandle, index: usize) -> Self {
         self.outer = Some((scroll.clone(), index));
         self
+    }
+
+    pub(super) fn scroll_control(
+        handle: &FocusHandle,
+        scroll: &ScrollHandle,
+        bounds: &PanelBounds,
+    ) -> Self {
+        Self {
+            reveal: Some(FocusReveal::Control(scroll.clone(), Rc::clone(bounds))),
+            ..Self::plain(handle)
+        }
     }
 }
 
 /// Nudge the owning scroll view so the focused target is fully visible.
 pub(super) fn apply_reveal(target: &FocusTarget) {
-    for (scroll, index) in [&target.outer, &target.inner].into_iter().flatten() {
+    if let Some((scroll, index)) = &target.outer {
         scroll.scroll_to_item(*index);
+    }
+    match &target.reveal {
+        Some(FocusReveal::Item(scroll, index)) => scroll.scroll_to_item(*index),
+        Some(FocusReveal::Control(scroll, bounds)) => {
+            if let Some(bounds) = bounds.get() {
+                let viewport = scroll.bounds();
+                // The measurement canvas is inside the control's border.
+                let top = viewport.top() + px(2.);
+                let bottom = viewport.bottom() - px(2.);
+                let delta = if bounds.top() < top {
+                    top - bounds.top()
+                } else {
+                    (bottom - bounds.bottom()).min(px(0.))
+                };
+                if delta != px(0.) {
+                    let offset = scroll.offset();
+                    scroll.set_offset(point(offset.x, offset.y + delta));
+                }
+            }
+        }
+        None => {}
     }
 }
 
@@ -876,7 +914,8 @@ impl ModeEditor {
                 .child(label(title, LabelVariant::Secondary, enabled))
                 .child(entity.clone())
         };
-        div()
+        controls::status_card()
+            .bg(brume::MANTLE)
             .id("mode-editor-group")
             .tab_stop(false)
             .track_focus(&editor.group)
@@ -1013,21 +1052,16 @@ fn popup_targets(
             1 + usize::from(!snapshot.catalog.error.is_empty())
         }
     };
-    let row_target = |key: &str, index| FocusTarget {
-        handle: row_handle(top, key, cx),
-        outer: Some((top.panel_scroll.clone(), list_index)),
-        inner: Some((top.list_scroll.clone(), index)),
+    let row_target = |key: &str, index| {
+        FocusTarget::scroll_item(&row_handle(top, key, cx), &top.list_scroll, index)
+            .within(&top.panel_scroll, list_index)
     };
     match kind {
         SelectorKind::Source => {
             // The refresh button is enabled only while the catalog is not
             // busy and the application is not closing.
             if !snapshot.catalog.busy && !snapshot.closing {
-                targets.push(FocusTarget {
-                    handle: top.refresh.clone(),
-                    outer: Some((top.panel_scroll.clone(), 0)),
-                    inner: None,
-                });
+                targets.push(FocusTarget::scroll_item(&top.refresh, &top.panel_scroll, 0));
             }
             for (index, row) in snapshot.catalog.source_rows.iter().enumerate() {
                 if snapshot.can_edit_selection && row.eligible {
@@ -1069,14 +1103,11 @@ fn popup_targets(
             _ => true,
         };
         for field in std::iter::once(&editor.first).chain(editor.second.iter()) {
-            targets.push(FocusTarget {
-                handle: field.read(cx).handle(),
-                outer: Some((
-                    top.panel_scroll.clone(),
-                    list_index + usize::from(!rows_empty) + 1,
-                )),
-                inner: None,
-            });
+            targets.push(FocusTarget::scroll_item(
+                &field.read(cx).handle(),
+                &top.panel_scroll,
+                list_index + usize::from(!rows_empty) + 1,
+            ));
         }
     }
     targets
@@ -1159,9 +1190,9 @@ pub(super) fn paint(
         .items_stretch()
         .overflow_hidden()
         .rounded(px(brume::RADIUS_RIBBON))
-        .bg(brume::SURFACE)
+        .bg(brume::panel_background())
         .border_1()
-        .border_color(brume::DIVIDER);
+        .border_color(brume::SEPARATOR);
 
     let mut hint_element = None;
     for (index, (control, value)) in RibbonControl::ALL.into_iter().zip(values).enumerate() {
@@ -1418,9 +1449,9 @@ fn paint_popup(
         .w(bounds.size.width)
         .max_h(bounds.size.height)
         .rounded(px(brume::RADIUS_SURFACE))
-        .bg(brume::MENU_SURFACE)
+        .bg(brume::panel_background())
         .border_1()
-        .border_color(brume::DIVIDER)
+        .border_color(brume::SEPARATOR)
         .role(Role::Group)
         .aria_label(kind.title())
         .tab_stop(false)
@@ -1479,9 +1510,11 @@ fn paint_selector(
                     )),
             );
             if !snapshot.catalog.error.is_empty() {
-                panel = panel.child(
-                    label(snapshot.catalog.error.clone(), LabelVariant::Error, true).w_full(),
-                );
+                panel = panel.child(controls::status_card().child(label(
+                    snapshot.catalog.error.clone(),
+                    LabelVariant::Error,
+                    true,
+                )));
             }
             if !snapshot.catalog.capability_reason.is_empty() {
                 panel = panel.child(
@@ -1519,15 +1552,11 @@ fn paint_selector(
                 })
                 .collect();
             if rows.is_empty() {
-                panel = panel.child(label(
-                    if snapshot.catalog.busy {
-                        "Discovering sources…".to_owned()
-                    } else {
-                        "No source reported by the catalog yet.".to_owned()
-                    },
-                    LabelVariant::Note,
-                    true,
-                ));
+                panel = panel.child(controls::status_note(if snapshot.catalog.busy {
+                    "Discovering sources…"
+                } else {
+                    "No source reported by the catalog yet."
+                }));
             } else {
                 let painted = paint_rows(top, host, rows, kind, popup, snapshot, cx);
                 panel = panel.child(list_surface(top, painted));
@@ -1556,7 +1585,11 @@ fn paint_selector(
                     selected: row.key == snapshot.output.selected_key,
                 })
                 .collect();
-            if !rows.is_empty() {
+            if rows.is_empty() {
+                if snapshot.output.status.is_empty() {
+                    panel = panel.child(controls::status_note("No audio output is listed yet."));
+                }
+            } else {
                 let painted = paint_rows(top, host, rows, kind, popup, snapshot, cx);
                 panel = panel.child(list_surface(top, painted));
             }
@@ -1582,9 +1615,11 @@ fn paint_selector(
             let size_mode = kind == SelectorKind::Size;
             panel = panel.child(title().w_full());
             if !snapshot.catalog.error.is_empty() {
-                panel = panel.child(
-                    label(snapshot.catalog.error.clone(), LabelVariant::Error, true).w_full(),
-                );
+                panel = panel.child(controls::status_card().child(label(
+                    snapshot.catalog.error.clone(),
+                    LabelVariant::Error,
+                    true,
+                )));
             }
             let editable = snapshot.can_edit_selection && snapshot.selection.is_some();
             let rows: Vec<RowModel> = if size_mode {
@@ -1655,17 +1690,13 @@ fn paint_selector(
             };
             if rows.is_empty() {
                 if range_texts.is_empty() {
-                    panel = panel.child(label(
-                        if snapshot.catalog.busy {
-                            "Reading formats…".to_owned()
-                        } else if snapshot.catalog.capability_reason.is_empty() {
-                            "No mode reported for the selected node.".to_owned()
-                        } else {
-                            snapshot.catalog.capability_reason.clone()
-                        },
-                        LabelVariant::Note,
-                        true,
-                    ));
+                    panel = panel.child(controls::status_note(if snapshot.catalog.busy {
+                        "Reading formats…"
+                    } else if snapshot.catalog.capability_reason.is_empty() {
+                        "No mode reported for the selected node."
+                    } else {
+                        snapshot.catalog.capability_reason.as_str()
+                    }));
                 }
             } else {
                 let painted = paint_rows(top, host, rows, kind, popup, snapshot, cx);
@@ -1673,7 +1704,7 @@ fn paint_selector(
             }
             if !range_texts.is_empty() {
                 panel = panel.child(
-                    div()
+                    controls::status_card()
                         .w_full()
                         .flex()
                         .flex_col()
@@ -1918,7 +1949,7 @@ fn output_status_label(snapshot: &Snapshot) -> Div {
             snapshot.output.effective_label
         ));
     }
-    let mut block = div().w_full().flex().flex_col();
+    let mut block = controls::status_card().w_full().flex().flex_col();
     for line in lines {
         block = block.child(label(line, LabelVariant::Note, true).w_full());
     }
@@ -1952,7 +1983,7 @@ fn choice_row(
     } else if selected {
         brume::ACCENT
     } else {
-        brume::DIVIDER
+        brume::UNSELECTED_CHOICE_RING
     };
     let mut accessible = caption.to_string();
     if let Some(detail) = &detail
@@ -2007,6 +2038,8 @@ fn choice_row(
         .py(px(brume::GAP_SMALL))
         .px(px(brume::GAP))
         .rounded(px(brume::RADIUS_CONTROL))
+        .border_1()
+        .border_color(brume::choice_outline(selected))
         .role(Role::RadioButton)
         .aria_label(accessible)
         .aria_toggled(if selected {
@@ -2028,7 +2061,7 @@ fn choice_row(
                 .border_1()
                 .border_color(indicator_color)
                 .when(selected, |indicator| {
-                    indicator.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(brume::ACCENT))
+                    indicator.child(div().size(px(8.)).rounded_full().bg(indicator_color))
                 }),
         )
         .child(lines);

@@ -339,8 +339,8 @@ pub(super) fn paint(
                     .p(px(brume::EDGE))
                     .rounded(px(brume::RADIUS_SURFACE))
                     .border_1()
-                    .border_color(brume::DIVIDER)
-                    .bg(brume::MENU_SURFACE)
+                    .border_color(brume::SEPARATOR)
+                    .bg(brume::panel_background())
                     .children(recovery),
                 "capture-context-recovery",
             ))
@@ -463,7 +463,7 @@ fn reconnect_button(
         .px(px(brume::EDGE))
         .rounded(px(brume::RADIUS_CONTROL))
         .border_1()
-        .border_color(gpui::transparent_black())
+        .border_color(brume::DIVIDER)
         .bg(if enabled {
             brume::CONTROL
         } else {

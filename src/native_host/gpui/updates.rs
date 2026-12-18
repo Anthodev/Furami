@@ -326,7 +326,7 @@ pub(super) fn paint_notice(
         .rounded(px(brume::RADIUS_SURFACE))
         .border_1()
         .border_color(brume::SEPARATOR)
-        .bg(brume::MENU_SURFACE)
+        .bg(brume::panel_background())
         .text_color(brume::FOREGROUND)
         .child(
             div()

@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     #[test]
-    fn gpui_host_companion_full_input_is_reserved_for_modal_backdrop() {
+    fn gpui_host_companion_full_input_is_only_installed_when_requested() {
         let mut output = Vec::new();
         hit_rectangles(&mut output, (40, 30), 1.0, &[], false).unwrap();
         assert!(output.is_empty());

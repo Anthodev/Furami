@@ -20,8 +20,8 @@
 //!   mute. Mute never changes the selected route.
 //!
 //! The dropdowns are page-local disclosures, not new native windows: the
-//! opened list is bounded to its owner tool, so it grows inside the settings
-//! body and the companion keeps its one overlay surface.
+//! opened list is painted above the settings body inside the companion, not in
+//! the page layout.
 //!
 //! Host integration surface: [`paint`] renders one page body, [`focus_targets`]
 //! feeds the popup Tab chain (including the opened list's enabled rows), and
@@ -35,8 +35,8 @@ use std::{
 };
 
 use gpui::{
-    AccessibleAction, App, ClickEvent, Context, Div, FocusHandle, Hsla, Rgba, Role, SharedString,
-    Stateful, Toggled, TransformationMatrix, WeakEntity, canvas, div, prelude::*, px,
+    AccessibleAction, App, ClickEvent, Context, Div, FocusHandle, Hsla, Rgba, Role, ScrollHandle,
+    SharedString, Stateful, Toggled, TransformationMatrix, WeakEntity, canvas, div, prelude::*, px,
 };
 
 use crate::ui::projection::{Live, Output, Selection, Snapshot};
@@ -44,8 +44,9 @@ use crate::ui::projection::{Live, Output, Selection, Snapshot};
 use super::{
     HostState, brume,
     chrome::Popup,
-    companion_view::CompanionView,
+    companion_view::{CompanionView, PanelBounds, measure_panel},
     controls::{self, Activate, Activation, HitRegions},
+    settings_menu::{choice_overlay::ChoiceOverlay, leaf_caption, leaf_card},
     top_chrome::FocusTarget,
 };
 
@@ -67,10 +68,10 @@ pub(super) const AUDIO_OUTPUT_STATUS_ID: &str = "audioOutputStatus";
 const REFRESH_LABEL: &str = "Refresh catalogs";
 const FORMAT_UNAVAILABLE: &str = "Format unavailable";
 const INPUT_EMPTY: &str = "No input";
-const CAPTURE_NOTE: &str = "A previously selected mode that became incompatible stays listed as unavailable until an explicit choice.";
+const CAPTURE_NOTE: &str = "If the selected format becomes incompatible, it stays listed as unavailable until you choose another.";
 const RETAINED_PREFIX: &str = "Input retained when audio is disabled: ";
 const MISSING_INPUT_NOTE: &str = "No input selected: choose an input, then enable audio capture.";
-const MUTE_NOTE: &str = "Mute does not replace the selected route; the output stays selected.";
+const MUTE_NOTE: &str = "Muting keeps the selected output route.";
 
 /// The settings section this module renders. The parent owns navigation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,9 +127,14 @@ pub(super) struct DeviceSettings {
     audio_refresh: FocusHandle,
     audio_output: FocusHandle,
     audio_mute: FocusHandle,
+    audio_mute_bounds: PanelBounds,
     format_rows: RefCell<HashMap<String, FocusHandle>>,
     input_rows: RefCell<HashMap<String, FocusHandle>>,
     output_rows: RefCell<HashMap<String, FocusHandle>>,
+    capture_scroll: ScrollHandle,
+    audio_scroll: ScrollHandle,
+    trigger_bounds: [PanelBounds; 3],
+    list_scrolls: [ScrollHandle; 3],
 }
 
 impl DeviceSettings {
@@ -142,9 +148,14 @@ impl DeviceSettings {
             audio_refresh: cx.focus_handle(),
             audio_output: cx.focus_handle(),
             audio_mute: cx.focus_handle(),
+            audio_mute_bounds: Rc::default(),
             format_rows: RefCell::default(),
             input_rows: RefCell::default(),
             output_rows: RefCell::default(),
+            capture_scroll: ScrollHandle::new(),
+            audio_scroll: ScrollHandle::new(),
+            trigger_bounds: std::array::from_fn(|_| Rc::default()),
+            list_scrolls: std::array::from_fn(|_| ScrollHandle::new()),
         }
     }
 
@@ -165,6 +176,59 @@ impl DeviceSettings {
 
     fn is_open(&self, choice: Choice) -> bool {
         self.open.get() == Some(choice)
+    }
+
+    fn collapse_when_unplaced(&self) -> impl FnOnce() + use<> {
+        let open = Rc::clone(&self.open);
+        move || open.set(None)
+    }
+
+    fn list_scroll(&self, choice: Choice) -> &ScrollHandle {
+        &self.list_scrolls[choice as usize]
+    }
+
+    fn rows(&self, choice: Choice) -> &RefCell<HashMap<String, FocusHandle>> {
+        match choice {
+            Choice::CaptureFormat => &self.format_rows,
+            Choice::AudioInput => &self.input_rows,
+            Choice::AudioOutput => &self.output_rows,
+        }
+    }
+
+    fn row_target(&self, choice: Choice, key: &str, index: usize, cx: &App) -> FocusTarget {
+        FocusTarget::scroll_item(
+            &Self::handle_row(self.rows(choice), key, cx),
+            self.list_scroll(choice),
+            index,
+        )
+    }
+
+    pub(super) fn page_scroll(&self, page: Page) -> &ScrollHandle {
+        match page {
+            Page::Capture => &self.capture_scroll,
+            Page::Audio => &self.audio_scroll,
+        }
+    }
+
+    fn trigger_target(&self, choice: Choice) -> FocusTarget {
+        let (handle, page) = match choice {
+            Choice::CaptureFormat => (&self.capture_format, Page::Capture),
+            Choice::AudioInput => (&self.audio_input, Page::Audio),
+            Choice::AudioOutput => (&self.audio_output, Page::Audio),
+        };
+        FocusTarget::scroll_control(
+            handle,
+            self.page_scroll(page),
+            &self.trigger_bounds[choice as usize],
+        )
+    }
+
+    fn measure_trigger(&self, choice: Choice) -> impl IntoElement + use<> {
+        measure_panel(Rc::clone(&self.trigger_bounds[choice as usize]))
+    }
+
+    pub(super) fn take_choice_focus(&self) -> Option<FocusTarget> {
+        self.open.take().map(|choice| self.trigger_target(choice))
     }
 
     /// Collapse any expanded dropdown. The parent calls this when the owning
@@ -481,19 +545,21 @@ pub(super) fn focus_targets(
                 targets.push(FocusTarget::plain(&settings.capture_refresh));
             }
             if capture_editable(snapshot) {
-                targets.push(FocusTarget::plain(&settings.capture_format));
+                targets.push(settings.trigger_target(Choice::CaptureFormat));
                 if settings.is_open(Choice::CaptureFormat) {
-                    for row in snapshot
+                    for (index, row) in snapshot
                         .catalog
                         .format_rows
                         .iter()
-                        .filter(|row| row.eligible)
+                        .enumerate()
+                        .filter(|(_, row)| row.eligible)
                     {
-                        targets.push(FocusTarget::plain(&DeviceSettings::handle_row(
-                            &settings.format_rows,
+                        targets.push(settings.row_target(
+                            Choice::CaptureFormat,
                             &row.key,
+                            index,
                             cx,
-                        )));
+                        ));
                     }
                 }
             }
@@ -502,36 +568,39 @@ pub(super) fn focus_targets(
             let editable = capture_editable(snapshot);
             if editable {
                 targets.push(FocusTarget::plain(&settings.audio_enabled));
-                targets.push(FocusTarget::plain(&settings.audio_input));
+                targets.push(settings.trigger_target(Choice::AudioInput));
                 if settings.is_open(Choice::AudioInput) {
-                    for row in snapshot
+                    for (index, row) in snapshot
                         .catalog
                         .audio_input_rows
                         .iter()
-                        .filter(|row| row.eligible)
+                        .enumerate()
+                        .filter(|(_, row)| row.eligible)
                     {
-                        targets.push(FocusTarget::plain(&DeviceSettings::handle_row(
-                            &settings.input_rows,
-                            &row.key,
-                            cx,
-                        )));
+                        targets.push(settings.row_target(Choice::AudioInput, &row.key, index, cx));
                     }
                 }
             }
             if !snapshot.catalog.busy && !closing {
                 targets.push(FocusTarget::plain(&settings.audio_refresh));
             }
-            targets.push(FocusTarget::plain(&settings.audio_output));
+            targets.push(settings.trigger_target(Choice::AudioOutput));
             if settings.is_open(Choice::AudioOutput) {
-                for row in snapshot.output.rows.iter().filter(|row| row.eligible) {
-                    targets.push(FocusTarget::plain(&DeviceSettings::handle_row(
-                        &settings.output_rows,
-                        &row.key,
-                        cx,
-                    )));
+                for (index, row) in snapshot
+                    .output
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.eligible)
+                {
+                    targets.push(settings.row_target(Choice::AudioOutput, &row.key, index, cx));
                 }
             }
-            targets.push(FocusTarget::plain(&settings.audio_mute));
+            targets.push(FocusTarget::scroll_control(
+                &settings.audio_mute,
+                settings.page_scroll(Page::Audio),
+                &settings.audio_mute_bounds,
+            ));
         }
     }
     targets
@@ -547,11 +616,12 @@ pub(super) fn paint(
     page: Page,
     popup: Popup,
     regions: &HitRegions,
+    choices: &ChoiceOverlay,
     cx: &mut Context<CompanionView>,
 ) -> Div {
     match page {
-        Page::Capture => paint_capture(settings, host, popup, regions, cx),
-        Page::Audio => paint_audio(settings, host, popup, regions, cx),
+        Page::Capture => paint_capture(settings, host, popup, regions, choices, cx),
+        Page::Audio => paint_audio(settings, host, popup, regions, choices, cx),
     }
 }
 
@@ -560,6 +630,7 @@ fn paint_capture(
     host: &Rc<RefCell<HostState>>,
     popup: Popup,
     regions: &HitRegions,
+    choices: &ChoiceOverlay,
     cx: &mut Context<CompanionView>,
 ) -> Div {
     // A page switch cannot leave another page's list expanded.
@@ -572,7 +643,7 @@ fn paint_capture(
     let weak = cx.weak_entity();
     let state = host.borrow();
     let Some(snapshot) = state.view.snapshot.as_deref() else {
-        return div();
+        return controls::status_note("Capture settings are not available yet.");
     };
     let editable = capture_editable(snapshot);
     if !editable && settings.is_open(Choice::CaptureFormat) {
@@ -599,22 +670,24 @@ fn paint_capture(
         )
     });
 
-    // Compact menu A: the group caption shares its line with the trailing
-    // refresh icon button (Tab order refresh -> trigger is unchanged).
+    // Keep refresh before the format trigger in both paint and Tab order.
     let caption_row = div()
         .w_full()
         .flex()
         .items_center()
-        .child(controls::group_label("INPUT FORMAT", true).flex_1())
-        .child(icon_button(
-            CAPTURE_REFRESH_ID,
-            "refresh",
-            REFRESH_LABEL,
-            refreshable,
-            &settings.capture_refresh,
-            regions,
-            refresh_activate,
-        ));
+        .child(leaf_caption("INPUT FORMAT").flex_1())
+        .child(
+            icon_button(
+                CAPTURE_REFRESH_ID,
+                "refresh",
+                REFRESH_LABEL,
+                refreshable,
+                &settings.capture_refresh,
+                regions,
+                refresh_activate,
+            )
+            .h(px(26.)),
+        );
 
     let selected_key = snapshot
         .selection
@@ -648,24 +721,12 @@ fn paint_capture(
         &settings.capture_format,
         regions,
         editable.then_some(trigger),
-    );
+    )
+    .child(settings.measure_trigger(Choice::CaptureFormat));
 
-    // Compact menu A rhythm: no flex gap; the caption carries the spacing
-    // and notes hug their control at 4 px. The catalog error stays fully
-    // visible above the trigger whenever it is present.
-    let has_error = !snapshot.catalog.error.is_empty();
-    let mut body = div().w_full().flex().flex_col().child(caption_row);
-    if has_error {
-        body = body.child(
-            label(&snapshot.catalog.error, LabelVariant::Error)
-                .id(CAPTURE_FORMAT_ERROR_ID)
-                .w_full()
-                .mt(px(brume::GAP_SMALL)),
-        );
-    }
-    body = body.child(format_trigger.when(has_error, |trigger| trigger.mt(px(brume::GAP_SMALL))));
-    if open {
-        body = body.child(choice_list(
+    let mut body = leaf_card().child(caption_row);
+    let format_trigger = format_trigger.when(open, |trigger| {
+        let list = choice_list(
             snapshot
                 .catalog
                 .format_rows
@@ -687,21 +748,32 @@ fn paint_capture(
             &settings.capture_format,
             regions,
             cx,
-        ));
-    }
+        );
+        choices.attach(
+            trigger,
+            "captureFormatChoices",
+            settings.list_scroll(Choice::CaptureFormat),
+            list,
+            settings.collapse_when_unplaced(),
+        )
+    });
+    body = body
+        .child(format_trigger)
+        .when(!snapshot.catalog.error.is_empty(), |body| {
+            body.child(
+                label(&snapshot.catalog.error, LabelVariant::Error)
+                    .id(CAPTURE_FORMAT_ERROR_ID)
+                    .w_full(),
+            )
+        });
     if let Some(selection) = snapshot.selection.as_ref() {
         body = body.child(
             label(&format_state_text(selection), LabelVariant::Note)
                 .id(CAPTURE_FORMAT_RESOLVED_ID)
-                .w_full()
-                .mt(px(brume::GAP_SMALL)),
+                .w_full(),
         );
     }
-    body.child(
-        label(CAPTURE_NOTE, LabelVariant::Note)
-            .w_full()
-            .mt(px(brume::GAP_SMALL)),
-    )
+    body.child(label(CAPTURE_NOTE, LabelVariant::Note).w_full())
 }
 
 fn paint_audio(
@@ -709,6 +781,7 @@ fn paint_audio(
     host: &Rc<RefCell<HostState>>,
     popup: Popup,
     regions: &HitRegions,
+    choices: &ChoiceOverlay,
     cx: &mut Context<CompanionView>,
 ) -> Div {
     if settings.is_open(Choice::CaptureFormat) {
@@ -717,7 +790,7 @@ fn paint_audio(
     let weak = cx.weak_entity();
     let state = host.borrow();
     let Some(snapshot) = state.view.snapshot.as_deref() else {
-        return div();
+        return controls::status_note("Audio settings are not available yet.");
     };
     let editable = capture_editable(snapshot);
     if !editable && settings.is_open(Choice::AudioInput) {
@@ -820,7 +893,41 @@ fn paint_audio(
         &settings.audio_input,
         regions,
         editable.then_some(input_trigger_activate),
-    );
+    )
+    .child(settings.measure_trigger(Choice::AudioInput));
+
+    let input_trigger = input_trigger.when(input_open, |trigger| {
+        let list = choice_list(
+            snapshot
+                .catalog
+                .audio_input_rows
+                .iter()
+                .map(|row| OptionModel {
+                    key: row.key.clone(),
+                    label: row.label.clone(),
+                    reason: row.reason.clone(),
+                    selected: row.key == input_selected,
+                    enabled: editable && row.eligible,
+                    intent: input_intent(snapshot, &row.key),
+                })
+                .collect(),
+            Choice::AudioInput,
+            settings,
+            host,
+            weak.clone(),
+            popup,
+            &settings.audio_input,
+            regions,
+            cx,
+        );
+        choices.attach(
+            trigger,
+            "audioInputChoices",
+            settings.list_scroll(Choice::AudioInput),
+            list,
+            settings.collapse_when_unplaced(),
+        )
+    });
 
     let capture_row = div()
         .w_full()
@@ -876,7 +983,41 @@ fn paint_audio(
         &settings.audio_output,
         regions,
         Some(output_refresh),
-    );
+    )
+    .child(settings.measure_trigger(Choice::AudioOutput));
+
+    let output_trigger = output_trigger.when(output_open, |trigger| {
+        let list = choice_list(
+            snapshot
+                .output
+                .rows
+                .iter()
+                .map(|row| OptionModel {
+                    key: row.key.clone(),
+                    label: row.label.clone(),
+                    reason: row.reason.clone(),
+                    selected: row.key == output_selected,
+                    enabled: row.eligible,
+                    intent: output_intent(&snapshot.output, &row.key),
+                })
+                .collect(),
+            Choice::AudioOutput,
+            settings,
+            host,
+            weak.clone(),
+            popup,
+            &settings.audio_output,
+            regions,
+            cx,
+        );
+        choices.attach(
+            trigger,
+            "audioOutputChoices",
+            settings.list_scroll(Choice::AudioOutput),
+            list,
+            settings.collapse_when_unplaced(),
+        )
+    });
 
     let mute_activate = Some(intent_activation(
         Rc::clone(host),
@@ -900,97 +1041,37 @@ fn paint_audio(
         &settings.audio_mute,
         regions,
         mute_activate,
-    );
+    )
+    .debug_selector(|| AUDIO_OUTPUT_MUTE_ID.to_owned())
+    .child(measure_panel(Rc::clone(&settings.audio_mute_bounds)));
 
-    // Compact menu A rhythm: group captions carry the spacing, notes hug
-    // their control at 4 px, status blocks sit 8 px below their group.
-    // Control order (Tab chain) and every gate/identity are unchanged.
+    let capture = leaf_card()
+        .child(leaf_caption("CAPTURED AUDIO"))
+        .child(capture_toggle)
+        .when(missing, |body| {
+            body.child(label(MISSING_INPUT_NOTE, LabelVariant::Note).id(AUDIO_MISSING_INPUT_ID))
+        })
+        .child(capture_row)
+        .when_some(retained, |body, text| {
+            body.child(label(&text, LabelVariant::Note).id(AUDIO_RETAINED_ID))
+        })
+        .child(status_block(status_lines, AUDIO_CAPTURE_STATUS_ID));
+    let output = leaf_card()
+        .child(leaf_caption("PLAYBACK OUTPUT"))
+        .child(output_trigger)
+        .child(mute)
+        .when(!output_status.is_empty(), |body| {
+            body.child(status_block(output_status, AUDIO_OUTPUT_STATUS_ID))
+        })
+        .child(label(MUTE_NOTE, LabelVariant::Note));
+
     div()
         .w_full()
         .flex()
         .flex_col()
-        .child(controls::group_label("CAPTURED AUDIO", true).flex_shrink_0())
-        .child(capture_toggle)
-        .when(missing, |body| {
-            body.child(
-                label(MISSING_INPUT_NOTE, LabelVariant::Note)
-                    .id(AUDIO_MISSING_INPUT_ID)
-                    .w_full()
-                    .mt(px(brume::GAP_SMALL)),
-            )
-        })
-        .child(capture_row.mt(px(brume::GAP_SMALL)))
-        .when(input_open, |body| {
-            body.child(choice_list(
-                snapshot
-                    .catalog
-                    .audio_input_rows
-                    .iter()
-                    .map(|row| OptionModel {
-                        key: row.key.clone(),
-                        label: row.label.clone(),
-                        reason: row.reason.clone(),
-                        selected: row.key == input_selected,
-                        enabled: editable && row.eligible,
-                        intent: input_intent(snapshot, &row.key),
-                    })
-                    .collect(),
-                Choice::AudioInput,
-                settings,
-                host,
-                weak.clone(),
-                popup,
-                &settings.audio_input,
-                regions,
-                cx,
-            ))
-        })
-        .when_some(retained, |body, text| {
-            body.child(
-                label(&text, LabelVariant::Note)
-                    .id(AUDIO_RETAINED_ID)
-                    .w_full()
-                    .mt(px(brume::GAP_SMALL)),
-            )
-        })
-        .child(status_block(status_lines, AUDIO_CAPTURE_STATUS_ID).mt(px(brume::GAP)))
-        .child(controls::separator())
-        .child(controls::group_label("PLAYBACK OUTPUT", true).flex_shrink_0())
-        .child(output_trigger)
-        .when(output_open, |body| {
-            body.child(choice_list(
-                snapshot
-                    .output
-                    .rows
-                    .iter()
-                    .map(|row| OptionModel {
-                        key: row.key.clone(),
-                        label: row.label.clone(),
-                        reason: row.reason.clone(),
-                        selected: row.key == output_selected,
-                        enabled: row.eligible,
-                        intent: output_intent(&snapshot.output, &row.key),
-                    })
-                    .collect(),
-                Choice::AudioOutput,
-                settings,
-                host,
-                weak.clone(),
-                popup,
-                &settings.audio_output,
-                regions,
-                cx,
-            ))
-        })
-        .child(mute.mt(px(brume::GAP_SMALL)))
-        .when(!output_status.is_empty(), |body| {
-            body.child(status_block(output_status, AUDIO_OUTPUT_STATUS_ID).mt(px(brume::GAP_SMALL)))
-        })
-        .child(
-            label(MUTE_NOTE, LabelVariant::Note)
-                .w_full()
-                .mt(px(brume::GAP_SMALL)),
-        )
+        .gap(px(brume::MENU_GROUP_GAP))
+        .child(capture)
+        .child(output)
 }
 
 /// One dropdown option rendered from the frame that painted it.
@@ -1017,17 +1098,10 @@ fn choice_list(
     regions: &HitRegions,
     cx: &App,
 ) -> Div {
-    let mut list = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(brume::GAP_SMALL))
-        .mt(px(brume::GAP_SMALL))
-        .p(px(1.0))
-        .rounded(px(brume::RADIUS_SURFACE))
-        .border_1()
-        .border_color(brume::DIVIDER)
-        .bg(brume::MENU_SURFACE);
+    let mut list = div();
+    if rows.is_empty() {
+        return list.child(controls::status_note("No options available."));
+    }
     for row in rows {
         let OptionModel {
             key,
@@ -1064,25 +1138,20 @@ fn choice_list(
                 intent,
             )
         });
-        let focus = DeviceSettings::handle_row(
-            match choice {
-                Choice::CaptureFormat => &settings.format_rows,
-                Choice::AudioInput => &settings.input_rows,
-                Choice::AudioOutput => &settings.output_rows,
-            },
-            &key,
-            cx,
+        let focus = DeviceSettings::handle_row(settings.rows(choice), &key, cx);
+        list = list.child(
+            choice_option(
+                (id, name.clone()),
+                caption,
+                reason,
+                selected,
+                enabled,
+                &focus,
+                regions,
+                activate,
+            )
+            .debug_selector(move || name.clone()),
         );
-        list = list.child(choice_option(
-            (id, name),
-            caption,
-            reason,
-            selected,
-            enabled,
-            &focus,
-            regions,
-            activate,
-        ));
     }
     list
 }
@@ -1106,12 +1175,13 @@ pub(super) enum LabelVariant {
 /// Plain-text Brume label. GPUI text is never interpreted as markup, so device
 /// names, reasons and diagnostics paint directly.
 pub(super) fn label(text: &str, variant: LabelVariant) -> Div {
-    let (size, color) = match variant {
-        LabelVariant::Note => (brume::FONT_SIZE_SMALL, brume::SECONDARY),
-        LabelVariant::Error => (brume::FONT_SIZE, brume::ERROR),
+    let color = match variant {
+        LabelVariant::Note => brume::SECONDARY,
+        LabelVariant::Error => brume::ERROR,
     };
     div()
-        .text_size(px(size))
+        .text_size(px(12.))
+        .line_height(px(16.))
         .font_weight(brume::FONT_WEIGHT_NORMAL)
         .text_color(color)
         .child(SharedString::from(text.to_owned()))
@@ -1128,16 +1198,14 @@ pub(super) fn status_block(lines: Vec<String>, id: &'static str) -> Stateful<Div
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .children(lines.into_iter().map(|line| {
-            div()
-                .w_full()
-                .text_size(px(brume::FONT_SIZE_SMALL))
-                .text_color(brume::SECONDARY)
-                .child(SharedString::from(line))
-        }))
+        .children(
+            lines
+                .into_iter()
+                .map(|line| label(&line, LabelVariant::Note)),
+        )
 }
 
-/// Brume icon button: 48 px hit target, compact glyph, tooltip-equivalent
+/// Brume icon button: a full control-height target, compact glyph, tooltip-equivalent
 /// accessible name and description.
 fn icon_button(
     id: &'static str,
@@ -1156,8 +1224,7 @@ fn icon_button(
     let mut element = div()
         .id(id)
         .accessibility_id(id)
-        .w(px(brume::HIT_TARGET))
-        .h(px(brume::HIT_TARGET))
+        .size(px(brume::MENU_LEAF_CONTROL_HEIGHT))
         .flex()
         .items_center()
         .justify_center()
@@ -1209,15 +1276,16 @@ pub(super) fn choice_trigger(
     let mut element = div()
         .id(id)
         .accessibility_id(id)
+        .debug_selector(|| id.to_owned())
         .w_full()
-        .h(px(brume::CONTROL_HEIGHT))
+        .h(px(brume::MENU_LEAF_CONTROL_HEIGHT))
         .flex()
         .items_center()
-        .gap(px(brume::GAP))
-        .px(px(brume::EDGE))
+        .gap(px(brume::MENU_ITEM_GAP))
+        .px(px(brume::MENU_ROW_INSET))
         .rounded(px(brume::RADIUS_CONTROL))
         .border_1()
-        .border_color(gpui::transparent_black())
+        .border_color(brume::DIVIDER)
         .bg(if enabled {
             brume::CONTROL
         } else {
@@ -1225,6 +1293,7 @@ pub(super) fn choice_trigger(
         })
         .role(Role::ComboBox)
         .aria_label(accessible)
+        .aria_description(display.clone())
         .aria_expanded(open)
         .tab_stop(enabled)
         .when(enabled, |trigger| trigger.track_focus(focus))
@@ -1281,7 +1350,7 @@ pub(super) fn choice_option(
     } else if selected {
         brume::ACCENT
     } else {
-        brume::DIVIDER
+        brume::UNSELECTED_CHOICE_RING
     };
     let accessible = if enabled || reason.is_empty() {
         caption.clone()
@@ -1293,12 +1362,15 @@ pub(super) fn choice_option(
         .accessibility_id(name)
         .w_full()
         .min_h(px(brume::CONTROL_HEIGHT))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(brume::GAP))
         .py(px(brume::GAP_SMALL))
         .px(px(brume::EDGE))
         .rounded(px(brume::RADIUS_CONTROL))
+        .border_1()
+        .border_color(brume::choice_outline(selected))
         .role(Role::RadioButton)
         .aria_label(accessible)
         .aria_toggled(if selected {
@@ -1320,7 +1392,7 @@ pub(super) fn choice_option(
                 .border_1()
                 .border_color(indicator_color)
                 .when(selected, |indicator| {
-                    indicator.child(div().w(px(8.)).h(px(8.)).rounded_full().bg(brume::ACCENT))
+                    indicator.child(div().size(px(8.)).rounded_full().bg(indicator_color))
                 }),
         )
         .child(
@@ -1329,9 +1401,8 @@ pub(super) fn choice_option(
                 .min_w(px(0.))
                 .overflow_hidden()
                 .text_size(px(brume::FONT_SIZE))
+                .line_height(px(18.))
                 .text_color(caption_color)
-                .whitespace_nowrap()
-                .text_ellipsis()
                 .child(SharedString::from(caption)),
         );
     if enabled {
@@ -1366,22 +1437,24 @@ fn toggle(
     } else {
         brume::DISABLED_TEXT
     };
-    let fill = if !enabled {
-        brume::DISABLED_FILL
-    } else if checked {
-        brume::ACCENT
-    } else {
-        brume::TRACK
-    };
+
     let mut element = div()
         .id(id)
         .accessibility_id(id)
         .w_full()
-        .min_h(px(brume::CONTROL_HEIGHT))
+        .min_h(px(brume::MENU_LEAF_CONTROL_HEIGHT))
         .flex()
         .items_center()
-        .gap(px(brume::GAP))
-        .px(px(brume::EDGE))
+        .gap(px(brume::MENU_ITEM_GAP))
+        .px(px(brume::MENU_ROW_INSET))
+        .rounded(px(brume::RADIUS_CONTROL))
+        .border_1()
+        .border_color(brume::DIVIDER)
+        .bg(if enabled {
+            brume::CONTROL
+        } else {
+            brume::DISABLED_FILL
+        })
         .role(Role::CheckBox)
         .aria_label(accessible)
         .aria_toggled(if checked {
@@ -1393,34 +1466,13 @@ fn toggle(
         .when(enabled, |element| element.track_focus(focus))
         .child(
             div()
-                .w(px(20.))
-                .h(px(20.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .border_1()
-                .border_color(if !enabled {
-                    brume::DIVIDER
-                } else if checked {
-                    brume::ACCENT
-                } else {
-                    brume::DIVIDER
-                })
-                .bg(fill)
-                .when(checked, |indicator| {
-                    indicator.child(glyph(brume::icon("check"), 14.0, brume::MATTE))
-                }),
-        )
-        .child(
-            div()
                 .flex_1()
                 .min_w(px(0.))
                 .text_size(px(brume::FONT_SIZE))
                 .text_color(tint)
                 .child(text),
         )
+        .child(controls::switch_track(checked, enabled))
         .focus_visible(|style| style.border_1().border_color(brume::ACCENT));
     if enabled {
         element = element

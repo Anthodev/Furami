@@ -3,11 +3,15 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, Pixels, Role, SharedString, Stateful, Window, div,
-    prelude::*, px,
+    AnyElement, App, Context, Div, FocusHandle, Pixels, Role, ScrollHandle, SharedString, Stateful,
+    Window, div, point, prelude::*, px, relative,
 };
 
 use crate::ui::projection::{Selection, Snapshot};
+
+#[path = "choice_overlay.rs"]
+pub(super) mod choice_overlay;
+use choice_overlay::ChoiceOverlay;
 
 use super::{
     HostState, brume,
@@ -62,17 +66,9 @@ impl Section {
         }
     }
 
-    pub(super) const fn width(self) -> f32 {
-        // Menu surfaces are 20 % wider than the ordinary Brume widths.
-        1.2 * match self {
-            Self::Root | Self::Index => brume::MENU_WIDTH,
-            _ => brume::SETTINGS_WIDTH,
-        }
-    }
-
     const fn title(self) -> &'static str {
         match self {
-            Self::Root => "Capture",
+            Self::Root => "Furami",
             Self::Index => "Settings",
             Self::Capture => "Capture — format",
             Self::FrameGeneration => "Frame generation",
@@ -88,6 +84,7 @@ pub(super) struct SettingsMenu {
     popup: Option<Popup>,
     back: FocusHandle,
     entries: [FocusHandle; 4],
+    index_scroll: ScrollHandle,
     playback: PlaybackMenu,
     devices: DeviceSettings,
     frame_generation: FrameGenerationPage,
@@ -100,6 +97,7 @@ impl SettingsMenu {
             popup: None,
             back: cx.focus_handle(),
             entries: std::array::from_fn(|_| cx.focus_handle()),
+            index_scroll: ScrollHandle::new(),
             playback: PlaybackMenu::new(cx),
             devices: DeviceSettings::new(cx),
             frame_generation: FrameGenerationPage::new(cx),
@@ -116,14 +114,27 @@ impl SettingsMenu {
         if section == Section::Root {
             return self.playback.focus_targets(state);
         }
-        let back = if section == Section::FrameGeneration {
-            self.frame_generation.back_target(&self.back)
-        } else {
-            FocusTarget::plain(&self.back)
+        let back = match section {
+            Section::Index => FocusTarget::scroll_item(&self.back, &self.index_scroll, 0),
+            Section::Capture | Section::Audio => FocusTarget::scroll_item(
+                &self.back,
+                self.devices.page_scroll(device_page(section)),
+                0,
+            ),
+            Section::FrameGeneration => self.frame_generation.back_target(&self.back),
+            Section::Preferences => {
+                FocusTarget::scroll_item(&self.back, self.preferences.scroll(), 0)
+            }
+            Section::Root => unreachable!(),
         };
         let mut targets = vec![back];
         match section {
-            Section::Index => targets.extend(self.entries.iter().map(FocusTarget::plain)),
+            Section::Index => {
+                targets.extend(self.entries.iter().enumerate().map(|(index, handle)| {
+                    // Header and caption are the first two children.
+                    FocusTarget::scroll_item(handle, &self.index_scroll, index + 2)
+                }))
+            }
             Section::Capture | Section::Audio => targets.extend(device_settings::focus_targets(
                 &self.devices,
                 state,
@@ -146,9 +157,26 @@ impl SettingsMenu {
     pub(super) fn reconcile(&mut self, popup: Option<Popup>) {
         if self.popup != popup {
             self.popup = popup;
+            self.index_scroll.set_offset(point(px(0.), px(0.)));
             self.devices.close_open_choice();
             self.frame_generation.close_choice();
             self.preferences.reset_disclosure();
+        }
+    }
+
+    pub(super) fn close_choice(&self, window: &mut Window, cx: &mut App) -> bool {
+        let target = self
+            .frame_generation
+            .take_choice_focus()
+            .or_else(|| self.devices.take_choice_focus());
+        if let Some(target) = target {
+            if target.handle.is_rendered(window) {
+                super::top_chrome::apply_reveal(&target);
+                target.handle.focus(window, cx);
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -160,6 +188,7 @@ impl SettingsMenu {
         height: Pixels,
         navigate: &Navigate,
         regions: &HitRegions,
+        choices: &ChoiceOverlay,
         window: &mut Window,
         cx: &mut Context<CompanionView>,
     ) -> AnyElement {
@@ -179,12 +208,23 @@ impl SettingsMenu {
             )
             .into_any_element();
         }
-        let viewport = div()
-            .id(section.invoker())
-            .max_h(height)
-            .overflow_y_scroll()
-            .p(px(brume::EDGE));
-        let header = self.header(section, regions, navigate);
+        let scroll = match section {
+            Section::Index => Some(&self.index_scroll),
+            Section::Capture | Section::Audio => {
+                Some(self.devices.page_scroll(device_page(section)))
+            }
+            Section::Preferences => Some(self.preferences.scroll()),
+            Section::FrameGeneration => None, // Its painter owns the page viewport.
+            Section::Root => unreachable!(),
+        };
+        let viewport = page_viewport(section.invoker(), height)
+            .when_some(scroll, |viewport, scroll| viewport.track_scroll(scroll))
+            .child(
+                self.header(section, regions, navigate)
+                    .mb(px(brume::MENU_GROUP_GAP))
+                    .flex_shrink_0(),
+            );
+
         if section == Section::FrameGeneration {
             self.devices.close_open_choice();
             return frame_generation::paint(
@@ -194,27 +234,28 @@ impl SettingsMenu {
                 regions,
                 window,
                 cx,
-                // No flex gap: the page's group captions carry the compact
-                // menu A rhythm (first caption 4 px under the heading's
-                // 8 px margin, later groups 8 px), as on the root menu.
-                viewport
-                    .flex()
-                    .flex_col()
-                    .child(header.flex_shrink_0().mb(px(brume::GAP))),
-                height,
+                choices,
+                // The header, mode and GPU groups remain direct viewport
+                // children so keyboard reveal can scroll to each control.
+                viewport,
             )
             .into_any_element();
         }
         let snapshot = state.borrow().view.snapshot.clone();
         self.frame_generation.close_choice();
         let body = match section {
-            Section::Index => self.index(snapshot.as_deref(), regions, navigate),
+            Section::Index => {
+                return self
+                    .index(viewport, snapshot.as_deref(), regions, navigate)
+                    .into_any_element();
+            }
             Section::Capture | Section::Audio => device_settings::paint(
                 &self.devices,
                 state,
                 device_page(section),
                 popup,
                 regions,
+                choices,
                 cx,
             ),
             Section::Preferences => div().child(preferences_page::paint(
@@ -226,16 +267,7 @@ impl SettingsMenu {
             )),
             Section::Root | Section::FrameGeneration => unreachable!(),
         };
-        viewport
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(brume::GAP))
-                    .child(header)
-                    .child(body),
-            )
-            .into_any_element()
+        viewport.child(body.flex_shrink_0()).into_any_element()
     }
 
     fn header(&self, section: Section, regions: &HitRegions, navigate: &Navigate) -> Div {
@@ -243,7 +275,7 @@ impl SettingsMenu {
         let back = controls::button(
             "menuBack",
             "Back",
-            None,
+            brume::icon("arrow-left"),
             true,
             regions,
             Some(to_section(navigate, destination)),
@@ -253,23 +285,28 @@ impl SettingsMenu {
         } else {
             "Back to settings"
         })
-        .w(px(brume::HIT_TARGET + 2. * brume::EDGE))
-        .track_focus(&self.back);
+        .flex_none()
+        .w(px(80.))
+        .h(px(brume::CONTROL_HEIGHT))
+        .px(px(brume::MENU_ROW_INSET))
+        .gap(px(brume::MENU_ITEM_GAP))
+        .text_size(px(14.5))
+        .rounded(px(brume::RADIUS_SURFACE))
+        .border_color(brume::BACK_BORDER)
+        .track_focus(&self.back)
+        .debug_selector(|| "menuBack".to_owned());
         heading(section.title(), env!("CARGO_PKG_VERSION"), Some(back))
     }
 
-    pub(super) fn index(
+    fn index(
         &self,
+        viewport: Stateful<Div>,
         snapshot: Option<&Snapshot>,
         regions: &HitRegions,
         navigate: &Navigate,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let rows = index_rows(snapshot);
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .child(controls::group_label("SETTINGS", true).flex_shrink_0());
+        let mut body = viewport.child(controls::group_label("SETTINGS", true).flex_shrink_0());
         for (position, (row, focus)) in rows.iter().zip(&self.entries).enumerate() {
             let id = row.id;
             let summary: SharedString = row.summary.clone().into();
@@ -282,7 +319,9 @@ impl SettingsMenu {
                     regions,
                     Some(to_section(navigate, row.section)),
                 ))
-                .h(px(INDEX_ROW_HEIGHT))
+                .h(gpui::Length::Auto)
+                .min_h(px(brume::MENU_NAV_HEIGHT))
+                .py(px(brume::GAP_SMALL))
                 .min_w(px(0.))
                 .child(
                     div()
@@ -291,23 +330,23 @@ impl SettingsMenu {
                         .flex_col()
                         .min_w(px(0.))
                         .child(div().truncate().child(row.label))
-                        .child(controls::label(row.summary.clone(), LabelVariant::Note).truncate()),
+                        .child(
+                            controls::label(row.summary.clone(), LabelVariant::Note)
+                                .text_size(px(12.5))
+                                .line_height(px(18.)),
+                        ),
                 )
+                .child(controls::navigation_chevron())
                 .aria_description(summary)
                 .track_focus(focus)
                 .debug_selector(move || id.to_owned())
                 .flex_shrink_0()
-                .when(position > 0, |row| row.mt(px(brume::GAP_SMALL))),
+                .when(position > 0, |row| row.mt(px(brume::MENU_ITEM_GAP))),
             );
         }
         body
     }
 }
-
-/// Compact two-line index row height: the label and its projected summary
-/// stay visible (unlike the single-line root rows), at the prototype's
-/// normal menu-row height instead of the previous 52 px.
-const INDEX_ROW_HEIGHT: f32 = 44.;
 
 /// One settings-index entry as painted and announced: destination, stable
 /// identity, visible label, accessible name, glyph and projected summary.
@@ -380,6 +419,20 @@ fn index_rows(snapshot: Option<&Snapshot>) -> [IndexRow; 4] {
     ]
 }
 
+/// Shared scroll viewport; the companion positions it above Options, always
+/// outside the video layout. Percentage padding scales with the panel width.
+pub(super) fn page_viewport(id: &'static str, height: Pixels) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .max_h(height)
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .px(relative(brume::MENU_INSET))
+        .py(px(brume::MENU_PAGE_PAD_Y))
+}
+
 pub(super) fn heading(
     title: &'static str,
     version: &'static str,
@@ -388,24 +441,57 @@ pub(super) fn heading(
     div()
         .flex()
         .items_center()
-        .gap(px(brume::GAP))
+        .gap(px(brume::MENU_ROW_INSET))
         .children(back)
         .child(
             controls::label(title, LabelVariant::Title)
+                .text_size(px(19.))
+                .line_height(px(28.))
+                .font_weight(brume::FONT_WEIGHT_STRONG)
                 .id("menuTitle")
+                .debug_selector(|| "menuTitle".to_owned())
+                .role(Role::Heading)
                 .flex_1()
+                .min_w(px(0.))
                 .truncate(),
         )
-        .child(
-            div()
-                .id("menuVersion")
-                .flex_none()
-                .role(Role::Label)
-                .aria_label(format!("Version {version}"))
-                .text_size(px(brume::FONT_SIZE_SMALL))
-                .text_color(brume::SECONDARY)
-                .child(format!("v{version}")),
-        )
+        .child(version_label(version))
+}
+
+fn version_label(version: &str) -> Stateful<Div> {
+    div()
+        .id("menuVersion")
+        .flex_none()
+        .role(Role::Label)
+        .aria_label(format!("Version {version}"))
+        .text_size(px(13.))
+        .line_height(px(19.))
+        .text_color(brume::TERTIARY)
+        .debug_selector(|| "menuVersion".to_owned())
+        .child(format!("v{version}"))
+}
+
+pub(super) fn leaf_caption(text: &'static str) -> Div {
+    div()
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .font_weight(brume::FONT_WEIGHT_STRONG)
+        .text_color(brume::TERTIARY)
+        .child(text)
+}
+
+pub(super) fn leaf_card() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(brume::MENU_ITEM_GAP))
+        .px(px(brume::MENU_ROW_INSET))
+        .py(px(brume::MENU_CARD_PAD_Y))
+        .border_1()
+        .border_color(brume::DIVIDER)
+        .rounded(px(brume::RADIUS_SURFACE))
+        .bg(brume::CONTROL)
 }
 
 fn device_page(section: Section) -> DevicePage {
@@ -491,8 +577,7 @@ mod tests {
         );
         assert_eq!(section.back(), Section::Index);
         assert_eq!(section.title(), "Frame generation");
-        // Settings pages share the wider body; only Root and Index are narrow.
-        assert_eq!(section.width(), Section::Capture.width());
+
         assert_eq!(SECTIONS[2], Section::Capture);
         assert_eq!(SECTIONS[3], Section::FrameGeneration);
         assert_eq!(SECTIONS[4], Section::Audio);
@@ -612,7 +697,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use crate::native_host::gpui::RuntimeCoordinator;
-        use gpui::{Modifiers, px, size};
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, ScrollEvent, point, px, size};
         use std::{cell::RefCell, rc::Rc, time::Instant};
 
         let mut runtime = RuntimeCoordinator::for_companion_view_test();
@@ -636,21 +721,89 @@ mod tests {
         let switch = cx
             .debug_bounds(preferences_page::UPDATE_CHECK_ID)
             .expect("launch switch");
+        let stats = cx
+            .debug_bounds(preferences_page::STATS_ID)
+            .expect("stats switch");
+        let diagnostics = cx
+            .debug_bounds(preferences_page::LOGGING_ID)
+            .expect("logging switch");
+        let back = cx.debug_bounds("menuBack").expect("Back button");
+        let title = cx.debug_bounds("menuTitle").expect("Preferences heading");
+        let version = cx.debug_bounds("menuVersion").expect("version");
+        assert_eq!(back.center().y, title.center().y);
+        assert_eq!(title.center().y, version.center().y);
+        assert_eq!(back.size, size(px(80.), px(brume::CONTROL_HEIGHT)));
+        assert_eq!(stats.size.height, px(brume::MENU_ROW_HEIGHT));
+        assert!(diagnostics.size.height > stats.size.height);
+        assert!(switch.size.height > stats.size.height);
+        assert_eq!(diagnostics.left(), stats.left());
+        assert_eq!(switch.left(), stats.left());
         assert_eq!(state.borrow().runtime.check_updates_at_launch(), Some(true));
-        cx.simulate_click(switch.center(), Modifiers::default());
+        // The visual track at the right and the label at the left are
+        // painted inside the same control and must each activate it once.
+        cx.simulate_click(
+            point(switch.right() - px(brume::EDGE + 20.), switch.center().y),
+            Modifiers::default(),
+        );
         assert_eq!(
             state.borrow().runtime.check_updates_at_launch(),
             Some(false)
         );
         cx.update(|window, cx| window.draw(cx).clear(cx));
-        cx.simulate_click(switch.center(), Modifiers::default());
+        cx.simulate_click(
+            point(switch.left() + px(brume::EDGE + 20.), switch.center().y),
+            Modifiers::default(),
+        );
         assert_eq!(state.borrow().runtime.check_updates_at_launch(), Some(true));
         assert!(state.borrow().updates.notice().is_none());
+
+        // Reset remains in its own group above the disclosure at the
+        // minimum width, and collapsed details don't paint technical data.
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let reset = cx.debug_bounds(preferences_page::RESET_ID).expect("Reset");
+        let disclosure = cx
+            .debug_bounds(preferences_page::DETAILS_ID)
+            .expect("Details");
+        assert!(switch.bottom() < reset.top() && reset.bottom() < disclosure.top());
+        assert!(cx.debug_bounds(preferences_page::STATUS_ID).is_none());
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: switch.center(),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-500.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        let disclosure = cx
+            .debug_bounds(preferences_page::DETAILS_ID)
+            .expect("Disclosure after scrolling");
+        cx.simulate_click(disclosure.center(), Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            state.borrow().chrome.popup().map(|popup| popup.invoker),
+            Some(Section::Preferences.invoker()),
+            "click at {disclosure:?} must stay in Preferences"
+        );
+        let status = cx
+            .debug_bounds(preferences_page::STATUS_ID)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expanded details missing; clicked {disclosure:?}, now {:?}",
+                    cx.debug_bounds(preferences_page::DETAILS_ID)
+                )
+            });
+        let expanded_disclosure = cx
+            .debug_bounds(preferences_page::DETAILS_ID)
+            .expect("Details button stays visible");
+        assert!(status.top() > expanded_disclosure.bottom());
     }
 
     #[cfg(all(feature = "gpui-tests", debug_assertions))]
     #[gpui::test]
-    fn gpui_host_settings_index_rows_are_compact_and_left_aligned(cx: &mut gpui::TestAppContext) {
+    fn gpui_host_settings_index_rows_use_descriptive_rhythm(cx: &mut gpui::TestAppContext) {
         use crate::native_host::gpui::RuntimeCoordinator;
         use gpui::{Modifiers, point, px, size};
         use std::{cell::RefCell, rc::Rc, time::Instant};
@@ -658,7 +811,11 @@ mod tests {
         let (runtime, cleanup) =
             crate::ui::runtime::CaptureRuntime::for_frame_generation_gpu_test();
         let mut host = HostState::new(RuntimeCoordinator::Capture(runtime), None, "");
-        host.view.snapshot = Some(Rc::new(index_snapshot(None)));
+        let mut snapshot = index_snapshot(None);
+        snapshot.settings.status =
+            "First-use session preferences (not restored); they save at safe application close."
+                .into();
+        host.view.snapshot = Some(Rc::new(snapshot));
         host.overlay_opacity = 1.;
         host.started = true;
         host.chrome
@@ -668,7 +825,7 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             CompanionView::new(Rc::clone(&state), mailbox, window, cx)
         });
-        cx.simulate_resize(size(px(480.), px(360.)));
+        cx.simulate_resize(size(px(1000.), px(850.)));
         let options = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let viewport = window.viewport_size();
@@ -685,6 +842,12 @@ mod tests {
         cx.simulate_click(settings.center(), Modifiers::default());
         cx.update(|window, cx| window.draw(cx).clear(cx));
 
+        let panel = cx
+            .debug_bounds("capture-menu-panel")
+            .expect("Settings panel");
+        assert!(panel.size.width <= px(510.), "{panel:?}");
+        assert!(panel.size.height <= px(352.), "{panel:?}");
+
         let entries = [
             "settingsCaptureEntry",
             "settingsFrameGenerationEntry",
@@ -694,11 +857,18 @@ mod tests {
         let mut previous: Option<gpui::Bounds<gpui::Pixels>> = None;
         for entry in entries {
             let bounds = cx.debug_bounds(entry).expect("index entry laid out");
-            assert_eq!(
-                bounds.size.height,
-                px(INDEX_ROW_HEIGHT),
-                "{entry} keeps the compact two-line height"
-            );
+            if entry == "settingsPreferencesEntry" {
+                assert!(
+                    bounds.size.height > px(brume::MENU_NAV_HEIGHT),
+                    "{entry} grows for its longer summary: {bounds:?}"
+                );
+            } else {
+                assert_eq!(
+                    bounds.size.height,
+                    px(brume::MENU_NAV_HEIGHT),
+                    "{entry} has room for its projected summary"
+                );
+            }
             if let Some(previous) = previous {
                 assert_eq!(bounds.left(), previous.left(), "{entry} stays left-aligned");
                 assert!(

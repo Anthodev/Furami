@@ -2318,6 +2318,8 @@ fn known_control(value: &str) -> bool {
         "captureFormatSelector",
         "captureRefresh",
         "frameGenerationSelector",
+        "frameGenerationPerformance",
+        "frameGenerationPerformanceWarning",
         "frameGenerationStatus",
         "frameGenerationGpu",
         "frameGenerationProbing",

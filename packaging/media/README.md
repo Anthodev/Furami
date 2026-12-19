@@ -45,7 +45,27 @@ For GPU cadence, use [test-frame-generation.py](test-frame-generation.py) with t
 
 `--geometry-admission` runs a separate high-resolution check (2560×1440 and 3840×2160 static 60 Hz inputs). It proves only that the real filter and resident helper admit those geometries: the frames are static and read slowly, so no synthesis deadline is exercised and no throughput claim follows. The transport still admits even geometries inside the 256 MiB envelope (26,843,545 pixels), never 4:2:2 slots exceeding it.
 
-With `FURAMI_RIFE_LIVE_TRACE=1` in the environment, the filter writes one cumulative counter line per graph to stderr: `furami_rife_live_trace v=1 graph=<start monotonic us> event=periodic|final elapsed_us=<us> ready=<0|1> eligible=<pairs> submitted=<jobs> generated=<outputs> late=<deadline failures> other_failure=<non-deadline faults> cadence_gaps=<missed input intervals>`. It is a diagnostic, not part of the `v1` frame metadata contract and never translated into a product failure.
+For a CPU-only check, run the timeout harness against a patched FFmpeg binary:
+
+```sh
+LD_LIBRARY_PATH="$prefix/lib" python3 packaging/media/test-rife-timeouts.py --ffmpeg "$prefix/bin/ffmpeg"
+```
+
+The test helper holds a result until the original video passes through, then returns that stale result. The tests cover native 30 Hz and 30-in-60, including the original duplicate's pixels and timestamp, spaced misses, sustained overload, a stalled worker and an invalid result sequence.
+
+A missed deadline skips the synthetic slot without extending the deadline or retrying the same pair. The filter keeps passing native frames while it waits for the outstanding result to release the shared slots. It validates the sequence and discards the result. Starting with the second consecutive miss, the filter waits 250 ms before attempting another interpolation, without delaying native frames. A successful job resets the miss count. Five consecutive misses or a worker still blocked two more job budgets after its deadline cause terminal overload. Transport and protocol errors remain terminal.
+
+At ×2, Furami forwards the first original immediately and retains a reference. Once B arrives, it settles the midpoint of A and B against the existing deadline, then forwards B without requesting C. It does not reorder or retime originals. When synthesis occupies at least half the pair interval and successive submissions accumulate a full output frame of lag, the filter skips a midpoint. Native 30 Hz passes B alone; 30-in-60 preserves the actual duplicate before B. A skipped pair, discontinuity or long pause resets the timing reference.
+
+With `FURAMI_RIFE_LIVE_TRACE=1`, the filter writes cumulative `furami_rife_live_trace` samples to stderr per graph. Check `input`, `format`, `rate` and `budget_us` before comparing graphs. `late` counts deadlines, `busy_skips` counts jobs skipped while busy, `pace_skips` counts interpolations skipped to catch up, `backoff_skips` counts eligible pairs passed through during the 250 ms pause, and `recovered` counts returns to successful synthesis after a miss streak. A nonzero `late` does not mean synthesis stopped: check `overload`, `other_failure` and whether `generated` continues to advance. These diagnostics are separate from the `v1` frame metadata and do not measure display cadence.
+
+### Timing original frames
+
+- `work_us` measures synchronous submission and receive work for the current or most recent pair. It is not GPU kernel time.
+- `hold_*` measures from consumption at the framegen filter input until handoff to the next filter. It excludes upstream queueing.
+- `capture_*` measures from a driver-provided monotonic V4L2 timestamp to that same handoff. The timestamp travels through the private raw/MJPEG decoder and is removed before cadence comparison. Missing, copied, non-monotonic or future timestamps are not replaced with PTS. A zero count and a p95 of −1 mean unavailable, including for Y4M input.
+
+Both groups count original frames only, including retained duplicates. Each reports `count`, `mean_us`, `max_us` and an upper bound `p95_ms` from cumulative 1 ms buckets (the last bucket covers 255 ms and above). Neither measures controller latency, actual scanout or physical screen refresh. For a CPU-only check with the private mpv and a simulated V4L2 source, run `python3 packaging/media/test-frame-age.py --prefix "$prefix"`.
 
 ## Host audio helpers (runtime requirement, audio enabled only)
 

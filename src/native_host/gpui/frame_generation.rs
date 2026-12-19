@@ -1,10 +1,9 @@
 //! Frame-generation settings page for the GPUI frontend.
 //!
-//! The page offers one positive switch, "Frame generation 2×": checked
-//! requests the experimental RIFE 4.6 multiplier, unchecked requests Off.
-//! It dispatches the state and probe tokens as rendered; the runtime owns
-//! admission and reports the effective state, so the switch always paints
-//! the requested mode the runtime has projected, never an optimistic one.
+//! "Frame generation 2×" requests the experimental RIFE 4.6 multiplier.
+//! "Performance mode" independently trades detail in generated frames for
+//! speed. Both switches dispatch the state and probe tokens as rendered and
+//! paint only the runtime's projection, never an optimistic local value.
 //!
 //! The page also never treats a detected GPU as proof of generation: the
 //! effective status line is projected by the runtime, and only a rising
@@ -54,6 +53,8 @@ use super::{
 /// control.
 pub(super) const FRAME_GENERATION_TOGGLE_ID: &str = "frameGenerationSelector";
 pub(super) const FRAME_GENERATION_GPU_ID: &str = "frameGenerationGpu";
+const PERFORMANCE_ID: &str = "frameGenerationPerformance";
+const PERFORMANCE_WARNING_ID: &str = "frameGenerationPerformanceWarning";
 const GPU_SELECTOR_ID: &str = "frameGenerationGpuSelector";
 pub(super) const FRAME_GENERATION_PROBING_ID: &str = "frameGenerationProbing";
 pub(super) const FRAME_GENERATION_STATUS_ID: &str = "frameGenerationStatus";
@@ -68,13 +69,19 @@ const GPU_LABEL: &str = "Vulkan GPU";
 const GPU_PREFIX: &str = "GPU: ";
 const PROBING_NOTE: &str = "Detecting GPUs…";
 const RECONFIGURING_NOTE: &str = "Frame generation is being reconfigured…";
-const NOTE: &str = "May add video latency; audio is unchanged.";
+const NOTE: &str = "2× may add video latency; audio is unchanged.";
+const PERFORMANCE_LABEL: &str = "Performance mode";
+const PERFORMANCE_WARNING: &str = "On lower-end PCs, we strongly recommend 1280×720 capture at 30 fps \
+                                   for 720p output at 60 fps. Higher settings may cause stutter or turn off 2×.";
 
 // Direct children of the page's scroll viewport, in paint order. The GPU
 // choices are painted separately and have their own scroll handle.
 const HEADER_ITEM: usize = 0;
 const MODE_ITEM: usize = 1;
-const GPU_TRIGGER_ITEM: usize = 2;
+const PERFORMANCE_ITEM: usize = 2;
+// The explanation (with or without the warning) is a separate item so
+// revealing the switch on a short viewport never scrolls it out of view.
+const GPU_TRIGGER_ITEM: usize = PERFORMANCE_ITEM + 2;
 
 /// One dispatch captured at paint time, with the tokens and mode rendered in
 /// that frame.
@@ -84,6 +91,11 @@ enum Intent {
         state_token: String,
         probe_generation: String,
         mode: FrameGenerationMode,
+    },
+    SetPerformance {
+        state_token: String,
+        probe_generation: String,
+        performance: bool,
     },
     SelectGpu {
         state_token: String,
@@ -97,10 +109,11 @@ enum Intent {
 }
 
 /// Page state owned by the companion. The GPU selector has one page-local
-/// disclosure; the mode switch has no disclosure state of its own.
+/// disclosure; neither switch has page-local state.
 pub(super) struct FrameGenerationPage {
     gpu_open: Rc<Cell<bool>>,
     mode_toggle: FocusHandle,
+    performance_toggle: FocusHandle,
     gpu_selector: FocusHandle,
     scroll: ScrollHandle,
     gpu_scroll: ScrollHandle,
@@ -113,6 +126,7 @@ impl FrameGenerationPage {
         Self {
             gpu_open: Rc::default(),
             mode_toggle: cx.focus_handle(),
+            performance_toggle: cx.focus_handle(),
             gpu_selector: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             gpu_scroll: ScrollHandle::new(),
@@ -345,6 +359,18 @@ fn contextual_reason(generation: &FrameGeneration, target: FrameGenerationMode) 
     Some(RECONFIGURING_NOTE.to_owned())
 }
 
+fn performance_intent(generation: &FrameGeneration) -> Option<Intent> {
+    if !generation.performance_enabled {
+        return None;
+    }
+    let (state_token, probe_generation) = intent_tokens(generation)?;
+    Some(Intent::SetPerformance {
+        state_token,
+        probe_generation,
+        performance: !generation.performance,
+    })
+}
+
 fn select_gpu_intent(generation: &FrameGeneration, uuid: [u8; 16]) -> Option<Intent> {
     let (state_token, probe_generation) = intent_tokens(generation)?;
     Some(Intent::SelectGpu {
@@ -381,35 +407,36 @@ impl HostState {
         if !accepted {
             return false;
         }
-        match intent {
+        let update = match intent {
             Intent::Select {
                 state_token,
                 probe_generation,
                 mode,
-            } => {
-                let update =
-                    self.runtime
-                        .set_frame_generation(state_token, probe_generation, *mode);
-                self.consume(update);
-            }
+            } => self
+                .runtime
+                .set_frame_generation(state_token, probe_generation, *mode),
+            Intent::SetPerformance {
+                state_token,
+                probe_generation,
+                performance,
+            } => self.runtime.set_frame_generation_performance(
+                state_token,
+                probe_generation,
+                *performance,
+            ),
             Intent::SelectGpu {
                 state_token,
                 probe_generation,
                 uuid,
-            } => {
-                let update =
-                    self.runtime
-                        .select_frame_generation_gpu(state_token, probe_generation, *uuid);
-                self.consume(update);
-            }
+            } => self
+                .runtime
+                .select_frame_generation_gpu(state_token, probe_generation, *uuid),
             Intent::Install {
                 state_token,
                 probe_generation,
-            } => {
-                let update = self.runtime.install_rife(state_token, probe_generation);
-                self.consume(update);
-            }
-        }
+            } => self.runtime.install_rife(state_token, probe_generation),
+        };
+        self.consume(update);
         true
     }
 }
@@ -438,7 +465,7 @@ fn intent_activation(
     })
 }
 
-/// Activation for the mode switch: dispatch the rendered intent, then
+/// Activation for either switch: dispatch the rendered intent, then
 /// repaint from the runtime projection. Focus stays on the switch itself.
 fn switch_activation(
     host: Rc<RefCell<HostState>>,
@@ -520,6 +547,13 @@ pub(super) fn focus_targets(
     let mut targets = Vec::new();
     if mode_switch(&snapshot.frame_generation).enabled {
         targets.push(page.mode_switch_target());
+    }
+    if performance_intent(&snapshot.frame_generation).is_some() {
+        targets.push(FocusTarget::scroll_item(
+            &page.performance_toggle,
+            &page.scroll,
+            PERFORMANCE_ITEM,
+        ));
     }
     let gpu_selector = snapshot.frame_generation.gpu_selector.as_ref();
     if let Some(selector) = gpu_selector
@@ -696,7 +730,7 @@ fn paint_status(generation: &FrameGeneration) -> Stateful<Div> {
 
 /// Brume switch: pill track with a sliding knob, sentence-case label and a
 /// real focus ring, in `Role::Switch` semantics. A disabled switch carries
-/// no tab stop, hit region or activation; `retain_focus` only keeps focus
+/// no tab stop, hit region or activation. Keep focus
 /// tracking alive on a control that already holds focus (reopen transition),
 /// so an accepted toggle never drops keyboard focus mid-transition and a
 /// blocked switch cannot be activated.
@@ -706,12 +740,12 @@ fn mode_switch_control(
     label: &'static str,
     accessible: &str,
     checked: bool,
-    enabled: bool,
-    retain_focus: bool,
+    window: &Window,
     focus: &FocusHandle,
     regions: &HitRegions,
     activate: Option<Activate>,
 ) -> Stateful<Div> {
+    let enabled = activate.is_some();
     let label_color = if enabled {
         brume::FOREGROUND
     } else {
@@ -755,12 +789,12 @@ fn mode_switch_control(
                 .child(label),
         )
         .child(controls::switch_track(checked, enabled));
-    if enabled || retain_focus {
+    if enabled || focus.is_focused(window) {
         row = row
             .track_focus(focus)
             .focus_visible(|style| style.border_color(brume::ACCENT));
     }
-    if enabled {
+    if let Some(activate) = activate {
         let focus_for_press = focus.clone();
         let press = move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
             focus_for_press.focus(window, cx);
@@ -771,9 +805,7 @@ fn mode_switch_control(
             .hover(|style| style.bg(brume::CONTROL_HOVER))
             .active(|style| style.bg(brume::CONTROL_PRESSED))
             .child(device_settings::hit_layer(regions));
-        if let Some(activate) = activate {
-            row = device_settings::with_activation(row, activate);
-        }
+        row = device_settings::with_activation(row, activate);
     }
     row.debug_selector(|| id.to_owned())
 }
@@ -821,24 +853,34 @@ pub(super) fn paint(
         || SWITCH_LABEL.to_owned(),
         |reason| format!("{SWITCH_LABEL}, {reason}"),
     );
-    let activate = switch_intent(generation, &switch)
-        .map(|intent| switch_activation(Rc::clone(host), weak.clone(), popup, intent));
+    let activate = |intent| switch_activation(Rc::clone(host), weak.clone(), popup, intent);
     let switch_control = mode_switch_control(
         FRAME_GENERATION_TOGGLE_ID,
         SWITCH_LABEL,
         &accessible,
         switch.checked,
-        switch.enabled,
-        // Retain focus tracking only when this control already holds focus:
-        // an accepted toggle's reopen transition disables the switch, and
-        // dropping tracking would lose keyboard focus to the popup's first
-        // target. A switch unavailable from the start never had focus, so
-        // it gets neither a tab stop nor tracking.
-        page.mode_toggle.is_focused(window),
+        window,
         &page.mode_toggle,
         regions,
-        activate,
+        switch_intent(generation, &switch).map(activate),
     );
+    let profile = if generation.performance {
+        "Performance: less detail in generated frames."
+    } else {
+        "Normal: more detail in generated frames."
+    };
+    let performance = mode_switch_control(
+        PERFORMANCE_ID,
+        PERFORMANCE_LABEL,
+        &format!("{PERFORMANCE_LABEL}, {profile}"),
+        generation.performance,
+        window,
+        &page.performance_toggle,
+        regions,
+        performance_intent(generation).map(activate),
+    )
+    .flex_shrink_0()
+    .mt(px(brume::MENU_GROUP_GAP));
 
     let install = install_intent(generation).map(|intent| {
         let host = Rc::clone(host);
@@ -907,10 +949,33 @@ pub(super) fn paint(
                         .map(diagnostic_line),
                 )
                 .child(
-                    device_settings::label(NOTE, LabelVariant::Note).id(FRAME_GENERATION_NOTE_ID),
+                    device_settings::label(NOTE, LabelVariant::Note)
+                        .id(FRAME_GENERATION_NOTE_ID)
+                        .debug_selector(|| FRAME_GENERATION_NOTE_ID.to_owned()),
                 ),
         );
-    let mut viewport = viewport.child(mode);
+    let explanation = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .px(px(brume::MENU_ROW_INSET))
+        .gap(px(brume::GAP_SMALL))
+        .child(device_settings::label(profile, LabelVariant::Note))
+        .when(generation.performance, |body| {
+            body.child(
+                device_settings::label(PERFORMANCE_WARNING, LabelVariant::Note)
+                    .id(PERFORMANCE_WARNING_ID)
+                    .accessibility_id(PERFORMANCE_WARNING_ID)
+                    .role(Role::Label)
+                    .aria_label(PERFORMANCE_WARNING)
+                    .debug_selector(|| PERFORMANCE_WARNING_ID.to_owned())
+                    .w_full()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .text_color(brume::PLAYBACK_PAUSED),
+            )
+        });
+    let mut viewport = viewport.child(mode).child(performance).child(explanation);
     if let Some(selector) = gpu_selector {
         viewport = viewport.child(paint_gpu_selector(
             page,
@@ -941,6 +1006,8 @@ pub(super) fn paint(
 pub(super) fn test_projection() -> FrameGeneration {
     FrameGeneration {
         requested: FrameGenerationMode::Off,
+        performance: false,
+        performance_enabled: true,
         status: FrameGenerationStatus::Off,
         state_token: "state:1".into(),
         probe_generation: "1".into(),

@@ -197,12 +197,23 @@ impl FrameGenerationStatus {
 // Checked plan
 // ---------------------------------------------------------------------------
 
+/// Inference quality for synthesized frames, independent of capture and output size.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceProfile {
+    #[default]
+    Normal,
+    Performance,
+}
+
 /// One verified RIFE 4.6 installation, exact adapter and admitted input rate.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct FrameGenerationPlan {
     mode: FrameGenerationMode,
     device_uuid: [u8; 16],
     input_rate: FrameRate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inference_profile: Option<InferenceProfile>,
     #[serde(skip)]
     install: VerifiedRifeInstall,
 }
@@ -222,6 +233,7 @@ impl FrameGenerationPlan {
             mode,
             device_uuid,
             input_rate,
+            inference_profile: None,
             install,
         })
     }
@@ -242,12 +254,27 @@ impl FrameGenerationPlan {
         self.input_rate
     }
 
+    pub(crate) fn with_inference_profile(mut self, profile: InferenceProfile) -> Self {
+        self.inference_profile = Some(profile);
+        self
+    }
+
+    pub const fn inference_profile(&self) -> Option<InferenceProfile> {
+        self.inference_profile
+    }
+
     /// lavfi borrows these descriptors from the plan for the owner's lifetime.
     pub fn filter_spec(&self) -> String {
         let [helper_fd, param_fd, model_fd] = self.install.raw_fds();
         let multiplier = self.mode.multiplier().expect("checked active mode");
+        // Omission keeps the qualification harness's environment override.
+        let profile = match self.inference_profile {
+            None => "",
+            Some(InferenceProfile::Normal) => ":inference_profile=1",
+            Some(InferenceProfile::Performance) => ":inference_profile=2",
+        };
         format!(
-            "@{FILTER_LABEL}:lavfi=[furami_framegen=multiplier={multiplier}:device={}:rate_num={}:rate_den={}:helper_fd={helper_fd}:param_fd={param_fd}:model_fd={model_fd}]",
+            "@{FILTER_LABEL}:lavfi=[furami_framegen=multiplier={multiplier}{profile}:device={}:rate_num={}:rate_den={}:helper_fd={helper_fd}:param_fd={param_fd}:model_fd={model_fd}]",
             self.uuid_string(),
             self.input_rate.numerator(),
             self.input_rate.denominator(),
@@ -620,6 +647,35 @@ mod tests {
         );
         let report = serde_json::to_value(&plan).unwrap();
         assert!(report.get("install").is_none());
+    }
+
+    #[test]
+    fn framegen_profile_is_frozen_per_plan_without_changing_cadence() {
+        let rate = FrameRate::new(30, 1).unwrap();
+        let base = fixture_plan(FrameGenerationMode::Twice, rate);
+        let normal = base
+            .clone()
+            .with_inference_profile(InferenceProfile::Normal);
+        let performance = base
+            .clone()
+            .with_inference_profile(InferenceProfile::Performance);
+
+        assert_ne!(normal, performance);
+        assert_eq!(base.inference_profile(), None);
+        for (plan, profile, option) in [
+            (normal, InferenceProfile::Normal, ":inference_profile=1"),
+            (
+                performance,
+                InferenceProfile::Performance,
+                ":inference_profile=2",
+            ),
+        ] {
+            assert_eq!(plan.inference_profile(), Some(profile));
+            assert_eq!(plan.mode(), FrameGenerationMode::Twice);
+            assert_eq!(plan.input_rate(), rate);
+            assert!(plan.filter_spec().contains(option));
+            assert_eq!(plan.filter_spec().replace(option, ""), base.filter_spec());
+        }
     }
 
     #[test]

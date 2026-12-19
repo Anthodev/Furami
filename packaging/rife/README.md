@@ -29,10 +29,30 @@ and `libgcc_s.so.1` at runtime. Furami supplies sealed descriptors for the
 exact `flownet.param` and `flownet.bin` files and selects the Vulkan device
 by its exact `VkPhysicalDeviceIDProperties.deviceUUID`.
 
-The capture dimensions do not set the resolution of the model inputs.
-Inference fits within 1280×720; synthetic frames are scaled back to the
-capture size and originals stay at their native size. The transport admits
-even dimensions within a 256 MiB budget for five worst-case 4:2:2 frame slots.
+Keep the x86-64 baseline when compiling the helper. Where supported, the
+compiler [selects an AVX2 or default version at runtime](https://gcc.gnu.org/onlinedocs/gcc/Function-Multiversioning.html)
+for RGB conversion and vertical blending. Horizontal resizing checks SSSE3
+separately and has a scalar fallback. Do not set `-mavx2` or `-march=native`
+globally: that would also change the baseline code.
+
+The app sets the filter's `inference_profile` option for each capture.
+In the 64-byte Hello packet, word 14 (zero-based) carries the profile:
+1 for Normal (up to 1280×720), 2 for Performance (up to 854×480). Word 15
+must be zero. An explicit profile takes precedence over the environment.
+
+For qualification and legacy senders only, an omitted option or zero
+selects the old behavior: `FURAMI_RIFE_PERFORMANCE=1` uses 640×360,
+`480` uses 854×480 and anything else uses 1280×720.
+
+The helper chooses the cap before warm-up and preserves the aspect ratio
+with even dimensions. It never enlarges smaller inputs for inference.
+With 1920×1080 capture, Performance runs the model on a padded 864×480
+tensor. Only generated frames are scaled back up. Originals and output
+dimensions do not change.
+
+The switch needs a build with the matching helper. Do not replace the helper
+in an existing installation. The transport admits even dimensions within
+a 256 MiB budget for five worst-case 4:2:2 frame slots.
 This is a memory bound, not a promise of real-time performance for every size.
 
 Before signalling `Ready`, the helper runs one synthetic inference at the
@@ -44,6 +64,16 @@ RIFE 4.6 weights:
 
 ```sh
 python3 packaging/rife/test-warmup.py /abs/furami-rife-helper /abs/model VULKAN_UUID
+```
+
+To check inference geometry and RGB conversion without a GPU, run from
+`packaging/rife/`:
+
+```sh
+out=$(mktemp -d)
+for test in test-inference-size test-yuv; do
+    c++ -std=c++17 -O3 yuv.cpp "$test.cpp" -o "$out/$test" && "$out/$test" || exit 1
+done
 ```
 
 ## Model installation and licensing

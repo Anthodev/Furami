@@ -30,7 +30,8 @@ static pthread_cond_t gate_condition = PTHREAD_COND_INITIALIZER;
 static int gate_armed, gate_entered, gate_released, last_closed_fd = -1;
 static int device_fd = -1, streaming, count = 6, sequence, fifo[MAX_BUFFERS], ready;
 static int queued[MAX_BUFFERS], mapped[MAX_BUFFERS], ids[MAX_BUFFERS];
-static unsigned char *memory[MAX_BUFFERS];
+static unsigned char *memory[MAX_BUFFERS], *orphaned[MAX_BUFFERS];
+static int queue_busy;
 static uint32_t pixel_format;
 static char scenario[64];
 static struct fixture_stats stats;
@@ -124,13 +125,20 @@ static int synthetic_open(const char *path, int flags)
     const char *value = getenv("FURAMI_V4L2_SCENARIO");
     snprintf(scenario, sizeof(scenario), "%s", value ? value : "backlog");
     count = is_case("two") ? 2 : is_case("lifetime") || is_case("held_duplicate") ? 8 : 6;
-    memset(&stats, 0, sizeof(stats));
+    if (is_case("reopen") && stats.mappings) {
+        /* Closing the fd alone does not release a queue pinned by VMAs. */
+        if (queue_busy) return error(EBUSY);
+        memcpy(orphaned, memory, sizeof(orphaned));
+    } else {
+        memset(&stats, 0, sizeof(stats));
+        sequence = 0;
+    }
     memset(queued, 0, sizeof(queued));
     memset(mapped, 0, sizeof(mapped));
-    ready = sequence = streaming = 0;
+    ready = streaming = 0;
     device_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (device_fd < 0) return -1;
-    stats.opens = 1;
+    stats.opens++;
     stats.nonblock = !!(flags & O_NONBLOCK);
     return device_fd;
 }
@@ -189,6 +197,8 @@ int munmap(void *address, size_t length)
     pthread_mutex_lock(&mutex);
     for (int i = 0; i < count; i++) if (mapped[i] && memory[i] == address) {
         mapped[i] = 0; stats.mappings--; break;
+    } else if (orphaned[i] && orphaned[i] == address) {
+        orphaned[i] = NULL; stats.mappings--; break;
     }
     pthread_mutex_unlock(&mutex);
     return REAL(int (*)(void *, size_t), "munmap")(address, length);
@@ -226,9 +236,23 @@ static int synthetic_ioctl(unsigned long request, void *argument)
         parameter->parm.capture.timeperframe.denominator = 60;
         return 0;
     }
-    case VIDIOC_REQBUFS:
+    case VIDIOC_REQBUFS: {
+        struct v4l2_requestbuffers *req = argument;
         if (is_case("req-error")) return error(EIO);
-        ((struct v4l2_requestbuffers *)argument)->count = count; return 0;
+        if (is_case("reopen")) {
+            req->capabilities = V4L2_BUF_CAP_SUPPORTS_ORPHANED_BUFS;
+            if (!req->count) {
+                if (!queue_busy || streaming || stats.streamoffs != 1 ||
+                    req->type != V4L2_BUF_TYPE_VIDEO_CAPTURE || req->memory != V4L2_MEMORY_MMAP) {
+                    stats.violations++; return error(EINVAL);
+                }
+                queue_busy = 0;
+                return 0;
+            }
+            queue_busy = 1;
+        }
+        req->count = count; return 0;
+    }
     case VIDIOC_QUERYBUF: {
         struct v4l2_buffer *buffer = argument;
         if (buffer->index >= (unsigned)count) return error(EINVAL);
@@ -272,6 +296,8 @@ static int synthetic_ioctl(unsigned long request, void *argument)
     case VIDIOC_DQBUF: {
         struct v4l2_buffer *buffer = argument;
         unsigned attempt = ++stats.dequeues;
+        if (!strncmp(scenario, "clock-", 6) && !ready)
+            produce(1);
         if (is_case("dqerror") && attempt == 2) return error(EIO);
         if (is_case("firsterror") && attempt == 1) return error(ENODEV);
         if (is_case("eintr") && attempt == 2) return error(EINTR);
@@ -289,6 +315,22 @@ static int synthetic_ioctl(unsigned long request, void *argument)
         buffer->bytesused = payload_size();
         buffer->flags = 0;
         buffer->timestamp.tv_sec = ids[index]; buffer->timestamp.tv_usec = 0;
+        if (!strncmp(scenario, "clock-", 6)) {
+            // Fixed 60 Hz timeline, deliberately older than any filter hold.
+            static int64_t epoch_us;
+            if (!epoch_us) {
+                struct timespec now;
+                if (clock_gettime(CLOCK_MONOTONIC, &now)) return error(EIO);
+                epoch_us = (int64_t)now.tv_sec * 1000000 + now.tv_nsec / 1000;
+                epoch_us += is_case("clock-future") ? 3000000 : -3000000;
+            }
+            const int64_t us = epoch_us + (ids[index] - 1) * INT64_C(1000000) / 60;
+            buffer->flags = is_case("clock-unknown") ? 0 :
+                            is_case("clock-copy") ? V4L2_BUF_FLAG_TIMESTAMP_COPY :
+                            V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+            buffer->timestamp.tv_sec = us / 1000000;
+            buffer->timestamp.tv_usec = us % 1000000;
+        }
         buffer->sequence = ids[index];
         if (ids[index] == count && is_case("oversize")) buffer->bytesused = MAP_LENGTH + 1;
         if (ids[index] == count && is_case("short")) buffer->bytesused--;
@@ -302,7 +344,7 @@ int ioctl(int fd, unsigned long request, ...)
 {
     va_list ap; va_start(ap, request); void *argument = va_arg(ap, void *); va_end(ap);
     pthread_mutex_lock(&mutex);
-    if (fd >= 0 && fd == last_closed_fd && request == VIDIOC_QBUF) {
+    if (fd >= 0 && fd != device_fd && fd == last_closed_fd && request == VIDIOC_QBUF) {
         stats.violations++;
         pthread_mutex_unlock(&mutex);
         return error(EBADF);

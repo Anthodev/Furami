@@ -19,6 +19,8 @@ pub struct SourceProfile {
     /// The user's frame-generation GPU choice for this source, when one was
     /// ever made. The frame-generation mode itself stays session-only.
     frame_generation_gpu: Option<[u8; 16]>,
+    /// Performance is remembered even while frame generation is off.
+    frame_generation_performance: bool,
 }
 
 impl SourceProfile {
@@ -38,7 +40,13 @@ impl SourceProfile {
             binding,
             settings,
             frame_generation_gpu,
+            frame_generation_performance: false,
         })
+    }
+
+    pub(super) fn with_frame_generation_performance(mut self, performance: bool) -> Self {
+        self.frame_generation_performance = performance;
+        self
     }
 
     pub fn binding(&self) -> ProfileBinding {
@@ -51,6 +59,10 @@ impl SourceProfile {
 
     pub fn frame_generation_gpu(&self) -> Option<[u8; 16]> {
         self.frame_generation_gpu
+    }
+
+    pub fn frame_generation_performance(&self) -> bool {
+        self.frame_generation_performance
     }
 }
 
@@ -178,6 +190,21 @@ impl SourceProfiles {
         }
     }
 
+    /// Returns whether a profile matched, even when restoring Normal.
+    pub(crate) fn set_frame_generation_performance(
+        &mut self,
+        identity: &DeviceIdentity,
+        serial_unique: bool,
+        performance: bool,
+    ) -> bool {
+        let binding = self.binding_for(identity, serial_unique);
+        let Some(profile) = self.find_mut(identity, binding) else {
+            return false;
+        };
+        profile.frame_generation_performance = performance;
+        true
+    }
+
     pub fn binding_for(&self, selected: &DeviceIdentity, serial_unique: bool) -> ProfileBinding {
         if selected.serial().is_some() && serial_unique && !self.group_is_restricted(selected) {
             ProfileBinding::Serial
@@ -234,11 +261,7 @@ impl SourceProfiles {
         } else {
             ProfileBinding::Serial
         };
-        let entry = self.entries.iter_mut().find(|profile| match binding {
-            ProfileBinding::Serial => same_serial_group(&profile.settings.video.identity, identity),
-            ProfileBinding::Topology => profile.settings.video.identity == *identity,
-        });
-        if let Some(profile) = entry {
+        if let Some(profile) = self.find_mut(identity, binding) {
             profile.binding = binding;
             profile.settings.video.clone_from(&settings.video);
             profile
@@ -263,6 +286,7 @@ impl SourceProfiles {
                 binding,
                 settings,
                 frame_generation_gpu: initial_frame_generation_gpu.filter(|uuid| *uuid != [0; 16]),
+                frame_generation_performance: false,
             });
         }
         // Once a Topology profile exists its binding carries this history, so

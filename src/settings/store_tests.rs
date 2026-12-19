@@ -2925,6 +2925,114 @@ fn source_profiles_round_trip_all_settings_and_globals_without_cross_source_inhe
 }
 
 #[test]
+fn frame_generation_performance_round_trips_per_source_and_clears_on_normal() {
+    let directory = temp_dir("framegen-performance-roundtrip");
+    let path = settings_path(&directory);
+    let (a, b) = two_profile_settings();
+    let mut profiles = SourceProfiles::default();
+    profiles.upsert_verified(&applied_settings(a.clone()), ProfileBinding::Serial);
+    profiles.upsert_verified(&applied_settings(b.clone()), ProfileBinding::Serial);
+    let (mut store, _) = SettingsStore::load(path.clone());
+
+    for performance in [true, false] {
+        assert!(profiles.set_frame_generation_performance(&a.video.identity, true, performance));
+        store
+            .save_profiles(&profiles, Some(&b.video.identity), preferences())
+            .unwrap();
+
+        let wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(wire["schema_version"], 3);
+        for profile in wire["profiles"].as_array().unwrap() {
+            let settings = &profile["settings"];
+            let serial = settings["video"]["identity"]["serial"].as_str();
+            let enabled = performance && serial == a.video.identity.serial();
+            let expected = enabled.then_some(serde_json::Value::Bool(true));
+            assert_eq!(
+                profile.get("frame_generation_performance"),
+                expected.as_ref()
+            );
+            assert!(settings.get("frame_generation_performance").is_none());
+        }
+
+        let (_, outcome) = SettingsStore::load(path.clone());
+        let LoadOutcome::Loaded { document, .. } = outcome else {
+            panic!("both source preferences must reload");
+        };
+        profiles = document.profiles;
+        let first = profiles.lookup_profile(&a.video.identity, true).unwrap();
+        let second = profiles.lookup_profile(&b.video.identity, true).unwrap();
+        assert_eq!(first.frame_generation_performance(), performance);
+        assert!(!second.frame_generation_performance());
+        assert_eq!(first.settings(), &a);
+        assert_eq!(second.settings(), &b);
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn frame_generation_performance_defaults_to_normal_in_v3_but_rejects_non_booleans() {
+    let directory = temp_dir("framegen-performance-v3");
+    let path = settings_path(&directory);
+    let (mut store, _) = SettingsStore::load(path.clone());
+    let applied = applied_settings(draft_settings());
+    persist_verified(&mut store, &applied, preferences()).unwrap();
+    let mut wire: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(wire["schema_version"], 3);
+    let key = "frame_generation_performance";
+    assert!(wire["profiles"][0].get(key).is_none());
+    for value in [None, Some(false)] {
+        if let Some(value) = value {
+            wire["profiles"][0][key] = value.into();
+            fs::write(&path, wire.to_string()).unwrap();
+        }
+        let (_, outcome) = SettingsStore::load(path.clone());
+        let LoadOutcome::Loaded { document, .. } = outcome else {
+            panic!("v3 must accept an absent or false performance preference");
+        };
+        assert!(!document.profiles.entries()[0].frame_generation_performance());
+    }
+
+    let field = format!(r#""{key}":false"#);
+    let duplicated = wire
+        .to_string()
+        .replacen(&field, &format!("{field},{field}"), 1);
+    refused_schema(&directory, "duplicate performance key", &duplicated);
+    assert_eq!(fs::read(&path).unwrap(), duplicated.as_bytes());
+
+    for invalid in [
+        serde_json::json!(null),
+        serde_json::json!(1),
+        serde_json::json!("true"),
+    ] {
+        wire["profiles"][0][key] = invalid;
+        let json = wire.to_string();
+        refused_schema(&directory, "non-boolean performance preference", &json);
+        assert_eq!(fs::read(&path).unwrap(), json.as_bytes());
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn frame_generation_performance_key_is_refused_in_v2_documents() {
+    let directory = temp_dir("framegen-performance-v2");
+    let path = settings_path(&directory);
+    let serial = wire_profile("serial", APPLIED);
+    let plain = v2_document(&format!("[{serial}]"), "null");
+    fs::write(&path, &plain).unwrap();
+    let (_, outcome) = SettingsStore::load(path.clone());
+    assert!(matches!(outcome, LoadOutcome::Loaded { .. }));
+
+    let mut wire: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    for performance in [true, false] {
+        wire["profiles"][0]["frame_generation_performance"] = performance.into();
+        let json = wire.to_string();
+        refused_schema(&directory, "performance key in v2", &json);
+        assert_eq!(fs::read(&path).unwrap(), json.as_bytes());
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn frame_generation_gpu_round_trips_and_absent_key_defaults_to_none() {
     let directory = temp_dir("framegen-gpu-roundtrip");
     let path = settings_path(&directory);

@@ -141,7 +141,8 @@ int serve() {
     // regardless of the requested layout or multiplier. Check before narrowing.
     constexpr uint64_t max_mapping_bytes = 256ULL * 1024 * 1024;
     constexpr uint64_t max_pixels = max_mapping_bytes / (5 * 2);
-    if (hello != Receive::Message || !valid(p, Hello, 14) ||
+    if (hello != Receive::Message || !valid(p, Hello, 15) ||
+        p[14] > static_cast<uint32_t>(furami::InferenceProfile::Performance) ||
         p[2] == 0 || p[3] == 0 || ((p[2] | p[3]) & 1) ||
         uint64_t(p[2]) * p[3] > max_pixels ||
         (p[4] != 1 && p[4] != 2) || (p[5] != 2 && p[5] != 4) ||
@@ -150,7 +151,7 @@ int serve() {
         return fail(BadRequest);
 
     const furami::Layout layout{{int(p[2]), int(p[3])}, p[4] == 1 ? 2 : 1, p[10] == 2, p[11] == 2,
-                                int(p[12]), int(p[13])};
+                                int(p[12]), int(p[13]), static_cast<furami::InferenceProfile>(p[14])};
     const int multiplier = int(p[5]);
     const auto slot_bytes = layout.bytes();
     const auto extent = uint64_t(1 + multiplier) * slot_bytes;

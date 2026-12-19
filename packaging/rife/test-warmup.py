@@ -34,7 +34,7 @@ def memfd(stack, name, size=0, contents=None):
     return fd
 
 
-def check(helper, model, uuid, multiplier):
+def check(helper, model, uuid, multiplier, *, profile=0, reserved=0, expect_bad_request=False):
     width, height = 2560, 1440
     pixels = width * height
     slot = pixels * 3 // 2  # planar 4:2:0
@@ -60,8 +60,13 @@ def check(helper, model, uuid, multiplier):
         child.close()
         try:
             parent.sendall(packet(1, width, height, 1, multiplier,
-                                  *struct.unpack("<4I", uuid.bytes), 2, 1, 0, 0))
-            if parent.recv(PACKET.size) != packet(2):
+                                  *struct.unpack("<4I", uuid.bytes), 2, 1, 0, 0, profile, reserved))
+            reply = parent.recv(PACKET.size)
+            if expect_bad_request:
+                if reply != packet(5, 1):
+                    raise RuntimeError(f"expected BadRequest for HELLO words 14/15: {profile}/{reserved}")
+                return
+            if reply != packet(2):
                 raise RuntimeError("helper did not send Ready")
             def check_outputs(stage):
                 for offset in range(2 * slot, extent, slot):
@@ -92,6 +97,9 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("uuid", type=UUID)
     args = parser.parse_args()
+    helper = str(args.helper.resolve())
+    check(helper, args.model, args.uuid, 2, profile=3, expect_bad_request=True)
+    check(helper, args.model, args.uuid, 2, reserved=1, expect_bad_request=True)
     for mode in (2, 4):
-        check(str(args.helper.resolve()), args.model, args.uuid, mode)
+        check(helper, args.model, args.uuid, mode)
         print(f"{mode}x: GPU warm-up complete at Ready, first Job processed")

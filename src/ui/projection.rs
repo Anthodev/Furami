@@ -57,6 +57,8 @@ pub(crate) struct FrameGeneration {
     pub probe_generation: String,
     pub probing: bool,
     pub requested: FrameGenerationMode,
+    pub performance: bool,
+    pub performance_enabled: bool,
     pub status: FrameGenerationStatus,
     pub rows: Vec<FrameGenerationRow>,
     pub gpu_selector: Option<FrameGenerationGpuSelector>,

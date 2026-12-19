@@ -1357,12 +1357,19 @@ fn native_geometry_is_finite_and_never_accepts_free_text_commands_or_object_name
         4,
         r#"{"object_name":"menuOpenLogs","x":1,"y":2,"width":120,"height":24,"text":"private-user-marker","command":"private-user-marker","label":"private-user-marker"}"#,
     );
-    logging::native_event(
-        &harness.handle,
-        "ui_control",
-        4,
-        r#"{"object_name":"frameGenerationSelector_row_2x","text":"private-user-marker"}"#,
-    );
+    let framegen_controls = [
+        "frameGenerationSelector_row_2x",
+        "frameGenerationPerformance",
+        "frameGenerationPerformanceWarning",
+    ];
+    for control in framegen_controls {
+        logging::native_event(
+            &harness.handle,
+            "ui_control",
+            4,
+            &format!(r#"{{"object_name":"{control}","text":"private-user-marker"}}"#),
+        );
+    }
     logging::native_event(
         &harness.handle,
         "qt_geometry",
@@ -1381,7 +1388,9 @@ fn native_geometry_is_finite_and_never_accepts_free_text_commands_or_object_name
     for output in [text, console] {
         assert!(!output.contains("private-user-marker"));
         assert!(output.contains("menuOpenLogs"));
-        assert!(output.contains("frameGenerationSelector_row_2x"));
+        for control in framegen_controls {
+            assert!(output.contains(&format!(r#""{control}""#)));
+        }
         for line in output.lines() {
             let _: Value = serde_json::from_str(line).unwrap();
         }

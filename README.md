@@ -100,12 +100,20 @@ Frame generation is **off by default**. RIFE 4.6 interpolates frames in compatib
 2. Select **Install RIFE 4.6**. With an internet connection, Furami downloads and verifies the helper and model weights in your user cache. No system-wide installation is needed. If the button is unavailable, the build may not provide the RIFE download.
 3. If Furami detects multiple GPUs, choose one in **Vulkan GPU**. Select **2×** to enable frame generation. Select **Off** to return to the native preview or to change GPUs.
 
+### Performance profile
+
+In **Frame generation**, turn on **Performance mode** to reduce GPU work. **Normal** (the default) runs RIFE at up to 1280×720. **Performance** lowers that limit to 854×480. Generated frames can look softer, but the original frames, capture settings and output dimensions stay the same.
+
+For 30 fps games on lower-end PCs, we strongly recommend **1280×720 capture at 30 fps**. With **2×**, that targets **720p at 60 fps**. Higher resolutions or rates can cause stutter or make **2×** turn off. This is a recommendation, not an output cap.
+
+Furami saves **Performance mode** separately for each capture card, even when **2×** is off. Cards without a saved choice start in **Normal**. Restoring the profile does not turn on **2×**. Changing the mode while **2×** is on briefly reopens the preview.
+
 ### Frame generation limitations
 
-- **Capture compatibility.** Frame generation accepts progressive SDR capture in NV12, YUYV or MJPG at 29.97, 30, 59.94 or 60 fps. Capture dimensions must be even and fit the frame buffer budget. There is no 1080p capture limit, but RIFE processes images at up to 1280×720 and scales the generated frames back to the capture size.
-- **GPU compatibility.** Furami uses one eligible Vulkan GPU for both rendering and RIFE while frame generation is on. The GPU choice is not saved and does not affect the native preview in **Off**. If a mode is unavailable, the menu shows the reason.
+- **Capture compatibility.** Frame generation accepts progressive SDR capture in NV12, YUYV or MJPG at 29.97, 30, 59.94 or 60 fps. Capture dimensions must be even and fit the frame buffer budget. There is no 1080p capture limit. RIFE scales generated frames back to the capture size when needed.
+- **GPU compatibility.** Furami uses one eligible Vulkan GPU for both rendering and RIFE while frame generation is on. Furami saves your GPU choice per capture card. It does not affect the native preview in **Off**. If a mode is unavailable, the menu shows the reason.
 - **Cadence.** At 59.94 or 60 fps, Furami needs to detect a regular pattern of repeated frames before it interpolates. A stream that already delivers distinct frames at that rate stays native. Frame generation targets up to 60 fps but does not guarantee a higher displayed frame rate.
-- **Latency and fallback.** Frame generation can add video latency. If RIFE misses its deadline, including on the first attempt, Furami can return to **Off**. You can try **2×** again or leave it off for the lowest latency. The selected mode is not saved and resets when you relaunch Furami or change capture source.
+- **Latency and fallback.** Frame generation can add video latency. Furami skips some interpolations if processing falls behind, keeping the original frames in order. If a generated frame is late, Furami discards it and tries again on a fresh pair. After two consecutive misses, interpolation pauses briefly while native playback continues. Five consecutive misses, a stalled helper or a processing error can return the preview to **Off**. You can try **2×** again or leave it off for the lowest latency. The selected mode is not saved and resets when you relaunch Furami or change capture source.
 
 <a id="controls"></a>
 
@@ -140,7 +148,7 @@ When upgrading from 1.x, keep your existing settings file; capture profiles need
 
 | Scope | Contents |
 | --- | --- |
-| Per-card profile | Resolution, framerate, input format, renderer settings and capture audio, restored when that source is selected again. |
+| Per-card profile | Resolution, framerate, input format, renderer settings, frame generation performance mode and capture audio, restored when that source is selected again. |
 | Global preferences | Audio backend, output routing, playback volume, mute, fullscreen, statistics visibility and diagnostic-logging opt-in. |
 
 <details>

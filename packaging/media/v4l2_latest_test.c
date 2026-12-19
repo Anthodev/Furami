@@ -161,6 +161,8 @@ int main(int argc, char **argv)
     av_dict_set(&options, "video_size", "16x16", 0);
     av_dict_set(&options, "framerate", "60/1", 0);
     if (enabled || explicit_off) av_dict_set(&options, "furami_latest", enabled ? "1" : "0", 0);
+    AVDictionary *reopen_options = NULL;
+    if (!strcmp(scenario, "reopen")) CHECK(av_dict_copy(&reopen_options, options, 0) == 0);
     int result = avformat_open_input(&context, getenv("FURAMI_V4L2_FIXTURE_PATH"), input, &options);
     /* On failure avformat_open_input can preserve the original option dict. */
     if (result >= 0)
@@ -250,11 +252,48 @@ int main(int argc, char **argv)
         }
         if (enabled && (!strcmp(scenario, "continuous") || two)) CHECK(state.dequeues == (two ? 2 : 6));
         if (enabled && !strcmp(scenario, "eintr")) CHECK(state.dequeues == 6 && state.successful_dequeues == 5);
+        if (reopen_options) {
+            CHECK(explicit_off && !jpeg && state.held == 1 && !state.requeues);
+            AVPacket *clone = av_packet_clone(packet);
+            CHECK(clone);
+            avformat_close_input(&context);
+            av_packet_free(&packet);
+            snapshot(&state);
+            CHECK(state.closes == 1 && state.streamoffs == 1 && !state.violations);
+            CHECK(initial.mappings && state.mappings == initial.mappings);
+            context = avformat_alloc_context();
+            CHECK(context);
+            context->flags |= AVFMT_FLAG_NOPARSE | AVFMT_FLAG_NOFILLIN;
+            CHECK(avformat_open_input(&context, getenv("FURAMI_V4L2_FIXTURE_PATH"), input, &reopen_options) == 0);
+            av_dict_free(&reopen_options);
+            CHECK(av_read_frame(context, second) == 0);
+            snapshot(&state);
+            CHECK(state.opens == 2 && state.mappings == 2 * initial.mappings);
+            CHECK(state.held == 1 && !state.requeues && !state.violations);
+            check_packet(clone, 1, 0, 384);
+            check_packet(second, initial.mappings + 1, 0, 384);
+            /* Both packets use buffer index zero, but only the new one can QBUF. */
+            av_packet_free(&clone);
+            snapshot(&state);
+            CHECK(state.mappings == initial.mappings && state.held == 1);
+            CHECK(!state.requeues && !state.violations);
+            check_packet(second, initial.mappings + 1, 0, 384);
+            av_packet_free(&second);
+            avformat_close_input(&context);
+            snapshot(&state);
+            CHECK(state.closes == 2 && state.streamoffs == 2 && !state.mappings);
+            CHECK(state.requeues == 1 && !state.violations);
+            puts("PASS reopen orphaned queue/old clone/no cross-capture QBUF");
+            return 0;
+        }
         if (!strcmp(scenario, "close-race")) {
             int (*gate)(enum fixture_gate_action) = dlsym(RTLD_DEFAULT, "furami_fixture_qbuf_gate");
             CHECK(gate);
-            CHECK(produce(1) == 1 && av_read_frame(context, second) == 0);
-            check_packet(second, 7, jpeg, -1);
+            // Latest drained the backlog; FIFO still has the next frame queued.
+            if (enabled)
+                CHECK(produce(1) == 1);
+            CHECK(av_read_frame(context, second) == 0);
+            check_packet(second, enabled ? 7 : 2, jpeg, -1);
             CHECK(gate(FIXTURE_GATE_ARM) == 0);
             pthread_t releasing, closing;
             CHECK(pthread_create(&releasing, NULL, release_packet_thread, packet) == 0);
@@ -288,7 +327,7 @@ int main(int argc, char **argv)
             CHECK(state.closes == 1 && state.streamoffs == 1 && !state.violations);
             CHECK(state.mappings == initial.mappings);
             unsigned requeues_at_close = state.requeues;
-            check_packet(second, 7, jpeg, -1);
+            check_packet(second, enabled ? 7 : 2, jpeg, -1);
             av_packet_free(&second);
             snapshot(&state);
             CHECK(!state.mappings && !state.violations && state.requeues == requeues_at_close);
@@ -297,6 +336,15 @@ int main(int argc, char **argv)
         }
         if (!strcmp(scenario, "close-held") || !strcmp(scenario, "close-error") ||
             !strcmp(scenario, "streamoff-error")) {
+            if (explicit_off) {
+                /* Leave two consecutive frames outstanding at shutdown. */
+                CHECK(initial.mappings && state.dequeues == 1);
+                CHECK(av_read_frame(context, second) == 0);
+                snapshot(&state);
+                CHECK(state.dequeues == 2 && state.successful_dequeues == 2);
+                CHECK(state.held == (jpeg ? 0u : 2u) && state.requeues == (jpeg ? 2u : 0u));
+                check_packet(second, 2, jpeg, -1);
+            }
             AVPacket *clone = av_packet_clone(packet);
             CHECK(clone);
             unsigned requeues_before_close = state.requeues;
@@ -306,6 +354,7 @@ int main(int argc, char **argv)
             /* Raw clones retain the mappings; compressed clones must not. */
             CHECK(state.mappings == retained_mappings);
             CHECK(state.closes == 1 && state.streamoffs == 1 && !state.violations);
+            CHECK(state.requeues == requeues_before_close);
             check_packet(packet, expected, jpeg, -1);
             check_packet(clone, expected, jpeg, -1);
             av_packet_free(&packet);
@@ -313,6 +362,13 @@ int main(int argc, char **argv)
             CHECK(state.mappings == retained_mappings && state.requeues == requeues_before_close);
             check_packet(clone, expected, jpeg, -1);
             av_packet_free(&clone);
+            if (explicit_off) {
+                /* The first buffer's final release must not retire the second. */
+                snapshot(&state);
+                CHECK(state.mappings == retained_mappings && !state.violations);
+                CHECK(state.requeues == requeues_before_close);
+                check_packet(second, 2, jpeg, -1);
+            }
             av_packet_free(&second);
             snapshot(&state);
             CHECK(!state.mappings && state.requeues == requeues_before_close && !state.violations);

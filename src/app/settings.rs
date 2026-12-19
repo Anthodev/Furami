@@ -30,22 +30,57 @@ pub fn resolve_settings_path(xdg: Option<&OsStr>, home: Option<&OsStr>) -> Resul
     Ok(root.join(".config/furami/settings.json"))
 }
 
-fn take_pending_frame_generation_gpu(
-    pending: &mut Vec<(DeviceIdentity, [u8; 16])>,
-    identity: &DeviceIdentity,
-    serial_match: bool,
-) -> Option<[u8; 16]> {
-    let position = pending.iter().position(|(candidate, _)| {
-        candidate == identity || (serial_match && same_serial_group_identity(candidate, identity))
-    })?;
-    Some(pending.remove(position).1)
+/// Choices made before a source has a verified profile. Each setting tracks
+/// its own source identity in case a serial collision is discovered later.
+#[derive(Default)]
+struct PendingChoices<T> {
+    entries: Vec<(DeviceIdentity, T)>,
 }
 
-fn same_serial_group_identity(left: &DeviceIdentity, right: &DeviceIdentity) -> bool {
-    left.serial().is_some()
-        && left.vendor_id() == right.vendor_id()
-        && left.product_id() == right.product_id()
-        && left.serial() == right.serial()
+impl<T: Copy> PendingChoices<T> {
+    fn position(&self, identity: &DeviceIdentity, binding: ProfileBinding) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|(candidate, _)| pending_matches(candidate, identity, binding))
+    }
+
+    fn get(&self, identity: &DeviceIdentity, binding: ProfileBinding) -> Option<T> {
+        self.position(identity, binding).map(|i| self.entries[i].1)
+    }
+
+    fn take(&mut self, identity: &DeviceIdentity, binding: ProfileBinding) -> Option<T> {
+        self.position(identity, binding)
+            .map(|i| self.entries.remove(i).1)
+    }
+
+    fn set(&mut self, identity: &DeviceIdentity, binding: ProfileBinding, choice: Option<T>) {
+        let Some(choice) = choice else {
+            // The profile already holds the choice. Drop any stale pending copies.
+            self.entries
+                .retain(|(candidate, _)| !pending_matches(candidate, identity, binding));
+            return;
+        };
+        // A later serial collision restricts this choice to its last edited port.
+        let entry = (identity.clone(), choice);
+        if let Some(i) = self.position(identity, binding) {
+            self.entries[i] = entry;
+        } else {
+            self.entries.push(entry);
+        }
+    }
+}
+
+fn pending_matches(
+    candidate: &DeviceIdentity,
+    identity: &DeviceIdentity,
+    binding: ProfileBinding,
+) -> bool {
+    candidate == identity
+        || (binding == ProfileBinding::Serial
+            && identity.serial().is_some()
+            && candidate.vendor_id() == identity.vendor_id()
+            && candidate.product_id() == identity.product_id()
+            && candidate.serial() == identity.serial())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,10 +248,8 @@ pub struct PersistenceSession {
     user_apply: Option<AdmittedProfile>,
     user_open: Option<AttemptKey>,
     profiles: SourceProfiles,
-    /// Frame-generation GPU choices made before their source has a verified
-    /// profile entry. Consumed by the next verified save for that source;
-    /// cleared by Reset together with the profiles.
-    pending_frame_generation_gpus: Vec<(DeviceIdentity, [u8; 16])>,
+    pending_frame_generation_gpus: PendingChoices<[u8; 16]>,
+    pending_frame_generation_performance: PendingChoices<bool>,
     last_source: Option<DeviceIdentity>,
     close: CloseState,
     reset_token: Option<u64>,
@@ -240,7 +273,8 @@ impl PersistenceSession {
             user_apply: None,
             user_open: None,
             profiles: SourceProfiles::default(),
-            pending_frame_generation_gpus: Vec::new(),
+            pending_frame_generation_gpus: PendingChoices::default(),
+            pending_frame_generation_performance: PendingChoices::default(),
             last_source: None,
             close: CloseState::Open,
             reset_token: None,
@@ -332,22 +366,13 @@ impl PersistenceSession {
         identity: &DeviceIdentity,
         serial_unique: bool,
     ) -> Option<[u8; 16]> {
-        if let Some(profile) = self.profiles.lookup_profile(identity, serial_unique)
-            && let Some(uuid) = profile.frame_generation_gpu()
-        {
-            return Some(uuid);
-        }
-        // Pending matching follows the same restriction-aware binding the
-        // profile lookup uses, never the caller's raw serial_unique alone.
-        let serial_match =
-            self.profiles.binding_for(identity, serial_unique) == ProfileBinding::Serial;
-        self.pending_frame_generation_gpus
-            .iter()
-            .find(|(pending, _)| {
-                pending == identity
-                    || (serial_match && same_serial_group_identity(pending, identity))
+        self.profiles
+            .lookup_profile(identity, serial_unique)
+            .and_then(|profile| profile.frame_generation_gpu())
+            .or_else(|| {
+                self.pending_frame_generation_gpus
+                    .get(identity, self.profile_binding(identity, serial_unique))
             })
-            .map(|(_, uuid)| *uuid)
     }
     /// Records the frame-generation GPU choice for a source in memory only;
     /// it reaches disk at the next verified save or safe-close drain, never
@@ -363,31 +388,48 @@ impl PersistenceSession {
         if uuid == [0; 16] {
             return;
         }
-        let serial_match =
-            self.profiles.binding_for(identity, serial_unique) == ProfileBinding::Serial;
-        if self
+        let binding = self.profile_binding(identity, serial_unique);
+        let stored = self
             .profiles
-            .set_frame_generation_gpu(identity, serial_unique, uuid)
-        {
-            self.pending_frame_generation_gpus.retain(|(pending, _)| {
-                pending != identity
-                    && !(serial_match && same_serial_group_identity(pending, identity))
-            });
-            return;
-        }
-        if let Some((_, pending)) =
-            self.pending_frame_generation_gpus
-                .iter_mut()
-                .find(|(pending, _)| {
-                    pending == identity
-                        || (serial_match && same_serial_group_identity(pending, identity))
-                })
-        {
-            *pending = uuid;
-        } else {
-            self.pending_frame_generation_gpus
-                .push((identity.clone(), uuid));
-        }
+            .set_frame_generation_gpu(identity, serial_unique, uuid);
+        self.pending_frame_generation_gpus
+            .set(identity, binding, (!stored).then_some(uuid));
+    }
+
+    /// The source's Performance preference, independent of GPU selection and
+    /// whether frame generation is currently enabled.
+    pub fn source_profile_performance(
+        &self,
+        identity: &DeviceIdentity,
+        serial_unique: bool,
+    ) -> bool {
+        self.profiles
+            .lookup_profile(identity, serial_unique)
+            .map(|profile| profile.frame_generation_performance())
+            .or_else(|| {
+                self.pending_frame_generation_performance
+                    .get(identity, self.profile_binding(identity, serial_unique))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Update the working profile or wait for its first verified receipt.
+    /// Like the GPU choice, this never writes settings eagerly.
+    pub fn set_source_profile_performance(
+        &mut self,
+        identity: &DeviceIdentity,
+        serial_unique: bool,
+        performance: bool,
+    ) {
+        let binding = self.profile_binding(identity, serial_unique);
+        let stored =
+            self.profiles
+                .set_frame_generation_performance(identity, serial_unique, performance);
+        self.pending_frame_generation_performance.set(
+            identity,
+            binding,
+            (!stored).then_some(performance),
+        );
     }
 
     pub fn observe_profile_identities<'a, I>(&mut self, physical: I)
@@ -603,21 +645,14 @@ impl PersistenceSession {
             }
             _ => return,
         };
-        self.last_source = Some(applied.settings().video.identity.clone());
-        // A GPU chosen before this source's first verified receipt fills
-        // its new profile entry (or an existing entry that has no choice
-        // yet); a saved choice is never overwritten by the upsert. Pending
-        // matching follows the restriction-aware binding, like profile
-        // lookup, not the admitted binding alone.
-        let serial_match = self.profiles.binding_for(
-            &applied.settings().video.identity,
-            binding == ProfileBinding::Serial,
-        ) == ProfileBinding::Serial;
-        let pending_gpu = take_pending_frame_generation_gpu(
-            &mut self.pending_frame_generation_gpus,
-            &applied.settings().video.identity,
-            serial_match,
-        );
+        let identity = &applied.settings().video.identity;
+        self.last_source = Some(identity.clone());
+        // A collision observed since admission can narrow the binding. Use
+        // the same restriction-aware matching for both pending choices.
+        let effective_binding = self.profile_binding(identity, binding == ProfileBinding::Serial);
+        let pending_gpu = self
+            .pending_frame_generation_gpus
+            .take(identity, effective_binding);
         match origin {
             ReceiptOrigin::StartupAdaptation {
                 preserved_audio: Some(audio),
@@ -632,6 +667,16 @@ impl PersistenceSession {
                 binding,
                 pending_gpu,
             ),
+        }
+        if let Some(performance) = self
+            .pending_frame_generation_performance
+            .take(identity, effective_binding)
+        {
+            self.profiles.set_frame_generation_performance(
+                identity,
+                effective_binding == ProfileBinding::Serial,
+                performance,
+            );
         }
         self.user_apply = None;
         self.user_open = None;
@@ -774,7 +819,8 @@ impl PersistenceSession {
             Ok(WriteOutcome::Committed { durability }) => {
                 // An older in-flight Apply or retry cannot resurrect cleared saved capture.
                 self.profiles = SourceProfiles::default();
-                self.pending_frame_generation_gpus.clear();
+                self.pending_frame_generation_gpus = PendingChoices::default();
+                self.pending_frame_generation_performance = PendingChoices::default();
                 self.last_source = None;
                 self.user_apply = None;
                 self.user_open = None;
@@ -1822,6 +1868,106 @@ mod tests {
         let reloaded = PersistenceSession::load(Ok(temp.file()));
         assert_eq!(reloaded.source_profile_gpu(&identity, true), None);
     }
+    #[test]
+    fn frame_generation_performance_waits_for_verification_and_saves_changes_at_close() {
+        let temp = Temp::new();
+        let mut session = PersistenceSession::load(Ok(temp.file()));
+        let settings = selection(60000);
+        let identity = settings.video.identity.clone();
+        assert!(!session.source_profile_performance(&identity, true));
+        session.set_source_profile_performance(&identity, true, true);
+        session.set_source_profile_gpu(&identity, true, [7; 16]);
+        assert!(session.source_profile_performance(&identity, true));
+        assert!(session.source_profile(&identity, true).is_none());
+        assert!(!temp.file().exists());
+
+        user_apply(&mut session, settings);
+        let restored = PersistenceSession::load(Ok(temp.file()));
+        assert!(restored.source_profile_performance(&identity, true));
+        assert_eq!(restored.source_profile_gpu(&identity, true), Some([7; 16]));
+
+        user_apply(&mut session, selection(30000));
+        session.set_source_profile_gpu(&identity, true, [9; 16]);
+        assert!(session.source_profile_performance(&identity, true));
+        session.set_source_profile_performance(&identity, true, false);
+        assert!(!session.source_profile_performance(&identity, true));
+        let before_close = PersistenceSession::load(Ok(temp.file()));
+        assert!(before_close.source_profile_performance(&identity, true));
+
+        assert!(session.request_close());
+        session.drained();
+        assert!(session.quit_allowed());
+        let restored = PersistenceSession::load(Ok(temp.file()));
+        assert!(!restored.source_profile_performance(&identity, true));
+        assert_eq!(restored.source_profile_gpu(&identity, true), Some([9; 16]));
+    }
+
+    #[test]
+    fn frame_generation_performance_keeps_pending_edits_per_source_until_reset() {
+        let temp = Temp::new();
+        let mut session = PersistenceSession::load(Ok(temp.file()));
+        let a = selection(60000);
+        let b = other_source();
+        let first = &a.video.identity;
+        let second = &b.video.identity;
+        session.set_source_profile_performance(first, true, true);
+        assert!(!session.source_profile_performance(second, true));
+        session.set_source_profile_performance(second, true, true);
+        session.set_source_profile_performance(second, true, false);
+        assert!(!session.source_profile_performance(second, true));
+        user_apply(&mut session, b.clone());
+        assert!(session.source_profile_performance(first, true));
+        assert!(session.source_profile(first, true).is_none());
+        let restored = PersistenceSession::load(Ok(temp.file()));
+        assert!(restored.source_profile(first, true).is_none());
+        assert!(!restored.source_profile_performance(second, true));
+
+        session.set_source_profile_performance(second, true, true);
+        user_apply(&mut session, b.clone());
+        session.request_reset();
+        session.decide_reset(session.reset_token(), true);
+        assert!(!session.source_profile_performance(first, true));
+        assert!(!session.source_profile_performance(second, true));
+        let restored = PersistenceSession::load(Ok(temp.file()));
+        assert!(restored.source_profile(second, true).is_none());
+    }
+
+    #[test]
+    fn frame_generation_performance_stops_following_serial_after_a_collision() {
+        let temp = Temp::new();
+        let mut session = PersistenceSession::load(Ok(temp.file()));
+        let a = selection(60000);
+        let mut b = selection(30000);
+        b.video.identity = DeviceIdentity::new(
+            0x1234,
+            0xabcd,
+            UsbTopology::new("pci-test".into(), vec![NonZeroU8::new(2).unwrap()]).unwrap(),
+            Some("serial".into()),
+        )
+        .unwrap();
+        let first = &a.video.identity;
+        let second = &b.video.identity;
+        // The serial still appears unique. Each pending choice must keep the
+        // topology of its last edit in case both cards turn up together.
+        session.set_source_profile_performance(second, true, false);
+        session.set_source_profile_performance(first, true, true);
+        session.set_source_profile_gpu(second, true, [3; 16]);
+        assert!(session.source_profile_performance(second, true));
+        assert!(!session.source_profile_performance(second, false));
+
+        session.observe_profile_identities([first, second].into_iter());
+        assert!(!session.source_profile_performance(second, true));
+        session.set_source_profile_performance(second, true, false);
+        user_apply(&mut session, b.clone());
+        assert!(session.source_profile_performance(first, true));
+        user_apply(&mut session, a.clone());
+        let restored = PersistenceSession::load(Ok(temp.file()));
+        assert!(restored.source_profile_performance(first, true));
+        assert!(!restored.source_profile_performance(second, true));
+        assert_eq!(restored.source_profile_gpu(first, true), None);
+        assert_eq!(restored.source_profile_gpu(second, true), Some([3; 16]));
+    }
+
     #[test]
     fn refused_settings_start_off_and_reset_preserves_the_logging_opt_in() {
         let temp = Temp::new();

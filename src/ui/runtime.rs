@@ -40,7 +40,7 @@ use crate::{
         controller::SurfaceToken,
         frame_generation::{
             self, FrameGenerationMode, FrameGenerationPlan, FrameGenerationUnavailable,
-            GpuInventory,
+            GpuInventory, InferenceProfile,
         },
         gate::GateRunner,
         output_catalog::OutputCatalogWatch,
@@ -1825,6 +1825,43 @@ impl CaptureRuntime {
             self.dirty |= self.ui.rife_install.request_check(discovery.rife);
         }
     }
+    fn performance_serial_unique(&self, identity: &crate::domain::capture::DeviceIdentity) -> bool {
+        self.ui
+            .selected_binding
+            .as_ref()
+            .filter(|(selected, _)| selected == identity)
+            .map_or_else(
+                || self.serial_unique(identity),
+                |(_, binding)| *binding == ProfileBinding::Serial,
+            )
+    }
+
+    fn frame_generation_profile(&self) -> InferenceProfile {
+        let Some(engine) = &self.engine else {
+            return InferenceProfile::Normal;
+        };
+        if let Some(profile) = engine.frame_generation_profile() {
+            return profile;
+        }
+        // While Off the profile belongs to the applied capture, not a dirty
+        // source selection. Before the first open only the startup draft exists.
+        let model = engine.model();
+        let settings = model
+            .active()
+            .map(|active| active.applied())
+            .or_else(|| model.last_valid())
+            .map_or(&model.draft().settings, |applied| applied.settings());
+        let identity = &settings.video.identity;
+        if self
+            .persistence
+            .source_profile_performance(identity, self.performance_serial_unique(identity))
+        {
+            InferenceProfile::Performance
+        } else {
+            InferenceProfile::Normal
+        }
+    }
+
     fn frame_generation_projection(&self, state_token: &str) -> projection::FrameGeneration {
         let engine = self.engine.as_ref();
         let capture = self.frame_generation_capture();
@@ -1890,6 +1927,10 @@ impl CaptureRuntime {
             probe_generation: probe.generation.to_string(),
             probing: probe.worker.is_some(),
             requested,
+            performance: self.frame_generation_profile() == InferenceProfile::Performance,
+            performance_enabled: capture.is_some()
+                && !pending
+                && (requested == FrameGenerationMode::Off || status.reason().is_none()),
             status,
             rows,
             gpu_selector,
@@ -2400,6 +2441,13 @@ impl CaptureRuntime {
         self.poll()
     }
     pub(crate) fn decide_reset(&mut self, token: u64, confirmed: bool) -> UiUpdate {
+        if confirmed
+            && token != 0
+            && token == self.persistence.reset_token()
+            && let Some(engine) = &mut self.engine
+        {
+            engine.cancel_frame_generation_profile_save();
+        }
         self.persistence.decide_reset(token, confirmed);
         self.dirty = true;
         self.poll()
@@ -2563,6 +2611,83 @@ impl CaptureRuntime {
         Ok(())
     }
 
+    pub(crate) fn set_frame_generation_performance(
+        &mut self,
+        state_token: &str,
+        probe_generation: &str,
+        performance: bool,
+    ) -> UiUpdate {
+        match self.admit_frame_generation_performance(state_token, probe_generation, performance) {
+            Ok(()) => {
+                self.ui.error = None;
+                self.dirty = true;
+            }
+            Err((code, message)) => self.ui_reject(
+                code,
+                "setFrameGenerationPerformance",
+                "frameGenerationPerformance",
+                message,
+            ),
+        }
+        self.poll()
+    }
+
+    fn admit_frame_generation_performance(
+        &mut self,
+        state_token: &str,
+        probe_generation: &str,
+        performance: bool,
+    ) -> Result<(), (&'static str, String)> {
+        self.frame_generation_intent_guard(state_token, probe_generation)?;
+        if self.ui.resolving.is_some()
+            || self.ui.frame_generation_probe.worker.is_some()
+            || self.ui.rife_install.busy()
+        {
+            return Err(("busy", CommandRejection::ApplyInProgress.to_string()));
+        }
+        let engine = self.engine.as_mut().ok_or_else(|| {
+            (
+                "unavailable",
+                CommandRejection::PlaybackUnavailable.to_string(),
+            )
+        })?;
+        let expected = engine.model().state_identity();
+        if self.ui.state_identity != Some(expected) {
+            return Err(("stale_state", CommandRejection::StaleState.to_string()));
+        }
+        if engine.frame_generation().0 != FrameGenerationMode::Off {
+            let profile = if performance {
+                InferenceProfile::Performance
+            } else {
+                InferenceProfile::Normal
+            };
+            return engine
+                .set_frame_generation_profile(expected, profile)
+                .map_err(|reason| ("unavailable", reason.to_string()));
+        }
+
+        let capture = engine
+            .effect_capture(expected)
+            .map_err(|reason| ("unavailable", reason.to_string()))?;
+        let identity = capture.settings().video.identity.clone();
+        let serial_unique = self.performance_serial_unique(&identity);
+        if self
+            .persistence
+            .source_profile_performance(&identity, serial_unique)
+            != performance
+        {
+            // No reopen changes the model identity, so retire the old token here.
+            self.ui.state_sequence = self
+                .ui
+                .state_sequence
+                .checked_add(1)
+                .ok_or_else(|| ("stale_state", CommandRejection::StaleState.to_string()))?;
+            self.persistence
+                .set_source_profile_performance(&identity, serial_unique, performance);
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_frame_generation(
         &mut self,
         state_token: &str,
@@ -2597,6 +2722,7 @@ impl CaptureRuntime {
         if self.ui.resolving.is_some() {
             return Err(error("busy", CommandRejection::ApplyInProgress.to_string()));
         }
+        let profile = self.frame_generation_profile();
         let engine = self.engine.as_mut().ok_or_else(|| {
             error(
                 "unavailable",
@@ -2638,7 +2764,8 @@ impl CaptureRuntime {
                     install,
                 )
             });
-            Some(plan.map_err(|reason| error("unavailable", reason.label().into()))?)
+            let plan = plan.map_err(|reason| error("unavailable", reason.label().into()))?;
+            Some(plan.with_inference_profile(profile))
         };
         engine
             .set_frame_generation(expected, plan)
@@ -3715,6 +3842,20 @@ impl CaptureRuntime {
                 active_key,
                 self.diagnostics.report_byte_limit(),
             );
+        }
+        if let Some((identity, profile)) = self
+            .engine
+            .as_mut()
+            .and_then(Engine::take_verified_frame_generation_profile)
+            && self.persistence.mutations_open()
+        {
+            let serial_unique = self.performance_serial_unique(&identity);
+            self.persistence.set_source_profile_performance(
+                &identity,
+                serial_unique,
+                profile == InferenceProfile::Performance,
+            );
+            self.dirty = true;
         }
         self.sync_ui_tokens();
         self.start_frame_generation_discovery();
@@ -7166,6 +7307,237 @@ mod tests {
         }
     }
 
+    fn frame_generation_startup(reloaded: PersistenceSession) -> CaptureRuntime {
+        let startup = StartupSelection {
+            draft: reloaded.saved_selection(),
+            restore_profile: true,
+            source_binding: reloaded.saved_binding(),
+            topology_pin: None,
+            adapt_video: false,
+            auto_open: false,
+            reason: String::new(),
+            audio_policy: crate::app::settings::StartupAudioPolicy::Explicit,
+            bootstrap_audio: Default::default(),
+        };
+        assert!(startup.draft.is_some() && startup.source_binding.is_some());
+        CaptureRuntime::new_with_catalog(
+            String::new(),
+            fixture_treatment_capabilities(),
+            startup,
+            reloaded,
+            crate::diagnostics::DiagnosticsHandle::for_test(),
+            || {
+                Err(AudioError::Control(
+                    "fixture has no Pulse catalog connection".into(),
+                ))
+            },
+        )
+    }
+
+    fn save_and_restart_frame_generation(
+        mut runtime: CaptureRuntime,
+        driver: Driver,
+        store: &WritableSettings,
+    ) -> projection::FrameGeneration {
+        let mut closing = runtime.request_application_close();
+        if !closing.release_native {
+            closing = await_update(&mut runtime, |update| update.release_native);
+        }
+        driver.destroyed.recv().unwrap();
+        let released = runtime.native_released(AttemptId::new(closing.generation).unwrap());
+        if !released.quit {
+            await_update(&mut runtime, |update| update.quit);
+        }
+
+        let mut restarted = frame_generation_startup(PersistenceSession::load(Ok(store.path())));
+        finish_frame_generation_gpu_fixture(&mut restarted);
+        let menu = restarted
+            .poll()
+            .ui_snapshot
+            .unwrap()
+            .frame_generation
+            .clone();
+        cleanup(&mut restarted);
+        menu
+    }
+
+    #[test]
+    fn frame_generation_performance_while_off_invalidates_old_intents_without_reopening() {
+        let (mut runtime, drivers, driver) = frame_generation_gpu_fixture();
+        let original = runtime.poll().ui_snapshot.unwrap();
+        let menu = &original.frame_generation;
+        assert!(!menu.performance);
+        assert!(menu.performance_enabled, "no GPU choice required");
+
+        let stale = runtime.set_frame_generation_performance(&menu.state_token, "2", true);
+        let rejected = stale.ui_snapshot.unwrap();
+        assert_eq!(rejected.intent_error.as_ref().unwrap().code, "stale_probe");
+        assert!(!rejected.frame_generation.performance);
+
+        let update = runtime.set_frame_generation_performance(
+            &menu.state_token,
+            &menu.probe_generation,
+            true,
+        );
+        assert!(!update.release_native && !update.create_native);
+        let chosen = update.ui_snapshot.unwrap();
+        assert_eq!(chosen.generation, original.generation);
+        assert_eq!(chosen.applied, original.applied);
+        let current = &chosen.frame_generation;
+        assert_eq!(current.requested, FrameGenerationMode::Off);
+        assert!(current.performance);
+        assert_ne!(current.state_token, menu.state_token);
+        assert_eq!(current.gpu_selector, menu.gpu_selector);
+
+        let stale = runtime.set_frame_generation_performance(
+            &menu.state_token,
+            &menu.probe_generation,
+            false,
+        );
+        let rejected = stale.ui_snapshot.unwrap();
+        assert_eq!(rejected.intent_error.as_ref().unwrap().code, "stale_state");
+        assert!(rejected.frame_generation.performance);
+        let unchanged = runtime.set_frame_generation_performance(
+            &current.state_token,
+            &current.probe_generation,
+            true,
+        );
+        assert!(!unchanged.release_native && !unchanged.create_native);
+        let latest = runtime.ui.snapshot.as_ref().unwrap();
+        assert_eq!(latest.frame_generation.state_token, current.state_token);
+        assert!(drivers.try_recv().is_err());
+        cleanup(&mut runtime);
+        driver.destroyed.recv().unwrap();
+    }
+
+    #[test]
+    fn frame_generation_performance_while_off_survives_restart_per_source() {
+        let store = WritableSettings::new();
+        let mut session = PersistenceSession::load(Ok(store.path()));
+        remember_profile(&mut session, profile_fixture_settings(1));
+        remember_profile(&mut session, profile_fixture_settings(2));
+        drop(session);
+
+        for (saved, choice) in [(false, true), (true, false)] {
+            let (mut runtime, drivers) = profiles_runtime(&store);
+            let mut incumbent = None;
+            // B stays on Normal even after A has saved Performance.
+            for (index, expected) in [(0, saved), (1, false), (0, saved)] {
+                let opening = choose_profile_source(&mut runtime, index);
+                incumbent = Some(complete_profile_source(
+                    &mut runtime,
+                    &drivers,
+                    opening,
+                    incumbent,
+                ));
+                let menu = &runtime.ui.snapshot.as_ref().unwrap().frame_generation;
+                assert_eq!(menu.requested, FrameGenerationMode::Off);
+                assert_eq!(menu.performance, expected, "source {index}");
+            }
+
+            finish_frame_generation_gpu_fixture(&mut runtime);
+            let original = runtime.poll().ui_snapshot.unwrap();
+            let menu = &original.frame_generation;
+            assert!(menu.performance_enabled);
+            assert_eq!(menu.gpu_selector.as_ref().unwrap().selected, None);
+            let update = runtime.set_frame_generation_performance(
+                &menu.state_token,
+                &menu.probe_generation,
+                choice,
+            );
+            assert!(!update.release_native && !update.create_native);
+            let chosen = update.ui_snapshot.unwrap();
+            assert_eq!(chosen.generation, original.generation);
+            assert_eq!(chosen.applied, original.applied);
+            assert_eq!(chosen.frame_generation.requested, FrameGenerationMode::Off);
+            assert_eq!(chosen.frame_generation.performance, choice);
+            assert_eq!(chosen.frame_generation.gpu_selector, menu.gpu_selector);
+            assert!(drivers.try_recv().is_err());
+
+            let restored = save_and_restart_frame_generation(runtime, incumbent.unwrap(), &store);
+            assert_eq!(restored.requested, FrameGenerationMode::Off);
+            assert_eq!(restored.performance, choice);
+            assert_eq!(restored.gpu_selector.unwrap().selected, None);
+        }
+    }
+
+    #[test]
+    fn frame_generation_performance_changes_the_live_plan_and_survives_off_on() {
+        let store = WritableSettings::new();
+        let (mut runtime, drivers, driver) = frame_generation_gpu_fixture_with_store(&store);
+        let original = runtime.poll().ui_snapshot.unwrap();
+        let menu = &original.frame_generation;
+        let uuid = [2; 16];
+        let chosen =
+            runtime.select_frame_generation_gpu(&menu.state_token, &menu.probe_generation, uuid);
+        let ready = chosen.ui_snapshot.unwrap();
+        let menu = &ready.frame_generation;
+        let opening = runtime.set_frame_generation(
+            &menu.state_token,
+            &menu.probe_generation,
+            FrameGenerationMode::Twice,
+        );
+        let driver = complete_profile_source(&mut runtime, &drivers, opening, Some(driver));
+        let active = runtime.ui.snapshot.as_ref().unwrap().clone();
+        let menu = &active.frame_generation;
+        assert!(!menu.performance);
+        assert!(menu.performance_enabled);
+
+        // A refresh no longer sees the selected device. A profile change must
+        // still reuse the verified plan, not resolve a new GPU or install.
+        runtime.ui.frame_generation_probe.result =
+            Some(Ok(frame_generation::fixture_inventory(&[[1; 16]])));
+        let opening = runtime.set_frame_generation_performance(
+            &menu.state_token,
+            &menu.probe_generation,
+            true,
+        );
+        let pending = &opening.ui_snapshot.as_ref().unwrap().frame_generation;
+        assert!(pending.performance);
+        assert!(!pending.performance_enabled);
+        assert_eq!(pending.requested, FrameGenerationMode::Twice);
+        let driver = complete_profile_source(&mut runtime, &drivers, opening, Some(driver));
+        let live = runtime.ui.snapshot.as_ref().unwrap().clone();
+        let menu = &live.frame_generation;
+        assert!(menu.performance && menu.performance_enabled);
+        assert_eq!(live.applied, active.applied);
+        assert_eq!(
+            runtime
+                .engine
+                .as_ref()
+                .unwrap()
+                .frame_generation_device_uuid(),
+            Some(uuid)
+        );
+
+        let opening = runtime.set_frame_generation(
+            &menu.state_token,
+            &menu.probe_generation,
+            FrameGenerationMode::Off,
+        );
+        let driver = complete_profile_source(&mut runtime, &drivers, opening, Some(driver));
+        let off = runtime.ui.snapshot.as_ref().unwrap().clone();
+        let menu = &off.frame_generation;
+        assert!(menu.performance && menu.performance_enabled);
+        assert_eq!(menu.requested, FrameGenerationMode::Off);
+        finish_frame_generation_gpu_fixture(&mut runtime);
+        let opening = runtime.set_frame_generation(
+            &menu.state_token,
+            &menu.probe_generation,
+            FrameGenerationMode::Twice,
+        );
+        let driver = complete_profile_source(&mut runtime, &drivers, opening, Some(driver));
+        let menu = &runtime.ui.snapshot.as_ref().unwrap().frame_generation;
+        assert!(menu.performance && menu.performance_enabled);
+        assert_eq!(menu.requested, FrameGenerationMode::Twice);
+        assert!(drivers.try_recv().is_err());
+
+        let restored = save_and_restart_frame_generation(runtime, driver, &store);
+        assert_eq!(restored.requested, FrameGenerationMode::Off);
+        assert!(restored.performance);
+        assert_eq!(restored.gpu_selector.unwrap().selected, Some(uuid));
+    }
+
     #[test]
     fn frame_generation_gpu_choice_refuses_stale_and_missing_without_reopening_capture() {
         let (mut runtime, drivers, driver) = frame_generation_gpu_fixture();
@@ -7398,30 +7770,7 @@ mod tests {
         // from the saved profile at startup restore.
         let reloaded = PersistenceSession::load(Ok(store.path()));
         assert_eq!(reloaded.source_profile_gpu(&identity, true), Some(second));
-        let startup = StartupSelection {
-            draft: reloaded.saved_selection(),
-            restore_profile: true,
-            source_binding: reloaded.saved_binding(),
-            topology_pin: None,
-            adapt_video: false,
-            auto_open: false,
-            reason: String::new(),
-            audio_policy: crate::app::settings::StartupAudioPolicy::Explicit,
-            bootstrap_audio: Default::default(),
-        };
-        assert!(startup.draft.is_some() && startup.source_binding.is_some());
-        let mut restarted = CaptureRuntime::new_with_catalog(
-            String::new(),
-            fixture_treatment_capabilities(),
-            startup,
-            reloaded,
-            crate::diagnostics::DiagnosticsHandle::for_test(),
-            || {
-                Err(AudioError::Control(
-                    "fixture has no Pulse catalog connection".into(),
-                ))
-            },
-        );
+        let mut restarted = frame_generation_startup(reloaded);
         assert_eq!(restarted.ui.frame_generation_gpu, Some(second));
         // A saved GPU that no longer resolves stays unresolved and visible.
         restarted.ui.frame_generation_probe.result =

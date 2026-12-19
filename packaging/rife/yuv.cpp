@@ -2,19 +2,47 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <tmmintrin.h>
+#define FURAMI_SSSE3 1
+#endif
+
+// Runtime dispatch requires IFUNC support. Keep the portable CPU baseline.
+#if defined(__x86_64__) && defined(__GLIBC__) && defined(__has_attribute)
+#if __has_attribute(target_clones)
+#define FURAMI_AVX2_CLONES __attribute__((target_clones("default", "avx2")))
+#endif
+#endif
+#ifndef FURAMI_AVX2_CLONES
+#define FURAMI_AVX2_CLONES
+#endif
 
 namespace furami {
 namespace {
 
-// A source larger than the pinned 1280x720 budget is scaled down and never
-// upscaled; a smaller source keeps its own dimensions.
-Size inference_size(Size input) {
-    if (input.width <= 1280 && input.height <= 720)
+// Choose the inference cap once, before warm-up. Never upscale smaller inputs.
+Size inference_size(Size input, InferenceProfile profile) {
+    constexpr Size performance{854, 480};
+    Size cap{1280, 720};
+    if (profile == InferenceProfile::Performance) {
+        cap = performance;
+    } else if (profile == InferenceProfile::Legacy) {
+        const char* value = std::getenv("FURAMI_RIFE_PERFORMANCE");
+        const std::string_view mode = value ? value : "";
+        if (mode == "1")
+            cap = {640, 360};
+        else if (mode == "480")
+            cap = performance;
+    }
+    if (input.width <= cap.width && input.height <= cap.height)
         return input;
-    const int64_t by_width = (int64_t(input.height) * 1280 / input.width) & ~INT64_C(1);
-    if (by_width <= 720)
-        return {1280, std::max(2, int(by_width))};
-    return {std::max(2, int(int64_t(input.width) * 720 / input.height) & ~1), 720};
+    const int64_t by_width = (int64_t(input.height) * cap.width / input.width) & ~INT64_C(1);
+    if (by_width <= cap.height)
+        return {cap.width, std::max(2, int(by_width))};
+    return {std::max(2, int(int64_t(input.width) * cap.height / input.height) & ~1), cap.height};
 }
 
 inline uint8_t clamp_u8(int v) {
@@ -307,6 +335,40 @@ void upscale3x(const uint8_t* __restrict src, int aw, int ah,
     copy_scaled_row(prev, dst + std::size_t(bh - 1) * bw, bw);
 }
 
+#ifdef FURAMI_SSSE3
+// Gather two sets of four (lo, hi) byte pairs using one shuffle mask.
+struct HorizontalBlock {
+    int start[2];
+    uint8_t mask[16];
+    uint16_t weight[8];
+};
+
+__attribute__((target("ssse3")))
+void filter_blocks(const uint8_t* src, uint16_t* out, const HorizontalBlock* blocks, int count) {
+    for (int i = 0; i < count; ++i) {
+        const auto& b = blocks[i];
+        const auto mask = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.mask));
+        const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + b.start[0]));
+        const auto c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + b.start[1]));
+        const auto pairs = _mm_unpacklo_epi64(_mm_shuffle_epi8(a, mask),
+                                               _mm_srli_si128(_mm_shuffle_epi8(c, mask), 8));
+        // lo * 256 + (hi - lo) * w1. The difference fits in signed 16 bits;
+        // modular multiply/add is exact since the final result fits in uint16_t.
+        const auto diff = _mm_maddubs_epi16(pairs, _mm_set1_epi16(0x01ff));
+        const auto w1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.weight));
+        const auto sum = _mm_add_epi16(_mm_slli_epi16(pairs, 8), _mm_mullo_epi16(diff, w1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 8 * i), sum);
+    }
+}
+#endif
+
+// Keep the fixed-ratio callers inlined with their constant coefficients.
+FURAMI_AVX2_CLONES
+void blend_generic(const uint16_t* __restrict a, const uint16_t* __restrict b,
+                   uint32_t wa, uint32_t wb, uint8_t* __restrict dst, int bw) {
+    blend_scaled_rows(a, b, wa, wb, dst, bw);
+}
+
 template <typename Tap>
 void resize_plane(const uint8_t* __restrict src, int aw, int ah,
                   uint8_t* __restrict dst, int bw, int bh,
@@ -354,10 +416,35 @@ void resize_plane(const uint8_t* __restrict src, int aw, int ah,
         const int w1 = int(std::lround((coord - lo) * 256.0));
         x_taps[col] = {lo, hi, static_cast<uint16_t>(256 - w1), static_cast<uint16_t>(w1)};
     }
+    int vector_width = 0;
+#ifdef FURAMI_SSSE3
+    constexpr int max_width = 4096; // Bound the stack scratch; wider planes stay scalar.
+    HorizontalBlock blocks[max_width / 8];
+    // Four consecutive pairs span at most 3 * 4 + 2 bytes at dx <= 4.
+    // Clamp each load, not its taps, so even the last read stays in the row.
+    if (aw >= 16 && bw <= max_width && dx <= 4 && __builtin_cpu_supports("ssse3")) {
+        vector_width = bw / 8 * 8;
+        for (int col = 0; col < vector_width; col += 8) {
+            auto& block = blocks[col / 8];
+            for (int k = 0; k < 8; ++k) {
+                const auto& tap = x_taps[col + k];
+                if (k % 4 == 0)
+                    block.start[k / 4] = std::min(tap.lo, aw - 16);
+                block.mask[2 * k] = tap.lo - block.start[k / 4];
+                block.mask[2 * k + 1] = tap.hi - block.start[k / 4];
+                block.weight[k] = tap.w1;
+            }
+        }
+    }
+#endif
     auto filter_row = [&](int sy, uint16_t* __restrict out) {
         const uint8_t* s = src + std::size_t(sy) * aw;
         const Tap* xt = x_taps.data();
-        for (int col = 0; col < bw; ++col)
+#ifdef FURAMI_SSSE3
+        if (vector_width)
+            filter_blocks(s, out, blocks, vector_width / 8);
+#endif
+        for (int col = vector_width; col < bw; ++col)
             out[col] = static_cast<uint16_t>(s[xt[col].lo] * xt[col].w0 + s[xt[col].hi] * xt[col].w1);
     };
     int cached0 = -1, cached1 = -1;
@@ -405,8 +492,7 @@ void resize_plane(const uint8_t* __restrict src, int aw, int ah,
             for (int col = 0; col < bw; ++col)
                 d[col] = static_cast<uint8_t>((b0[col] + 128) >> 8);
         } else {
-            for (int col = 0; col < bw; ++col)
-                d[col] = static_cast<uint8_t>((b0[col] * wy0 + b1[col] * wy1 + 32768) >> 16);
+            blend_generic(b0, b1, wy0, wy1, d, bw);
         }
     }
 }
@@ -434,6 +520,8 @@ void resize_planes(const uint8_t* source, Layout from, uint8_t* dest, Layout to,
     resize_plane(source + a_chroma, aw, ah, dest + b_chroma, bw, bh, offset_x, offset_y, x_taps, row0, row1);
 }
 
+// Let the compiler vectorize the RGB24 stores on AVX2.
+FURAMI_AVX2_CLONES
 void to_rgb(const uint8_t* __restrict source, Layout layout, uint8_t* __restrict rgb,
             std::vector<int16_t>& u_line, std::vector<int16_t>& v_line) {
     const double kr = layout.bt709 ? 0.2126 : 0.299;
@@ -471,8 +559,8 @@ void to_rgb(const uint8_t* __restrict source, Layout layout, uint8_t* __restrict
         const uint8_t* u1 = u_plane + std::size_t(y_hi) * cw;
         const uint8_t* v0 = v_plane + std::size_t(y_lo) * cw;
         const uint8_t* v1 = v_plane + std::size_t(y_hi) * cw;
-        int16_t* ul = u_line.data();
-        int16_t* vl = v_line.data();
+        int16_t* ul = u_line.data() + 1;
+        int16_t* vl = v_line.data() + 1;
         if (wy1 == 0) {
             for (int j = 0; j < cw; ++j) {
                 ul[j] = static_cast<int16_t>((int(u0[j]) - 128) * 4);
@@ -484,11 +572,17 @@ void to_rgb(const uint8_t* __restrict source, Layout layout, uint8_t* __restrict
                 vl[j] = static_cast<int16_t>(v0[j] * wy0 + v1[j] * wy1 - 512);
             }
         }
+        // Replicate the two edge samples once per row so the horizontal
+        // filter has constant offsets, including for a one-sample plane.
+        ul[-1] = ul[0];
+        vl[-1] = vl[0];
+        ul[cw] = ul[cw - 1];
+        vl[cw] = vl[cw - 1];
         const uint8_t* y_row = source + std::size_t(row) * width;
         uint8_t* out = rgb + std::size_t(row) * width * 3;
         if (!center_x) {
             for (int j = 0; j < cw; ++j) {
-                const int jn = j + 1 < cw ? j + 1 : cw - 1;
+                const int jn = j + 1;
                 const int32_t cb0 = ul[j] * 4, cr0 = vl[j] * 4;
                 const int32_t yy0 = (int(y_row[2 * j]) - y0) * c_y + 8192;
                 out[6 * j + 0] = clamp_u8((yy0 + c_rv * cr0) >> 14);
@@ -503,8 +597,8 @@ void to_rgb(const uint8_t* __restrict source, Layout layout, uint8_t* __restrict
             }
         } else {
             for (int j = 0; j < cw; ++j) {
-                const int jp = j > 0 ? j - 1 : 0;
-                const int jn = j + 1 < cw ? j + 1 : cw - 1;
+                const int jp = j - 1;
+                const int jn = j + 1;
                 const int32_t cb0 = ul[jp] + ul[j] * 3, cr0 = vl[jp] + vl[j] * 3;
                 const int32_t yy0 = (int(y_row[2 * j]) - y0) * c_y + 8192;
                 out[6 * j + 0] = clamp_u8((yy0 + c_rv * cr0) >> 14);
@@ -628,9 +722,10 @@ void to_yuv(const uint8_t* __restrict rgb, Layout layout, uint8_t* __restrict de
 } // namespace
 
 YuvRgb::YuvRgb(Layout wire) : wire_(wire), small_(wire) {
-    small_.size = furami::inference_size(wire.size);
-    u_line_.resize(small_.size.width / 2);
-    v_line_.resize(small_.size.width / 2);
+    small_.size = furami::inference_size(wire.size, wire.inference_profile);
+    // One extra sample on each side for to_rgb's replicated edges.
+    u_line_.resize(small_.size.width / 2 + 2);
+    v_line_.resize(small_.size.width / 2 + 2);
     if (!(wire_.size == small_.size)) {
         scratch_.resize(small_.bytes());
         const int max_width = std::max(wire_.size.width, small_.size.width);

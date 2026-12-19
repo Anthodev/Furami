@@ -87,7 +87,11 @@ def main():
     cases = [("off", "backlog", value) for value in formats]
     cases += [("off", "lifetime", "nv12"), ("off", "close-held", "mjpeg"), ("off", "query-error", "nv12")]
     if not args.baseline:
-        cases += [("zero", "backlog", "nv12"), ("zero", "map-error", "nv12")]
+        cases.append(("off", "close-held", "nv12"))
+        cases += [("zero", "close-held", value) for value in formats]
+        cases += [("zero", case, "nv12") for case in (
+            "backlog", "nonblock", "two", "reopen", "close-race", "close-error", "streamoff-error",
+            "req-error", "query-error", "map-error", "start-q-error", "stream-error")]
         cases += [("on", "backlog", value) for value in formats]
         cases += [("on", case, "nv12") for case in (
             "single", "continuous", "two", "lifetime", "close-held", "held_duplicate", "cancel", "draincancel", "nonblock",

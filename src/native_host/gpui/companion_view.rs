@@ -1501,6 +1501,7 @@ mod interaction_tests {
             let row = bounds(cx, "frameGenerationSelector");
             let status = bounds(cx, "frameGenerationStatus");
             let effective = bounds(cx, "frameGenerationEffectiveValue");
+            let performance = bounds(cx, "frameGenerationPerformance");
             let gpu = bounds(cx, "frameGenerationGpuSelector");
             assert_eq!(panel.size.width, px(brume::MENU_WIDTH.min(width - 16.)));
             assert_eq!(back.center().y, title.center().y);
@@ -1513,8 +1514,8 @@ mod interaction_tests {
             );
             assert!(status.top() <= effective.top() && effective.bottom() <= status.bottom());
             assert!(
-                status.bottom() < gpu.top(),
-                "state precedes secondary hardware choice"
+                status.bottom() < performance.top() && performance.bottom() < gpu.top(),
+                "both switches precede the hardware choice"
             );
             assert_eq!(row.left(), back.left() + px(1.), "one card border");
             let inset = f32::from(back.left() - panel.left()) / f32::from(panel.size.width);
@@ -1964,8 +1965,10 @@ mod interaction_tests {
         cleanup(runtime);
     }
 
-    #[gpui::test]
-    fn gpui_host_framegen_gpu_keyboard_selects_second_adapter(cx: &mut TestAppContext) {
+    fn framegen_gpu_menu() -> (
+        HostState,
+        impl FnOnce(&mut crate::ui::runtime::CaptureRuntime),
+    ) {
         let (runtime, cleanup) =
             crate::ui::runtime::CaptureRuntime::for_frame_generation_gpu_test();
         let mut runtime = RuntimeCoordinator::Capture(runtime);
@@ -1973,7 +1976,6 @@ mod interaction_tests {
             .poll()
             .ui_snapshot
             .expect("verified capture projection");
-        let original_attempt = snapshot.generation.clone();
         let mut host = HostState::new(runtime, None, "");
         host.view.snapshot = Some(snapshot);
         host.overlay_opacity = 1.;
@@ -1982,6 +1984,79 @@ mod interaction_tests {
             .reconcile(true, host.view.snapshot.as_deref(), Instant::now());
         host.chrome
             .open_popup(Section::FrameGeneration.invoker(), Instant::now());
+        (host, cleanup)
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn gpui_host_framegen_performance_warning_tracks_the_switch(cx: &mut TestAppContext) {
+        use crate::media::frame_generation::FrameGenerationMode;
+
+        let (host, cleanup) = framegen_gpu_menu();
+        let popup = host.chrome.popup().expect("frame generation popup");
+        let attempt = host.view.snapshot.as_ref().unwrap().generation.clone();
+        let mailbox = Rc::clone(&host.companion_paint);
+        let state = Rc::new(RefCell::new(host));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            CompanionView::new(Rc::clone(&state), mailbox, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(480.), px(600.)));
+        let performance = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let targets = view.read(cx).focus_targets(cx);
+            targets[0].handle.focus(window, cx);
+            window.draw(cx).clear(cx);
+            targets[1].handle.clone()
+        });
+        let check = |cx: &mut VisualTestContext, enabled: bool| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(performance.is_focused(window));
+            });
+            let host = state.borrow();
+            assert_eq!(host.chrome.popup(), Some(popup));
+            let snapshot = host.view.snapshot.as_ref().unwrap();
+            assert!(snapshot.intent_error.is_none());
+            assert_eq!(snapshot.generation, attempt);
+            assert_eq!(
+                snapshot.frame_generation.requested,
+                FrameGenerationMode::Off
+            );
+            assert_eq!(snapshot.frame_generation.performance, enabled);
+            drop(host);
+            assert_visible_in(cx, "frameGenerationNote", "frameGenerationViewport");
+            let warning = cx.debug_bounds("frameGenerationPerformanceWarning");
+            assert_eq!(warning.is_some(), enabled);
+            if enabled {
+                assert_visible_in(
+                    cx,
+                    "frameGenerationPerformanceWarning",
+                    "frameGenerationViewport",
+                );
+            }
+        };
+
+        cx.simulate_keystrokes("tab");
+        check(cx, false);
+        activate_with_enter(cx);
+        check(cx, true);
+        let center = cx
+            .debug_bounds("frameGenerationPerformance")
+            .unwrap()
+            .center();
+        cx.simulate_mouse_down(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_up(center, gpui::MouseButton::Left, gpui::Modifiers::default());
+        check(cx, false);
+
+        if let RuntimeCoordinator::Capture(runtime) = &mut state.borrow_mut().runtime {
+            cleanup(runtime);
+        }
+    }
+
+    #[gpui::test]
+    fn gpui_host_framegen_gpu_keyboard_selects_second_adapter(cx: &mut TestAppContext) {
+        let (host, cleanup) = framegen_gpu_menu();
+        let original_attempt = host.view.snapshot.as_ref().unwrap().generation.clone();
         let popup = host.chrome.popup().expect("frame generation popup");
         let mailbox = Rc::clone(&host.companion_paint);
         let state = Rc::new(RefCell::new(host));
@@ -1990,23 +2065,30 @@ mod interaction_tests {
         });
         // Two GPU rows don't fit in the nested list viewport at this height.
         cx.simulate_resize(gpui::size(px(480.), px(140.)));
-        let gpu_trigger = cx.update(|window, cx| {
+        let (performance, gpu_trigger) = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let targets = view.read(cx).focus_targets(cx);
-            let [back, gpu_trigger] = targets.as_slice() else {
-                panic!("expected Back and Vulkan GPU targets");
+            let [back, performance, gpu_trigger] = targets.as_slice() else {
+                panic!("expected Back, Performance and Vulkan GPU targets");
             };
             assert!(gpu_trigger.handle.is_rendered(window));
             back.handle.focus(window, cx);
             window.draw(cx).clear(cx);
-            gpu_trigger.handle.clone()
+            (performance.handle.clone(), gpu_trigger.handle.clone())
         });
 
         cx.simulate_keystrokes("tab");
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            // The disabled 2x switch has no tab stop: Back tabs straight to
-            // the GPU trigger while the GPU choice is ambiguous.
+            // An ambiguous GPU disables 2×, not the independent performance preference.
+            assert!(performance.is_focused(window));
+        });
+        #[cfg(debug_assertions)]
+        assert_visible_in(cx, "frameGenerationPerformance", "frameGenerationViewport");
+
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
             assert!(gpu_trigger.is_focused(window));
         });
 
@@ -2014,9 +2096,9 @@ mod interaction_tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let targets = view.read(cx).focus_targets(cx);
-            assert_eq!(targets.len(), 4);
+            assert_eq!(targets.len(), 5);
             assert!(gpu_trigger.is_focused(window));
-            assert!(targets[3].handle.is_rendered(window));
+            assert!(targets[4].handle.is_rendered(window));
         });
         #[cfg(debug_assertions)]
         assert_visible_in(cx, "frameGenerationGpuSelector", "frameGenerationViewport");
@@ -2024,7 +2106,7 @@ mod interaction_tests {
         cx.simulate_keystrokes("tab tab");
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            assert!(view.read(cx).focus_targets(cx)[3].handle.is_focused(window));
+            assert!(view.read(cx).focus_targets(cx)[4].handle.is_focused(window));
         });
         #[cfg(debug_assertions)]
         {
@@ -2038,7 +2120,7 @@ mod interaction_tests {
             window.draw(cx).clear(cx);
             // Selecting a GPU enables the 2x switch, which joins the Tab chain.
             let targets = view.read(cx).focus_targets(cx);
-            assert_eq!(targets.len(), 3);
+            assert_eq!(targets.len(), 4);
             assert!(gpu_trigger.is_focused(window));
             let state = state.borrow();
             assert_eq!(state.chrome.popup(), Some(popup));
@@ -2061,13 +2143,13 @@ mod interaction_tests {
         activate_with_enter(cx);
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
-            assert_eq!(view.read(cx).focus_targets(cx).len(), 5);
+            assert_eq!(view.read(cx).focus_targets(cx).len(), 6);
         });
         cx.simulate_keystrokes("escape");
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             assert!(gpu_trigger.is_focused(window));
-            assert_eq!(view.read(cx).focus_targets(cx).len(), 3);
+            assert_eq!(view.read(cx).focus_targets(cx).len(), 4);
             assert_eq!(state.borrow().chrome.popup(), Some(popup));
         });
         cx.simulate_keystrokes("escape");
@@ -2129,7 +2211,11 @@ mod interaction_tests {
                 assert!(targets.len() >= 6, "expected all six ribbon controls");
                 4
             } else {
-                assert_eq!(targets.len(), 3, "expected Back, switch, and Vulkan GPU");
+                assert_eq!(
+                    targets.len(),
+                    4,
+                    "expected Back, two switches and Vulkan GPU"
+                );
                 1
             };
             targets[index - 1].handle.focus(window, cx);
@@ -2159,6 +2245,7 @@ mod interaction_tests {
                 switch_handle.is_focused(window),
                 "accepted toggle must retain focus during reopen"
             );
+            assert!(!snapshot.frame_generation.performance_enabled);
             assert!(
                 view.read(cx)
                     .focus_targets(cx)

@@ -16,6 +16,9 @@ struct Size {
     std::size_t pixels() const { return static_cast<std::size_t>(width) * height; }
 };
 
+// HELLO word 14. Only legacy senders defer to FURAMI_RIFE_PERFORMANCE.
+enum class InferenceProfile : uint32_t { Legacy = 0, Normal = 1, Performance = 2 };
+
 // The wire is always planar: FFmpeg unpacks NV12/YUYV before sharing a slot.
 struct Layout {
     Size size;
@@ -24,6 +27,7 @@ struct Layout {
     bool full_range;
     int chroma_x; // 1/256 luma sample
     int chroma_y;
+    InferenceProfile inference_profile = InferenceProfile::Legacy;
 
     std::size_t bytes() const { return size.pixels() + size.pixels() / chroma_rows; }
 };

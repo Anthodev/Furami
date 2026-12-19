@@ -18,6 +18,7 @@ use crate::domain::{
 };
 use crate::media::frame_generation::{
     FrameGenerationMode, FrameGenerationPlan, FrameGenerationStatus, FrameGenerationUnavailable,
+    InferenceProfile,
 };
 
 use super::diagnostic::{
@@ -142,6 +143,8 @@ where
     frame_generation_opening: Option<FrameGenerationOpening>,
     retired_frame_generation: Option<FrameGenerationSource>,
     frame_generation_notice: Option<FrameGenerationUnavailable>,
+    // Only an explicit live profile edit may update the saved source choice.
+    frame_generation_profile_change: Option<ValidationKey>,
     audio: Option<AudioAvailability>,
     validator_shutdown: bool,
     installed_watch: Option<RecoveryWatchTarget>,
@@ -179,6 +182,7 @@ where
             frame_generation_opening: None,
             retired_frame_generation: None,
             frame_generation_notice: None,
+            frame_generation_profile_change: None,
             audio: None,
             validator_shutdown: false,
             installed_watch: None,
@@ -562,6 +566,58 @@ where
     pub(crate) fn frame_generation_device_uuid(&self) -> Option<[u8; 16]> {
         self.frame_generation_effect()
             .map(|(plan, _)| plan.device_uuid())
+    }
+
+    pub(crate) fn frame_generation_profile(&self) -> Option<InferenceProfile> {
+        self.frame_generation_effect()
+            .map(|(plan, _)| plan.inference_profile().unwrap_or_default())
+    }
+
+    pub(crate) fn set_frame_generation_profile(
+        &mut self,
+        expected: StateIdentity,
+        profile: InferenceProfile,
+    ) -> Result<(), CommandRejection> {
+        self.effect_capture(expected)?;
+        let (plan, status) = self
+            .frame_generation_effect()
+            .ok_or(CommandRejection::PlaybackUnavailable)?;
+        if status.reason().is_some() {
+            return Err(CommandRejection::PlaybackUnavailable);
+        }
+        if plan.inference_profile().unwrap_or_default() == profile {
+            return Ok(());
+        }
+        let plan = plan.clone().with_inference_profile(profile);
+        self.set_frame_generation(expected, Some(plan))?;
+        self.frame_generation_profile_change = self.model.pending_open_key();
+        Ok(())
+    }
+
+    /// A settings reset revokes the write, not the live effect reopen.
+    pub(crate) fn cancel_frame_generation_profile_save(&mut self) {
+        self.frame_generation_profile_change = None;
+    }
+
+    /// Effect reopens do not authorize a settings apply. Consume just the
+    /// profile edit, once its exact opening has produced a healthy lease.
+    pub(crate) fn take_verified_frame_generation_profile(
+        &mut self,
+    ) -> Option<(DeviceIdentity, InferenceProfile)> {
+        let pending = self.model.pending_open_key();
+        let change = self
+            .frame_generation_profile_change
+            .take_if(|key| Some(*key) != pending)?;
+        let applied = self.effect_capture(self.model.state_identity()).ok()?;
+        let lease = self.lease.as_ref()?;
+        if lease.key.apply != change.apply
+            || lease.key.purpose != change.purpose
+            || lease.frame_generation_status.reason().is_some()
+        {
+            return None;
+        }
+        let profile = lease.frame_generation.as_ref()?.inference_profile()?;
+        Some((applied.settings().video.identity.clone(), profile))
     }
 
     fn frame_generation_effect(&self) -> Option<(&FrameGenerationPlan, FrameGenerationStatus)> {
@@ -6304,6 +6360,115 @@ mod tests {
             prior.settings().video
         );
         assert_eq!(engine.model().draft().settings, dirty);
+    }
+
+    #[test]
+    fn only_a_verified_live_profile_change_reports_the_applied_source_once() {
+        let mut engine = native_node_engine();
+        let old = initial(&mut engine);
+        let video = &engine.model().last_valid().unwrap().settings().video;
+        let identity = video.identity.clone();
+        let plan = crate::media::frame_generation::fixture_plan(
+            FrameGenerationMode::Twice,
+            video.fixture_mode().rate,
+        )
+        .with_inference_profile(InferenceProfile::Performance);
+        engine
+            .set_frame_generation(engine.model().state_identity(), Some(plan))
+            .unwrap();
+        reopen_frame(&mut engine, old, true);
+        // Enabling with a restored profile is not an edit.
+        assert!(engine.take_verified_frame_generation_profile().is_none());
+
+        let expected = engine.model().state_identity();
+        engine
+            .set_frame_generation_profile(expected, InferenceProfile::Normal)
+            .unwrap();
+        assert!(engine.take_verified_frame_generation_profile().is_none());
+        engine.validator_mut().finish(Ok(()));
+        engine.poll();
+        engine.runner_mut().barrier(expected.attempt().unwrap());
+        engine.poll();
+        assert!(engine.take_verified_frame_generation_profile().is_none());
+        engine.runner_mut().verified();
+        engine.poll();
+        assert_eq!(
+            engine.take_verified_frame_generation_profile(),
+            Some((identity, InferenceProfile::Normal))
+        );
+        assert!(engine.take_verified_frame_generation_profile().is_none());
+        assert!(engine.take_verified_applied().is_none());
+
+        let expected = engine.model().state_identity();
+        engine
+            .set_frame_generation_profile(expected, InferenceProfile::Performance)
+            .unwrap();
+        engine.cancel_frame_generation_profile_save();
+        reopen_frame(&mut engine, expected.attempt().unwrap(), true);
+        assert_eq!(
+            engine.frame_generation_profile(),
+            Some(InferenceProfile::Performance)
+        );
+        assert!(engine.take_verified_frame_generation_profile().is_none());
+    }
+
+    #[test]
+    fn frame_generation_profile_failed_validation_keeps_the_verified_choice() {
+        let mut engine = native_node_engine();
+        let old = initial(&mut engine);
+        let capture = engine
+            .model()
+            .last_valid()
+            .unwrap()
+            .settings()
+            .video
+            .fixture_mode();
+        let plan =
+            crate::media::frame_generation::fixture_plan(FrameGenerationMode::Twice, capture.rate)
+                .with_inference_profile(InferenceProfile::Normal);
+        engine
+            .set_frame_generation(engine.model().state_identity(), Some(plan.clone()))
+            .unwrap();
+        reopen_frame(&mut engine, old, true);
+
+        let expected = engine.model().state_identity();
+        engine
+            .set_frame_generation_profile(expected, InferenceProfile::Normal)
+            .unwrap();
+        assert!(engine.frame_generation_opening.is_none());
+        engine
+            .set_frame_generation_profile(expected, InferenceProfile::Performance)
+            .unwrap();
+        assert_eq!(
+            engine.frame_generation_profile(),
+            Some(InferenceProfile::Performance)
+        );
+        assert!(engine.take_verified_frame_generation_profile().is_none());
+        assert!(
+            engine
+                .set_frame_generation_profile(expected, InferenceProfile::Normal)
+                .is_err()
+        );
+        // The native validator derives its result from the scan. Drop the
+        // pinned node so this candidate really fails before retirement.
+        engine.validator.native_snapshot = Some(crate::capture::linux::session_fixture(
+            &["/dev/video1"],
+            capture,
+        ));
+        validate(&mut engine);
+        assert!(engine.model().validation_rejection().is_some());
+        assert!(engine.frame_generation_opening.is_none());
+        assert_eq!(
+            engine.model().state_identity().attempt(),
+            expected.attempt()
+        );
+        assert_eq!(
+            engine.frame_generation_profile(),
+            Some(InferenceProfile::Normal)
+        );
+        assert!(engine.take_verified_frame_generation_profile().is_none());
+        assert_eq!(engine.runner.opens.len(), 2);
+        assert_eq!(engine.runner.frame_generation.last().unwrap(), &Some(plan));
     }
 
     #[test]

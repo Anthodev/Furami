@@ -68,28 +68,50 @@ enum StartupError {
     Gpui(#[from] furami::native_host::GpuiLaunchError),
 }
 
-/// The capture process must run with the process-local PulseAudio client
-/// property `PULSE_PROP_node.dont-fallback=true`, otherwise libpulse routes a
-/// captured stream to the default source when the requested source disappears.
-/// The property must already be present in the process environment *before*
-/// any logging, frontend, libpulse or worker setup, so the first action re-execs
-/// this exact executable with the same arguments plus the variable set. The
-/// replacement is `exec`, not a child process: there is no supervisor and no
-/// shell. Only the exact value `true` short-circuits; any other value is
-/// replaced with `true`. The variable is process-local and is deliberately not
-/// written back to any parent shell, and no default audio device/output
-/// variable is set.
-fn ensure_capture_no_fallback_environment() -> Result<(), StartupError> {
-    if no_fallback_already_set(std::env::var_os("PULSE_PROP_node.dont-fallback").as_deref()) {
+/// Apply process-local settings in a single exec before logging or native setup.
+/// PulseAudio must not reroute a captured stream when its source disappears.
+/// GPUI reads its scale once at startup; an explicit choice (including "randr")
+/// wins over Hyprland. The replacement sees both settings and won't exec again.
+fn ensure_startup_environment(arguments: &StartupArguments) -> Result<(), StartupError> {
+    const NO_FALLBACK: &str = "PULSE_PROP_node.dont-fallback";
+    const SCALE: &str = "GPUI_X11_SCALE_FACTOR";
+    const SCALE_PROBED: &str = "FURAMI_SCALE_PROBED_PID";
+
+    let needs_audio = arguments.qualification_video.is_none()
+        && !no_fallback_already_set(std::env::var_os(NO_FALLBACK).as_deref());
+    let pid = std::process::id().to_string();
+    let probe = !arguments.list_audio_sources
+        && std::env::var_os(SCALE).is_none()
+        && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        && std::env::var_os(SCALE_PROBED).as_deref() != Some(OsStr::new(&pid));
+    let scale = probe
+        .then(furami::native_host::hyprland_startup_scale)
+        .flatten();
+    if !needs_audio && scale.is_none() {
         return Ok(());
     }
-    let executable = std::env::current_exe().map_err(StartupError::NoFallbackExec)?;
-    let error = std::process::Command::new(executable)
-        .args(std::env::args_os().skip(1))
-        .env("PULSE_PROP_node.dont-fallback", "true")
-        .exec();
-    // `exec` only returns on failure; the process image was not replaced.
-    Err(StartupError::NoFallbackExec(error))
+
+    let result = std::env::current_exe().and_then(|executable| {
+        let mut command = std::process::Command::new(executable);
+        command.args(std::env::args_os().skip(1));
+        if needs_audio {
+            command.env(NO_FALLBACK, "true");
+        }
+        if let Some(scale) = scale {
+            command.env(SCALE, scale.to_string());
+        } else if probe {
+            // A failed probe must not run twice across the audio exec. Scope
+            // this marker to our PID so children can detect their own display.
+            command.env(SCALE_PROBED, pid);
+        }
+        Err(command.exec())
+    });
+    // If only scale detection needed an exec, GPUI's default is still usable.
+    if needs_audio {
+        result.map_err(StartupError::NoFallbackExec)
+    } else {
+        Ok(())
+    }
 }
 
 fn no_fallback_already_set(value: Option<&OsStr>) -> bool {
@@ -127,7 +149,7 @@ fn main() -> ExitCode {
         }
     };
     let qualification = arguments.qualification_video.is_some();
-    if !qualification && ensure_capture_no_fallback_environment().is_err() {
+    if ensure_startup_environment(&arguments).is_err() {
         eprintln!("furami: startup failed (NoFallbackExec)");
         return ExitCode::FAILURE;
     }

@@ -1,4 +1,7 @@
-//! Ephemeral Hyprland blur override for the parked XWayland chrome companion.
+//! Hyprland IPC for startup scaling and the parked XWayland companion's blur override.
+
+mod scale;
+pub use scale::hyprland_startup_scale;
 
 use std::{
     env, fs,
@@ -51,9 +54,13 @@ async fn before<T: Copy>(deadline: Instant, operation: impl Future<Output = T>, 
     .await
 }
 
-async fn apply_before(deadline: Instant) -> BlurOutcome {
+fn effective_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and has no memory preconditions.
-    let uid = unsafe { libc::geteuid() };
+    unsafe { libc::geteuid() }
+}
+
+async fn apply_before(deadline: Instant) -> BlurOutcome {
+    let uid = effective_uid();
     let Some(hypr) = hypr_directory(uid) else {
         return BlurOutcome::Unavailable;
     };
@@ -237,7 +244,7 @@ async fn request<'a>(
     socket: &Path,
     uid: u32,
     command: &str,
-    response: &'a mut [u8; RESPONSE_LIMIT],
+    response: &'a mut [u8],
     deadline: Instant,
 ) -> io::Result<&'a [u8]> {
     if !owned_socket(socket, uid) {

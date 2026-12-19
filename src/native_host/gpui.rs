@@ -7,7 +7,7 @@ mod controls;
 mod decisions;
 mod device_settings;
 mod frame_generation;
-mod hyprland_blur;
+mod hyprland;
 mod idle_inhibitor;
 mod log_folder;
 mod playback_menu;
@@ -49,11 +49,12 @@ use crate::{
     },
 };
 
+pub use self::hyprland::hyprland_startup_scale;
 use self::x11::{DestroyOutcome, Event, Layout, X11};
 use self::{
     chrome::ChromeState,
     companion_view::{CompanionPaint, CompanionView},
-    hyprland_blur::BlurOutcome,
+    hyprland::BlurOutcome,
     x11::{CompanionFacts, CompanionGeometry, FocusTarget},
 };
 
@@ -294,7 +295,7 @@ impl CompanionBlur {
         self.pending = Some(rx);
         background
             .spawn(async move {
-                let outcome = hyprland_blur::apply().await;
+                let outcome = hyprland::apply().await;
                 let _ = tx.try_send((serial, outcome));
             })
             .detach();

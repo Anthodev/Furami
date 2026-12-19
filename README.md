@@ -160,6 +160,13 @@ The file lives at `$XDG_CONFIG_HOME/furami/settings.json`, or `$HOME/.config/fur
 
 ## 🔎 Troubleshooting and privacy
 
+**Interface size.** Set `GPUI_X11_SCALE_FACTOR=1.2` before launch to force 120%, or leave it unset for automatic scaling:
+
+- **Hyprland:** If `xwayland:force_zero_scaling` is enabled, Furami uses the focused monitor’s scale at launch. Otherwise Furami renders at 1× and Hyprland scales the window. If detection fails, Furami falls back to GPUI’s X11 defaults.
+- **KDE Plasma:** GPUI uses the X11 resolution that Plasma publishes as `Xft.dpi` (120 DPI means 125%). If it’s missing, GPUI estimates the scale from the display’s physical dimensions.
+
+The scale is fixed for the session. Restart Furami to pick up a change.
+
 Furami can write diagnostic logs and a sanitized session report that help describe a problem without a debugger. Logging is **off by default**, and you can enable **Diagnostic logging** in **Options → Settings → Preferences**; the change takes effect immediately, and existing logs are kept when you turn it off. Review a report before sharing it, because it keeps technical audio endpoint names, device IDs and capture modes while omitting raw device paths and USB identity.
 
 <details>

@@ -1,7 +1,7 @@
 //! GPUI and X11 native window ownership.
 
 mod gpui;
-pub use self::gpui::GpuiLaunchError;
+pub use self::gpui::{GpuiLaunchError, hyprland_startup_scale};
 
 pub fn run_gpui_application(
     media_prefix: &str,
